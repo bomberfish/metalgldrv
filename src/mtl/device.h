@@ -200,7 +200,7 @@ private:
     Device() = default;
     bool init();
 
-    void markComplete(uint64_t serial, NSError* error, double gpuStart = 0, double gpuEnd = 0);
+    void markComplete(uint64_t serial, NSError* error, double gpuStart = 0, double gpuEnd = 0, bool countBusy = true);
     id<MTLCommandQueue> classicQueue_ = nil;
     bool classicQueueTried_ = false;
     std::map<uint64_t, std::pair<double, double>> gpuTimes_;

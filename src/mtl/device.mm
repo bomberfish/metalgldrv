@@ -183,13 +183,15 @@ bool Device::isComplete(uint64_t serial) {
     return isCompleteLocked(serial);
 }
 
-void Device::markComplete(uint64_t serial, NSError* error, double gpuStart, double gpuEnd) {
+void Device::markComplete(uint64_t serial, NSError* error, double gpuStart, double gpuEnd, bool countBusy) {
     if (error) MGL_ERR("GPU command buffer %llu failed: %s", (unsigned long long)serial, error.description.UTF8String);
     {
         std::lock_guard<std::mutex> g(mutex_);
         if (gpuEnd > 0) {
             gpuTimes_[serial] = {gpuStart, gpuEnd};
             while (gpuTimes_.size() > 4096) gpuTimes_.erase(gpuTimes_.begin());
+        }
+        if (gpuEnd > 0 && countBusy) {
             // Command buffers near the GPU watchdog (a few seconds) get killed ("CDM Kill timeout"): report
             // long ones (at most every 10 s), which is where to look when that happens.
             double dt = gpuEnd - gpuStart;
@@ -335,7 +337,9 @@ void Device::commitClassic(id<MTLCommandBuffer> cb, bool render, uint64_t serial
         }
         if (g_profilePasses && !render && c.GPUEndTime > 0) profileAdd("tessellation pre-pass (VS + TCS)", c.GPUEndTime - c.GPUStartTime);
         // METALGLDRV_PROFILE_PASSES: segments' render passes get their GPU time like Metal 4 passes
-        if (serial) this->markComplete(serial, c.error, g_profilePasses ? c.GPUStartTime : 0, g_profilePasses ? c.GPUEndTime : 0);
+        // Timer queries need every command buffer's times; the busy total counts these only when profiling
+        // passes (the stats line reports tessellation separately).
+        if (serial) this->markComplete(serial, c.error, c.GPUStartTime, c.GPUEndTime, g_profilePasses);
         else if (c.error) MGL_ERR("GPU command buffer (tessellation) failed: %s", c.error.description.UTF8String);
     }];
     std::lock_guard<std::mutex> g(mutex_);
