@@ -197,6 +197,13 @@ public:
     GLuint activeTexture = 0;
     Ref<Texture> textures[kMaxTextureUnits][kNumTexTargets];
     Ref<Sampler> samplers[kMaxTextureUnits];
+    // The last sampler each unit's draws resolved (buildArguments): the effective state, whether the texture was
+    // integer, and the Metal sampler's resource ID.
+    struct SamplerSlotMemo {
+        bool valid = false, isInt = false;
+        SamplerState state;
+        MTLResourceID rid = {};
+    } samplerSlotMemo[kMaxTextureUnits];
     Ref<Texture> defaultTextures[kNumTexTargets];  // texture object 0 per target
     std::map<GLenum, Ref<Texture>> proxyTextures;    // GL_PROXY_TEXTURE_* level state
     ImageUnit imageUnits[kMaxImageUnits];

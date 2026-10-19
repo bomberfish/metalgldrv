@@ -285,6 +285,21 @@ public:
     // reference them (by MTLResourceID) has completed.
     void dropViews();
 
+    // The last answer textureSamplingViewInto gave for this texture, and what it depended on: draws ask for every
+    // sampler, and the answer rarely changes. `view` is owned by `mtl` or `views` (dropViews() clears the memo).
+    struct SampleMemo {
+        bool valid = false, complete = false;
+        uint32_t specVersion = 0;
+        GLenum samplerTarget = 0, depthStencilMode = 0, srgbDecode = 0;
+        GLenum swizzle[4] = {};
+        int baseLevel = 0, maxLevel = 0;
+        SamplerState sampler;
+        __unsafe_unretained id<MTLTexture> mtl = nil;
+        __unsafe_unretained id<MTLTexture> sparseRead = nil;
+        __unsafe_unretained id<MTLTexture> view = nil;
+    };
+    SampleMemo sampleMemo;
+
     const TexImageLevel& level(int l, int face = 0) const { return levels[face][l]; }
     const TexImageLevel& baseImage() const { return levels[0][std::min(std::max(baseLevel, 0), kMaxLevels - 1)]; }
     bool isCube() const { return target == GL_TEXTURE_CUBE_MAP || target == GL_TEXTURE_CUBE_MAP_ARRAY; }

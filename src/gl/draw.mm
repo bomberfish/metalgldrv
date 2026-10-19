@@ -639,10 +639,15 @@ static uint64_t buildArguments(Context* ctx, ProgramObj* prog, bool forCompute, 
             bool isInt = t && t->storageFmt && (t->storageFmt->kind == FmtKind::UInt || t->storageFmt->kind == FmtKind::SInt);
             if (t && t->storageFmt && t->storageFmt->kind == FmtKind::Stencil) isInt = true;
             if (!ctx->textureCubeSeamless) st.seamless = false;
-            __unsafe_unretained id<MTLSamplerState> ss = nil;  // cached for the process
-            MTLResourceID rid;
-            samplerStateInto(st, isInt, &ss, &rid);
-            memcpy(&v, &rid, 8);
+            Context::SamplerSlotMemo& sm = ctx->samplerSlotMemo[unit];
+            if (!sm.valid || sm.isInt != isInt || !(sm.state == st)) {
+                __unsafe_unretained id<MTLSamplerState> ss = nil;  // cached for the process
+                samplerStateInto(st, isInt, &ss, &sm.rid);
+                sm.state = st;
+                sm.isInt = isInt;
+                sm.valid = true;
+            }
+            memcpy(&v, &sm.rid, 8);
             break;
         }
         case glsl::SlotKind::LodBias: {

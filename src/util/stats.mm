@@ -94,7 +94,12 @@ static std::string profileReport() {
     std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.second.first > b.second.first; });
     std::string out = "\n  GPU time by pass (5s):";
     char buf[320];
-    for (size_t i = 0; i < v.size() && i < 25; i++) {
+    // METALGLDRV_PROFILE_TOP=N: more (or fewer) than the 25 busiest passes.
+    static const size_t top = [] {
+        const char* e = getenv("METALGLDRV_PROFILE_TOP");
+        return e && atoi(e) > 0 ? (size_t)atoi(e) : (size_t)25;
+    }();
+    for (size_t i = 0; i < v.size() && i < top; i++) {
         snprintf(buf, sizeof buf, "\n  %8.1f ms %6llu x  %s", v[i].second.first * 1000, (unsigned long long)v[i].second.second, v[i].first.c_str());
         out += buf;
     }
