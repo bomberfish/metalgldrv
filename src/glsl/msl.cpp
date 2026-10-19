@@ -4705,8 +4705,10 @@ void Emitter::emitTessControlPass(std::string& o) {
         ts_.NB = nb;
     }
     if (K.tessMetal && ts_.hasTCS && R.tessBatchable) {
-        // the mgl_tcs kernel of Metal's tessellator: as many patches as fit 32 threads (Apple's GL driver does the same)
-        int nb = 32 / OUTV;
+        // the mgl_tcs kernel of Metal's tessellator: as many patches as fit 256 threads (eight SIMD groups) and the
+        // threadgroup memory. One SIMD group per threadgroup, as Apple's GL driver does, left the pre-pass a fifth
+        // slower: displacebench 2.32 -> 1.93 ms/frame GPU, Heaven 131.6 -> 134.4 fps (2026-10-19, M4 Pro).
+        int nb = std::max(1, 256 / OUTV);
         while (nb > 1 && nb * ts_.NREC * 16 > 16384) nb--;
         ts_.NB = nb;
     }
