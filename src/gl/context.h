@@ -2,6 +2,7 @@
 #pragma once
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
+#include <algorithm>
 #include <deque>
 #include <array>
 #include <functional>
@@ -397,8 +398,12 @@ public:
         id<MTLComputeCommandEncoder> compute = nil;
         id<MTLRenderCommandEncoder> render = nil;
         uint64_t serial = 0;
-        uint64_t mtl = 0, prepChain = 0, prepDone = 0, mainDone = 0;  // event values (above; prepChain: tessPrepWaitForPrevious)
+        uint64_t mtl = 0, prepDone = 0, mainDone = 0;  // event values (above)
+        uint64_t prepChain[2] = {};  // for splitting the pre-pass (tessPrepSplit), used in order
+        int prepSplits = 0;
         bool prepWaitsMain = false;
+        // whether the pre-pass / render pass wait for the Metal 4 work before the segment (tessNeedsMtl)
+        bool prepWaitsMtl = false, mainWaitsMtl = false;
         uint64_t count = 0;  // segments opened by this context
         uint32_t tessDraws = 0;  // tessellated draws in this segment
         // what the pass was resolved from (tessSegmentPassCurrent)
@@ -419,7 +424,9 @@ public:
     uint64_t tessMtlValue = 0, tessPrepValue = 0, tessMainValue = 0;
     uint64_t tessLastMain = 0;    // event value of the last segment's render command buffer
     uint64_t tessLastPrep = 0;    // and of its (last) pre-pass
-    bool tessMtlWork = false;     // Metal 4 work submitted since the last segment opened
+    bool tessMtlWork = false;     // Metal 4 work submitted since tessMtlEvent was last signaled
+    uint64_t tessPrepMtlWaited = 0, tessMainMtlWaited = 0;  // the last tessMtlValue pre-passes / render passes waited for
+    bool mtlWorkPending() const { return tessMtlWork || (cb_ && cbUsed_); }  // including what isn't submitted yet
     uint64_t tessQueueWaited = 0;  // the last such value the Metal 4 queue waits for
     bool tessBarrier = false;      // glMemoryBarrier / glTextureBarrier since the last segment
     // What segments' render passes wrote since a pre-pass last waited for them (tessPrepNeedsMain): their attachments
@@ -430,11 +437,34 @@ public:
         tessUnwaitedTargets.clear();
         tessUnwaitedMemory = false;
     }
+    // The other way: what the Metal 4 work the classic queue hasn't waited for touched. Its render passes'
+    // attachments, the textures its draws sampled, and whether it wrote memory any other way (compute and blit
+    // encoders, transform feedback, shader stores). A segment's pre-pass and render pass wait for that work only when
+    // they touch any of it (tessNeedsMtl, draw.mm), so the pre-passes of a light's shadow faces don't wait for the
+    // lighting of the light before (Unigine Heaven's castle). Only compared: a reused address costs a wait.
+    std::vector<__unsafe_unretained id<MTLTexture>> mtlUnwaitedWrites, mtlUnwaitedReads;
+    bool mtlUnwaitedMemory = false;
+    void mtlNoteWrite(__unsafe_unretained id<MTLTexture> t) { noteTex(mtlUnwaitedWrites, t); }
+    void mtlNoteRead(__unsafe_unretained id<MTLTexture> t) { noteTex(mtlUnwaitedReads, t); }
+    static void noteTex(std::vector<__unsafe_unretained id<MTLTexture>>& v, __unsafe_unretained id<MTLTexture> t) {
+        if (!t) return;
+        while (t.parentTexture) t = t.parentTexture;
+        if (std::find(v.begin(), v.end(), t) == v.end()) v.push_back(t);
+    }
+    void mtlWaited() {
+        mtlUnwaitedWrites.clear();
+        mtlUnwaitedReads.clear();
+        mtlUnwaitedMemory = false;
+    }
     // prevWrites: the first draw's VS / TCS read what the previous segment may have written (prepWaitsMain)
-    bool openTessSegment(const PassDesc& p, bool prevWrites);  // false if there is no classic queue
+    // prepMtl / mainMtl: the first draw's pre-pass / render pass touch what the Metal 4 work before may have
+    // written or read (tessNeedsMtl); either makes the segment wait for that work.
+    bool openTessSegment(const PassDesc& p, bool prevWrites, bool prepMtl = true, bool mainMtl = true);  // false if there is no classic queue
     void endTessSegment();
     // The pre-pass of the open segment waits for the previous segment (a new pre-pass command buffer if it doesn't).
-    void tessPrepWaitForPrevious();
+    void tessPrepSplit(bool main, bool mtl);
+    void tessPrepWaitForPrevious() { tessPrepSplit(true, false); }  // the previous segment's render pass
+    void tessPrepWaitForMtl() { tessPrepSplit(false, true); }       // the Metal 4 work before the segment
     // Work submitted to the Metal 4 queue from now on (sparse mapping updates) waits for the segments so far.
     void queueAfterTessSegments();
     id<MTL4ArgumentTable> renderArgTable, computeArgTable;

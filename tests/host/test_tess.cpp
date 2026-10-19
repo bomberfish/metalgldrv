@@ -11,6 +11,7 @@
 extern "C" void mglTestEnvChanged(void);
 extern "C" void mglTestTessCounters(uint64_t* passes, uint64_t* fused);
 extern "C" uint64_t mglTestTessPrepWaits(void);
+extern "C" uint64_t mglTestTessMtlWaits(void);
 
 namespace {
 
@@ -1129,7 +1130,7 @@ void main() {
     for (int k = 0; k < 32; k++) {
         float v = px[(((k / 8) * 8 + 4) * 64 + (k % 8) * 8 + 4) * 4];
         if (v != float(k + 1)) {
-            if (!wrong) fprintf(stderr, "  tile %d: %g, expected %d\n", k, v, k + 1);
+            if (wrong < 4) fprintf(stderr, "  tile %d: %g, expected %d\n", k, v, k + 1);
             wrong++;
         }
     }
@@ -1165,5 +1166,240 @@ void main() {
     glDeleteFramebuffers(1, &fboA);
     glDeleteTextures(1, &texA);
     glDeleteVertexArrays(1, &vao);
+    CHECK_GL();
+}
+
+// Tessellation segments (the classic queue) and Metal 4 work in between: a segment waits for that work only when it
+// touches what the work wrote or read (tessNeedsMtl). 32 rounds without a CPU sync, a slow fragment shader on the
+// side that must finish first; each round's value lands in its own 8x8 tile of the target.
+namespace {
+const char* kOrdTCS = R"(#version 460 core
+layout(vertices = 3) out;
+in vec4 vc[];
+out vec4 tc[];
+void main() {
+    gl_out[gl_InvocationID].gl_Position = gl_in[gl_InvocationID].gl_Position;
+    tc[gl_InvocationID] = vc[gl_InvocationID];
+    gl_TessLevelOuter[0] = gl_TessLevelOuter[1] = gl_TessLevelOuter[2] = 2.0;
+    gl_TessLevelInner[0] = 2.0;
+})";
+const char* kOrdTES = R"(#version 460 core
+layout(triangles, equal_spacing, ccw) in;
+in vec4 tc[];
+out vec4 color;
+void main() {
+    vec3 t = gl_TessCoord;
+    gl_Position = t.x * gl_in[0].gl_Position + t.y * gl_in[1].gl_Position + t.z * gl_in[2].gl_Position;
+    color = t.x * tc[0] + t.y * tc[1] + t.z * tc[2] + vec4(0.0, 0.0, 0.0, t.x * t.y);  // not affine: Metal's tessellator
+})";
+const char* kOrdFS = "#version 460 core\nin vec4 color;\nout vec4 o;\nvoid main() { o = color; }\n";
+// a triangle covering the viewport, carrying `value`
+const char* kOrdValueVS = R"(#version 460 core
+uniform float value;
+out vec4 vc;
+void main() {
+    vc = vec4(value);
+    gl_Position = vec4(float(gl_VertexID == 1) * 4.0 - 1.0, float(gl_VertexID == 2) * 4.0 - 1.0, 0.0, 1.0);
+})";
+// the same, without tessellation; the fragment shader writes `value` or what it samples from `src`, slowly
+const char* kOrdPlainVS = R"(#version 460 core
+void main() {
+    gl_Position = vec4(float(gl_VertexID == 1) * 4.0 - 1.0, float(gl_VertexID == 2) * 4.0 - 1.0, 0.0, 1.0);
+})";
+const char* kOrdSlowFS = R"(#version 460 core
+uniform float value;
+uniform sampler2D src;
+uniform int sampleSrc;
+uniform int iterations;
+out vec4 o;
+void main() {
+    float a = 0.0;
+    for (int i = 0; i < iterations; i++) a += sin(a + float(i));
+    vec4 v = sampleSrc != 0 ? texelFetch(src, ivec2(8, 8), 0) : vec4(value);
+    o = v + vec4(step(1e30, abs(a)));
+})";
+
+GLuint ordTexture(GLuint* fbo) {
+    GLuint tex;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA32F, 256, 256);
+    glGenFramebuffers(1, fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, *fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    return tex;
+}
+
+int ordWrongTiles(Target& t, int rounds) {
+    glViewport(0, 0, 64, 64);
+    std::vector<float> px = t.read();
+    int wrong = 0;
+    for (int k = 0; k < rounds; k++) {
+        float v = px[(((k / 8) * 8 + 4) * 64 + (k % 8) * 8 + 4) * 4];
+        if (v != float(k + 1)) {
+            if (wrong < 4) fprintf(stderr, "  tile %d: %g, expected %d\n", k, v, k + 1);
+            wrong++;
+        }
+    }
+    return wrong;
+}
+}  // namespace
+
+// A segment renders A, a (slow) Metal 4 draw samples A, the next segment renders A again: its render pass must wait
+// for the sampling (a light's shadow map, reused for the next light).
+TEST(tessellation_segment_after_metal4_reads) {
+    Target t;
+    GLuint fboA, vao;
+    GLuint texA = ordTexture(&fboA);
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    GLuint writer = program(kOrdValueVS, kOrdTCS, kOrdTES, kOrdFS);
+    GLuint reader = compileProgram(kOrdPlainVS, kOrdSlowFS);
+    setenv("METALGLDRV_TESS_METAL", "1", 1);
+    mglTestEnvChanged();
+    glPatchParameteri(GL_PATCH_VERTICES, 3);
+    glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+    glClearColor(-1, -1, -1, -1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glUseProgram(reader);
+    glUniform1i(glGetUniformLocation(reader, "src"), 0);
+    glUniform1i(glGetUniformLocation(reader, "sampleSrc"), 1);
+    glUniform1i(glGetUniformLocation(reader, "iterations"), 4000);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, texA);
+    // an untessellated draw first: fboA's last pass drew tessellation, so the pass starts as a segment before the
+    // tessellated draw arrives (Framebuffer::tessHint)
+    GLuint plain = compileProgram(kOrdPlainVS, kOrdSlowFS);
+    glUseProgram(plain);
+    glUniform1i(glGetUniformLocation(plain, "sampleSrc"), 0);
+    glUniform1i(glGetUniformLocation(plain, "iterations"), 1);
+    for (int early = 0; early < 2; early++) {
+        for (int k = 0; k < 32; k++) {
+            glBindFramebuffer(GL_FRAMEBUFFER, fboA);
+            glViewport(0, 0, 256, 256);
+            if (early) {
+                glUseProgram(plain);
+                glUniform1f(glGetUniformLocation(plain, "value"), -5.0f);
+                glDrawArrays(GL_TRIANGLES, 0, 3);
+            }
+            glUseProgram(writer);
+            glUniform1f(glGetUniformLocation(writer, "value"), float(k + 1));
+            glDrawArrays(GL_PATCHES, 0, 3);
+            glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+            glViewport((k % 8) * 8, (k / 8) * 8, 8, 8);
+            glUseProgram(reader);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+        }
+        CHECK(ordWrongTiles(t, 32) == 0);
+    }
+    glDeleteProgram(plain);
+    glDeleteProgram(writer);
+    glDeleteProgram(reader);
+    glDeleteFramebuffers(1, &fboA);
+    glDeleteTextures(1, &texA);
+    glDeleteVertexArrays(1, &vao);
+    unsetenv("METALGLDRV_TESS_METAL");
+    mglTestEnvChanged();
+    CHECK_GL();
+}
+
+// A (slow) Metal 4 draw renders A, then a segment samples A: in its vertex shader (the pre-pass) or in its
+// evaluation shader (the render pass). Both wait for the draw. Rendering B instead, which no segment samples, lets
+// the segments run alongside it.
+TEST(tessellation_segment_samples_metal4_target) {
+    GLuint fboA, fboB, vao;
+    GLuint texA = ordTexture(&fboA);
+    GLuint texB = ordTexture(&fboB);
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    GLuint writer = compileProgram(kOrdPlainVS, kOrdSlowFS);
+    const char* prepReaderVS = R"(#version 460 core
+uniform sampler2D src;
+out vec4 vc;
+void main() {
+    vc = texelFetch(src, ivec2(8, 8), 0);
+    gl_Position = vec4(float(gl_VertexID == 1) * 4.0 - 1.0, float(gl_VertexID == 2) * 4.0 - 1.0, 0.0, 1.0);
+})";
+    const char* mainReaderTES = R"(#version 460 core
+layout(triangles, equal_spacing, ccw) in;
+uniform sampler2D src;
+in vec4 tc[];
+out vec4 color;
+void main() {
+    vec3 t = gl_TessCoord;
+    gl_Position = t.x * gl_in[0].gl_Position + t.y * gl_in[1].gl_Position + t.z * gl_in[2].gl_Position;
+    color = texelFetch(src, ivec2(8, 8), 0) + vec4(0.0, 0.0, 0.0, t.x * t.y * 0.0);
+})";
+    GLuint readers[2] = {program(prepReaderVS, kOrdTCS, kOrdTES, kOrdFS), program(kOrdValueVS, kOrdTCS, mainReaderTES, kOrdFS)};
+    setenv("METALGLDRV_TESS_METAL", "1", 1);
+    mglTestEnvChanged();
+    glPatchParameteri(GL_PATCH_VERTICES, 3);
+    for (GLuint reader : readers) {
+        Target t;  // binds its texture: A goes back on unit 0 after it
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, texA);
+        glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+        glClearColor(-1, -1, -1, -1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glUseProgram(reader);
+        glUniform1i(glGetUniformLocation(reader, "src"), 0);
+        glUseProgram(writer);
+        glUniform1i(glGetUniformLocation(writer, "sampleSrc"), 0);
+        glUniform1i(glGetUniformLocation(writer, "iterations"), 4000);
+        for (int early = 0; early < 2; early++) {
+            for (int k = 0; k < 32; k++) {
+                glBindFramebuffer(GL_FRAMEBUFFER, fboA);
+                glViewport(0, 0, 256, 256);
+                glUseProgram(writer);
+                glUniform1i(glGetUniformLocation(writer, "iterations"), 4000);
+                glUniform1f(glGetUniformLocation(writer, "value"), float(k + 1));
+                glDrawArrays(GL_TRIANGLES, 0, 3);
+                glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+                glViewport((k % 8) * 8, (k / 8) * 8, 8, 8);
+                if (early) {
+                    // the target's last pass drew tessellation: this starts a segment before the reader arrives,
+                    // whose pre-pass then waits for the writer by splitting (tessPrepWaitForMtl)
+                    glViewport(63, 63, 1, 1);
+                    glUseProgram(writer);
+                    glUniform1i(glGetUniformLocation(writer, "iterations"), 1);
+                    glDrawArrays(GL_TRIANGLES, 0, 3);
+                    glViewport((k % 8) * 8, (k / 8) * 8, 8, 8);
+                }
+                glUseProgram(reader);
+                glDrawArrays(GL_PATCHES, 0, 3);
+            }
+            CHECK(ordWrongTiles(t, 32) == 0);
+        }
+    }
+    // Metal 4 work on B only: the segments (sampling A) don't wait for it.
+    {
+        Target t;
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, texA);
+        glFinish();
+        uint64_t w0 = mglTestTessMtlWaits();
+        for (int k = 0; k < 8; k++) {
+            glBindFramebuffer(GL_FRAMEBUFFER, fboB);
+            glViewport(0, 0, 256, 256);
+            glUseProgram(writer);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+            glViewport(k * 8, 0, 8, 8);
+            glUseProgram(readers[0]);
+            glDrawArrays(GL_PATCHES, 0, 3);
+        }
+        uint64_t waits = mglTestTessMtlWaits() - w0;
+        if (waits > 1) fprintf(stderr, "  %llu segments waited for unrelated Metal 4 work\n", (unsigned long long)waits);
+        CHECK(waits <= 1);  // the first may (what the earlier rounds left unwaited)
+    }
+    for (GLuint r : readers) glDeleteProgram(r);
+    glDeleteProgram(writer);
+    glDeleteFramebuffers(1, &fboA);
+    glDeleteFramebuffers(1, &fboB);
+    glDeleteTextures(1, &texA);
+    glDeleteTextures(1, &texB);
+    glDeleteVertexArrays(1, &vao);
+    unsetenv("METALGLDRV_TESS_METAL");
+    mglTestEnvChanged();
     CHECK_GL();
 }

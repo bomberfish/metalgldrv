@@ -329,12 +329,24 @@ id<MTL4CommandBuffer> Context::commandBuffer() {
 
 id<MTL4RenderCommandEncoder> Context::newRenderEncoder(MTL4RenderPassDescriptor* rp) {
     @autoreleasepool {
-        return [commandBuffer() renderCommandEncoderWithDescriptor:rp];
+        id<MTL4RenderCommandEncoder> e = [commandBuffer() renderCommandEncoderWithDescriptor:rp];
+        // what tessellation segments may have to wait for (tessNeedsMtl)
+        for (NSUInteger i = 0; i < kMaxDrawBuffers; i++) {
+            MTLRenderPassColorAttachmentDescriptor* a = rp.colorAttachments[i];
+            mtlNoteWrite(a.texture);
+            mtlNoteWrite(a.resolveTexture);
+        }
+        mtlNoteWrite(rp.depthAttachment.texture);
+        mtlNoteWrite(rp.depthAttachment.resolveTexture);
+        mtlNoteWrite(rp.stencilAttachment.texture);
+        return e;
     }
 }
 
 id<MTL4ComputeCommandEncoder> Context::newComputeEncoder() {
     @autoreleasepool {
+        mtlUnwaitedMemory = true;  // compute and blits write anything (tessNeedsMtl)
+        MGL_STAT_CALLER("mtl-memory-write");
         return [commandBuffer() computeCommandEncoder];
     }
 }
@@ -549,7 +561,10 @@ static void fillPassDescriptor(RP* rp, const PassDesc& p, const PendingClear& cl
     rp.defaultRasterSampleCount = p.samples;
 }
 
-bool Context::openTessSegment(const PassDesc& p, bool prevWrites) {
+static uint64_t g_tessMtlWaits = 0;  // segments whose pre-pass or render pass waited for Metal 4 work
+extern "C" __attribute__((visibility("default"))) uint64_t mglTestTessMtlWaits(void) { return g_tessMtlWaits; }
+
+bool Context::openTessSegment(const PassDesc& p, bool prevWrites, bool prepMtl, bool mainMtl) {
     id<MTLCommandQueue> q = dev->classicQueue();
     if (!q) return false;
     if (tessSeg.open) endTessSegment();
@@ -566,13 +581,30 @@ bool Context::openTessSegment(const PassDesc& p, bool prevWrites) {
         tessPrepEvent = [dev->mtl newEvent];
         tessMainEvent = [dev->mtl newEvent];
     }
-    tessSeg.mtl = 0;
-    if (tessMtlWork) {  // the Metal 4 work so far; else the previous pre-pass (which waited for it), in queue order
-        tessSeg.mtl = ++tessMtlValue;
-        dev->queueSignal(tessMtlEvent, tessSeg.mtl);
+    // Signal after the Metal 4 work so far (cheap), so that the pre-pass can wait for it now or when a later draw
+    // turns out to need it (tessPrepWaitForMtl), and the render pass now. Each waits only if its first draw touches
+    // what that work wrote or read (prepMtl / mainMtl); otherwise it runs alongside, and the tracking stays for later
+    // draws to check until both kinds of pass are ordered after all of it.
+    if (tessMtlWork) {
+        dev->queueSignal(tessMtlEvent, ++tessMtlValue);
         tessMtlWork = false;
     }
-    tessSeg.prepChain = ++tessPrepValue;
+    tessSeg.mtl = tessMtlValue;
+    bool prepWaitsMtl = prepMtl && tessMtlValue > tessPrepMtlWaited;
+    bool mainWaitsMtl = !prepWaitsMtl && mainMtl && tessMtlValue > tessMainMtlWaited;
+    if (prepWaitsMtl) tessPrepMtlWaited = tessMainMtlWaited = tessMtlValue;  // the render pass waits for its pre-pass
+    if (mainWaitsMtl) tessMainMtlWaited = tessMtlValue;
+    if (prepWaitsMtl || mainWaitsMtl) {
+        g_tessMtlWaits++;
+        MGL_STAT(prepWaitsMtl ? "tess-mtl-wait:prep" : "tess-mtl-wait:main");
+    }
+    tessSeg.prepWaitsMtl = tessPrepMtlWaited == tessMtlValue;
+    tessSeg.mainWaitsMtl = tessMainMtlWaited == tessMtlValue;
+    if (tessSeg.prepWaitsMtl) mtlWaited();
+    // values for the pre-pass splits (tessPrepSplit), in the order they can be signaled, then its end
+    tessSeg.prepChain[0] = ++tessPrepValue;
+    tessSeg.prepChain[1] = ++tessPrepValue;
+    tessSeg.prepSplits = 0;
     tessSeg.prepDone = ++tessPrepValue;
     tessSeg.mainDone = ++tessMainValue;
     bool waitMain = (prevWrites || tessBarrier) && tessLastMain;
@@ -581,10 +613,13 @@ bool Context::openTessSegment(const PassDesc& p, bool prevWrites) {
     @autoreleasepool {
         tessSeg.prep = [q commandBuffer];
         tessSeg.main = [q commandBuffer];
-        if (tessSeg.mtl) [tessSeg.prep encodeWaitForEvent:tessMtlEvent value:tessSeg.mtl];
-        else if (tessLastPrep) [tessSeg.prep encodeWaitForEvent:tessPrepEvent value:tessLastPrep];
+        // the previous pre-pass (queue order), and the Metal 4 work when the pre-pass needs it
+        if (tessLastPrep) [tessSeg.prep encodeWaitForEvent:tessPrepEvent value:tessLastPrep];
+        if (prepWaitsMtl) [tessSeg.prep encodeWaitForEvent:tessMtlEvent value:tessSeg.mtl];
         if (waitMain) [tessSeg.prep encodeWaitForEvent:tessMainEvent value:tessLastMain];
         [tessSeg.main encodeWaitForEvent:tessPrepEvent value:tessSeg.prepDone];
+        // the render pass waits for it through its pre-pass, or by itself
+        if (mainWaitsMtl) [tessSeg.main encodeWaitForEvent:tessMtlEvent value:tessSeg.mtl];
         if (tessLastMain) [tessSeg.main encodeWaitForEvent:tessMainEvent value:tessLastMain];
         MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor new];
         fillPassDescriptor(rp, p, clear);
@@ -652,20 +687,40 @@ bool Context::tessSegmentPassCurrent() const {
     return true;
 }
 
-void Context::tessPrepWaitForPrevious() {
-    if (!tessSeg.open || tessSeg.prepWaitsMain) return;
-    // the pre-pass so far goes first; the next one waits for it and for the previous segment
+// The pre-pass so far goes first; the rest of the segment's pre-pass waits for it and for the previous segment's render
+// pass (prevWrites) or the Metal 4 work before the segment (tessNeedsMtl), whichever it doesn't wait for yet.
+void Context::tessPrepSplit(bool main, bool mtl) {
+    if (!tessSeg.open) return;
+    bool waitMain = main && !tessSeg.prepWaitsMain;
+    bool waitMtl = mtl && !tessSeg.prepWaitsMtl;
+    if (!waitMain && !waitMtl) return;
+    if (tessSeg.prepSplits >= 2) {  // can't happen: each reason splits once
+        MGL_ERR("tessellation pre-pass split three times");
+        return;
+    }
+    uint64_t chain = tessSeg.prepChain[tessSeg.prepSplits++];
     @autoreleasepool {
         [tessSeg.compute endEncoding];
-        [tessSeg.prep encodeSignalEvent:tessPrepEvent value:tessSeg.prepChain];
+        [tessSeg.prep encodeSignalEvent:tessPrepEvent value:chain];
         dev->commitClassic(tessSeg.prep, false, 0);
         tessSeg.prep = [dev->classicQueue() commandBuffer];
-        [tessSeg.prep encodeWaitForEvent:tessPrepEvent value:tessSeg.prepChain];
-        [tessSeg.prep encodeWaitForEvent:tessMainEvent value:tessLastMain];
+        [tessSeg.prep encodeWaitForEvent:tessPrepEvent value:chain];
+        if (waitMain) [tessSeg.prep encodeWaitForEvent:tessMainEvent value:tessLastMain];
+        if (waitMtl) [tessSeg.prep encodeWaitForEvent:tessMtlEvent value:tessSeg.mtl];
         tessSeg.compute = [tessSeg.prep computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
     }
-    tessSeg.prepWaitsMain = true;
-    tessMainsWaited();
+    if (waitMain) {
+        tessSeg.prepWaitsMain = true;
+        tessMainsWaited();
+    }
+    if (waitMtl) {
+        // the render pass waits for the pre-pass's end, so for this too
+        tessPrepMtlWaited = std::max(tessPrepMtlWaited, tessSeg.mtl);
+        tessMainMtlWaited = std::max(tessMainMtlWaited, tessSeg.mtl);
+        tessSeg.prepWaitsMtl = tessSeg.mainWaitsMtl = true;
+        MGL_STAT("tess-mtl-wait:prep-split");
+        if (tessPrepMtlWaited == tessMtlValue) mtlWaited();
+    }
 }
 
 void Context::endTessSegment() {

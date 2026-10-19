@@ -2921,6 +2921,84 @@ static bool tessPrepNeedsMain(Context* ctx, ProgramObj* prog) {
     return false;
 }
 
+// The root Metal storage of the texture a program's slot samples (nil for nothing bound: a dummy).
+static __unsafe_unretained id<MTLTexture> slotTextureRoot(Context* ctx, ProgramObj* prog, size_t i, const glsl::Slot& sl) {
+    int unit = i < prog->samplerUnits.size() ? prog->samplerUnits[i] : -1;
+    Texture* t = nullptr;
+    if (sl.kind == glsl::SlotKind::Image) {
+        if (unit >= 0 && unit < kMaxImageUnits) t = ctx->imageUnits[unit].tex.get();
+    } else {
+        int ti = texTargetIndex(sl.textureTarget);
+        t = unit >= 0 && unit < kMaxTextureUnits && ti >= 0 ? ctx->textures[unit][ti].get() : nullptr;
+    }
+    if (t && t->viewParent) t = t->viewParent.get();
+    __unsafe_unretained id<MTLTexture> m = t ? t->mtl : nil;
+    while (m && m.parentTexture) m = m.parentTexture;
+    return m;
+}
+
+static bool texIn(const std::vector<__unsafe_unretained id<MTLTexture>>& v, __unsafe_unretained id<MTLTexture> t) {
+    if (!t) return false;
+    while (t.parentTexture) t = t.parentTexture;
+    return std::find(v.begin(), v.end(), t) != v.end();
+}
+
+// Whether a tessellation segment's pre-pass (prep) or render pass must wait for the Metal 4 work the classic queue
+// hasn't waited for (Context::mtlUnwaitedWrites): it reads what that work rendered or wrote, writes memory, or (the
+// render pass) renders to what it rendered or sampled. Conservative where it isn't tracked: memory beyond render
+// targets, program pipelines.
+static bool tessNeedsMtl(Context* ctx, ProgramObj* prog, bool prep, const PassDesc* pass) {
+    if (!ctx->tessMtlEvent) return true;  // before the first segment nothing was tracked
+    if (!envFlagCached("METALGLDRV_TESS_MTL_TRACK", true)) return true;  // =0: segments wait for all Metal 4 work
+    if (!ctx->mtlWorkPending() && ctx->tessPrepMtlWaited == ctx->tessMtlValue &&
+        (prep || ctx->tessMainMtlWaited == ctx->tessMtlValue))
+        return false;  // all Metal 4 work is ordered before
+    if (ctx->mtlUnwaitedMemory) { MGL_STAT(prep ? "tess-mtl-wait:prep:memory" : "tess-mtl-wait:main:memory"); return true; }
+    if (prog && prog->composite) { MGL_STAT("tess-mtl-wait:composite"); return true; }
+    const uint32_t prepStages = 1u << (int)glsl::Stage::Vertex | 1u << (int)glsl::Stage::TessControl;
+    static const glsl::Reflection none;
+    const glsl::Reflection& r = prog ? prog->refl : none;
+    const uint32_t stages = prep ? prepStages : ~0u;
+    for (const auto& b : r.storageBlocks)
+        if (b.stageMask & stages) { MGL_STAT("tess-mtl-wait:storage"); return true; }
+    for (const auto& a : r.atomicCounterBuffers)
+        if (a.stageMask & stages) { MGL_STAT("tess-mtl-wait:storage"); return true; }
+    for (size_t i = 0; i < r.slots.size(); i++) {
+        const glsl::Slot& sl = r.slots[i];
+        if (sl.kind != glsl::SlotKind::Texture && sl.kind != glsl::SlotKind::Image) continue;
+        if (sl.index >= r.uniforms.size() || !(r.uniforms[sl.index].stageMask & stages)) continue;
+        if (sl.kind == glsl::SlotKind::Image) { MGL_STAT("tess-mtl-wait:image"); return true; }
+        if (texIn(ctx->mtlUnwaitedWrites, slotTextureRoot(ctx, prog, i, sl))) { MGL_STAT(prep ? "tess-mtl-wait:prep:samples-written" : "tess-mtl-wait:main:samples-written"); return true; }
+    }
+    if (pass) {
+        for (const PassAttachment* a : {&pass->depth, &pass->stencil})
+            if (texIn(ctx->mtlUnwaitedWrites, a->tex) || texIn(ctx->mtlUnwaitedReads, a->tex)) { MGL_STAT(texIn(ctx->mtlUnwaitedWrites, a->tex) ? "tess-mtl-wait:main:depth-written" : "tess-mtl-wait:main:depth-read"); return true; }
+        for (const PassAttachment& a : pass->color)
+            if (texIn(ctx->mtlUnwaitedWrites, a.tex) || texIn(ctx->mtlUnwaitedReads, a.tex)) { MGL_STAT(texIn(ctx->mtlUnwaitedWrites, a.tex) ? "tess-mtl-wait:main:color-written" : "tess-mtl-wait:main:color-read"); return true; }
+    }
+    return false;
+}
+
+// A draw or dispatch recorded for the Metal 4 queue: what it samples, and whether it may write memory, for
+// tessNeedsMtl. Only once a segment has run (before, the first segment waits for everything).
+static void noteMtlDraw(Context* ctx, ProgramObj* prog) {
+    if (!ctx->tessMtlEvent || !prog) return;
+    if (prog->composite || (ctx->xfb && ctx->xfb->active && !ctx->xfb->paused)) {
+        ctx->mtlUnwaitedMemory = true;
+        if (prog->composite) return;
+    }
+    const glsl::Reflection& r = prog->refl;
+    if (!r.storageBlocks.empty() || !r.atomicCounterBuffers.empty()) ctx->mtlUnwaitedMemory = true;
+    for (size_t i = 0; i < r.slots.size(); i++) {
+        const glsl::Slot& sl = r.slots[i];
+        if (sl.kind == glsl::SlotKind::Image) {
+            ctx->mtlUnwaitedMemory = true;
+        } else if (sl.kind == glsl::SlotKind::Texture) {
+            ctx->mtlNoteRead(slotTextureRoot(ctx, prog, i, sl));
+        }
+    }
+}
+
 static uint64_t g_tessPrepWaits = 0;
 extern "C" __attribute__((visibility("default"))) uint64_t mglTestTessPrepWaits(void) { return g_tessPrepWaits; }
 
@@ -2956,15 +3034,22 @@ static bool executeTessMetal(Context* ctx, ProgramObj* prog, const DrawParams& d
     // then once more in a new one.
     for (int attempt = 0; attempt < 2; attempt++) {
         Context::TessSegment& seg = ctx->tessSeg;
+        // Metal 4 work the segment may run alongside (tessNeedsMtl): a render pass that must wait for it means a new
+        // segment, a pre-pass that must wait a split of the pre-pass (tessPrepWaitForMtl).
         if (!ctx->tessSegmentPassCurrent()) {
             PassDesc p;
             if (!ctx->resolvePass(p)) return true;
-            if (!seg.open || !(seg.pass == p) || ctx->pendingClear.any()) {
-                if (!ctx->openTessSegment(p, prevWrites)) return false;
+            bool mainMtl = tessNeedsMtl(ctx, prog, false, &p);
+            if (!seg.open || !(seg.pass == p) || ctx->pendingClear.any() || (mainMtl && !seg.mainWaitsMtl)) {
+                if (!ctx->openTessSegment(p, prevWrites, tessNeedsMtl(ctx, prog, true, nullptr), mainMtl)) return false;
             } else {
                 ctx->tessSegmentSnapshot();
             }
+        } else if (!seg.mainWaitsMtl && tessNeedsMtl(ctx, prog, false, &seg.pass)) {
+            PassDesc p = seg.pass;
+            if (!ctx->openTessSegment(p, prevWrites, tessNeedsMtl(ctx, prog, true, nullptr), true)) return false;
         }
+        if (!seg.prepWaitsMtl && tessNeedsMtl(ctx, prog, true, nullptr)) ctx->tessPrepWaitForMtl();
         uint64_t segCount = seg.count;
         MPState s;
         s.ctx = ctx;
@@ -3049,6 +3134,10 @@ static bool segmentDraw(Context* ctx, ProgramObj* prog, ProgramVariant* var, Pro
         if (!ctx->resolvePass(p) || !(p == seg.pass) || ctx->pendingClear.any()) return false;
         ctx->tessSegmentSnapshot();
     }
+    // The segment's render pass may run alongside Metal 4 work this draw depends on (tessNeedsMtl).
+    if (!seg.mainWaitsMtl && (tessNeedsMtl(ctx, prog, false, &seg.pass) ||
+                              (mixedFs && fsProg && tessNeedsMtl(ctx, fsProg, false, &seg.pass))))
+        return false;
     const glsl::Reflection& refl = prog->refl;
     uint64_t segCount = seg.count;
     RenderPipelineKey key;
@@ -3711,6 +3800,9 @@ static void executeDrawImpl(Context* ctx, const DrawParams& d, const DrawParams*
     if (!prog) return;
     if (!prog->program) return;  // last successfully linked executable
     if (!mglCheckDrawConditional(ctx)) return;
+    // What it samples, for tessellation segments that might run alongside it (tessNeedsMtl). Draws that end up in a
+    // segment count too, which only costs an occasional wait.
+    noteMtlDraw(ctx, prog);
     // METALGLDRV_PROFILE_PASSES: counted when the draw is done, i.e. in the pass it was encoded in.
     struct PassDrawCount {
         Context* c;
@@ -3950,7 +4042,9 @@ static void executeDrawImpl(Context* ctx, const DrawParams& d, const DrawParams*
         bool current = !ctx->pendingClear.any() && (ctx->tessSeg.open ? p == ctx->tessSeg.pass : ctx->passOpen && p == ctx->curPass);
         if (resolved && !current) {
             MGL_STAT("tess-segment-early");
-            ctx->openTessSegment(p, false);
+            // No draw to go by yet: the render pass waits for Metal 4 work only for its attachments; the pre-pass
+            // waits when a tessellated draw needs it.
+            ctx->openTessSegment(p, false, false, tessNeedsMtl(ctx, nullptr, false, &p));
         }
     }
     if (!fsrAddr && segmentDraw(ctx, prog, var, fsProg, fsVar, mixedFs, frefl, d, ii, minIdx, maxIdx, argAddr, fsArgAddr)) return;
@@ -4384,6 +4478,8 @@ static void executeMeshDraw(Context* ctx, ProgramObj* prog, ProgramObj* fsProg, 
     MGL_STAT("draw");
     if (!indirect && (!x || !y || !z)) return;
     if (!mglCheckDrawConditional(ctx)) return;
+    noteMtlDraw(ctx, prog);
+    if (fsProg) noteMtlDraw(ctx, fsProg);
     const glsl::Reflection& refl = prog->refl;
     glsl::VariantKey vk;
     vk.kind = glsl::PipelineKind::Mesh;

@@ -134,7 +134,7 @@ threadgroups generate domain points and primitives with our own GL-rules
 tessellator (equal / fractional_even / fractional_odd spacing, triangles / quads
 / isolines, point_mode, cw/ccw) and run the TES per generated vertex.
 * **Metal's tessellator** (`VariantKey::tessMetal`, draw.mm `executeTessMetal`), as Apple's own GL driver does it:
-  the `mgl_tcs` kernel runs VS + TCS (up to 32 threads, several patches per threadgroup) and also converts the
+  the `mgl_tcs` kernel runs VS + TCS (up to 256 threads, several patches per threadgroup) and also converts the
   levels to Metal's half-precision factors (`mgl_tess_metal_factors`: GL's culling, levels rounded up so that a
   level like 35.01 keeps its 36 segments); `drawPatches` then runs the TES as the post-tessellation vertex function
   (`mgl_tes_vs`) in front of a classic fragment function. Metal's tessellator is implemented by Apple's driver, not
@@ -153,7 +153,13 @@ tessellator (equal / fractional_even / fractional_odd spacing, triangles / quads
   serial of its own (`Context::serial()` while it is open), complete with its render command buffer; one
   `MTLEvent` per context orders the work (`Context::TessSegment`): the pre-pass after earlier Metal 4 work, the
   render pass after the pre-pass and the previous segment's render pass, Metal 4 work after the segments before
-  it (waited for lazily, when a Metal 4 command buffer is submitted). The pre-pass only waits for the previous
+  it (waited for lazily, when a Metal 4 command buffer is submitted). The pre-pass and the render pass wait for the
+  Metal 4 work before them only when they touch what it wrote or read (draw.mm `tessNeedsMtl`): the context tracks
+  the attachments of Metal 4 render passes and the textures Metal 4 draws sampled since the classic queue last waited
+  (`Context::mtlUnwaitedWrites` / `Reads`), and treats compute, blits, transform feedback and shader stores as
+  touching everything (`mtlUnwaitedMemory`). So the pre-passes of a light's shadow faces run beside the lighting of
+  the light before it, and their render pass waits only because that lighting read the shadow map it overwrites
+  (Unigine Heaven's castle; `METALGLDRV_TESS_MTL_TRACK=0` restores waiting for all of it). The pre-pass only waits for the previous
   segment when the VS / TCS read textures, images or storage (or after a barrier), so the next frame's VS + TCS
   kernels run beside the current render pass as Apple's driver does it; completions stay in submission order,
   which upload memory relies on. Classic encoders bind `MTLBuffer`s, so uploads are found by address
@@ -372,6 +378,8 @@ Read by the driver at startup (`envFlag`/`envInt` in `src/util/log.mm`, or `gete
 * `METALGLDRV_TESS_PREP_TRACK=0` – a tessellation pre-pass (VS + TCS) whose shaders sample any texture waits for the
   earlier segments' render passes (by default only when it samples one of their attachments).
 * `METALGLDRV_TESS_SEGMENT_DRAWS=0` – draws without tessellation end a tessellation segment instead of joining it.
+* `METALGLDRV_TESS_MTL_TRACK=0` – a tessellation segment waits for all Metal 4 work before it, not only for work that wrote
+  or read what it uses.
 * `METALGLDRV_GPU_OPTIMIZED_TEXTURES=1` – keep Metal's GPU-optimized (losslessly compressed) layout also for 32-bit
   float textures, which otherwise go without it (scattered G-buffer fetches cost several times as much compressed).
 * `METALGLDRV_SHADER_STATS=1` – log the GPU compiler's statistics for each render pipeline (registers, instruction,
