@@ -136,6 +136,53 @@ static id<MTLTexture> sparseReadAlias(Context* ctx, MTLTextureDescriptor* td, id
     return r;
 }
 
+bool imageFitsStorage(const Texture* t, const TexImageLevel& L, int level) {
+    if (!t->storageFmt || L.fmt != t->storageFmt || level >= t->storageLevels) return false;
+    int w, h, d;
+    specDims(t, L, w, h, d);
+    return w == std::max(1, t->storageW >> level) && h == std::max(1, t->storageH >> level) && d == std::max(1, t->storageD >> level) &&
+           specLayers(t, L) == t->storageLayers;
+}
+
+Texture* looseImage(Context* ctx, Texture* t, int face, int level) {
+    if (t->immutable || t->viewParent || t->iosurface || t->samples > 0 || t->target == GL_TEXTURE_BUFFER) return nullptr;
+    const TexImageLevel& L = t->levels[face][level];
+    if (!L.defined() || imageFitsStorage(t, L, level)) return nullptr;
+    Ref<Texture>& own = t->looseImages[face << 8 | level];
+    if (!own) {
+        own = new Texture();
+        own->target = t->target == GL_TEXTURE_CUBE_MAP ? GL_TEXTURE_2D : t->target;
+        own->levels[0][0] = L;
+        own->immutable = true;
+        own->immutableLevels = 1;
+    }
+    return ensureTextureStorage(ctx, own.get()) ? own.get() : nullptr;
+}
+
+// Moves the images that fit the new storage into it.
+static void adoptLooseImages(Context* ctx, Texture* t) {
+    for (auto it = t->looseImages.begin(); it != t->looseImages.end();) {
+        const int face = it->first >> 8, level = it->first & 0xff;
+        const TexImageLevel& L = t->levels[face][level];
+        Texture* own = it->second.get();
+        if (!imageFitsStorage(t, L, level)) {
+            ++it;
+            continue;
+        }
+        if (own->mtl) {
+            if (own->bitExact) requireBitExact(ctx, t);
+            id<MTL4ComputeCommandEncoder> e = ctx->computeEncoder();
+            const NSUInteger slices = t->target == GL_TEXTURE_CUBE_MAP ? 1 : (NSUInteger)std::max(1, specLayers(t, L)) * (t->isCube() ? 6 : 1);
+            [e copyFromTexture:own->mtl sourceSlice:0 sourceLevel:0 toTexture:t->mtl destinationSlice:face destinationLevel:level
+                    sliceCount:slices levelCount:1];
+            [e barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageBlit | MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+            markTextureWrite(ctx, own);
+            markTextureWrite(ctx, t);
+        }
+        it = t->looseImages.erase(it);
+    }
+}
+
 bool ensureTextureStorage(Context* ctx, Texture* t) {
     if (t->target == GL_TEXTURE_BUFFER) return t->mtl != nil || ensureBufferTexture(ctx, t);
     if (t->viewParent) {
@@ -230,7 +277,7 @@ bool ensureTextureStorage(Context* ctx, Texture* t) {
     id<MTLTexture> nt = [ctx->dev->mtl newTextureWithDescriptor:td];
     if (nt && g_statsEnabled) statAddCaller("newTexture KB", __builtin_return_address(0), nt.allocatedSize >> 10);
     if (!nt) {
-        MGL_ERR("texture allocation failed (%dx%dx%d, %d levels, fmt %d)", w, h, d, levels, (int)fmt->mtl);
+        ctx->setError(GL_OUT_OF_MEMORY, "texture allocation failed (%dx%dx%d, %d layers, %d levels, fmt %d)", w, h, d, layers, levels, (int)fmt->mtl);
         return false;
     }
     if (!t->label.empty()) nt.label = @(t->label.c_str());
@@ -268,6 +315,7 @@ bool ensureTextureStorage(Context* ctx, Texture* t) {
     }
     t->dropViews();
     t->lastUse = ctx->serial();
+    if (!t->looseImages.empty()) adoptLooseImages(ctx, t);
     return true;
 }
 
@@ -521,7 +569,7 @@ static bool sampleMemoHit(const Texture* t, const SamplerState& ss, GLenum sampl
     const Texture::SampleMemo& m = t->sampleMemo;
     return m.valid && m.specVersion == t->specVersion && m.samplerTarget == samplerTarget && m.mtl == t->mtl &&
            m.sparseRead == t->sparseRead && m.baseLevel == t->baseLevel && m.maxLevel == t->maxLevel &&
-           m.depthStencilMode == t->depthStencilMode && m.srgbDecode == t->srgbDecode &&
+           m.depthStencilMode == t->depthStencilMode &&
            !memcmp(m.swizzle, t->swizzle, sizeof m.swizzle) && m.sampler == ss;
 }
 
@@ -549,7 +597,6 @@ void textureSamplingViewInto(Context* ctx, Texture* t, const SamplerState& ss, G
         m.baseLevel = t->baseLevel;
         m.maxLevel = t->maxLevel;
         m.depthStencilMode = t->depthStencilMode;
-        m.srgbDecode = t->srgbDecode;
         memcpy(m.swizzle, t->swizzle, sizeof m.swizzle);
         m.sampler = ss;
     }
@@ -581,17 +628,16 @@ static void textureSamplingViewUncached(Context* ctx, Texture* t, const SamplerS
     } else if (depthStencilFmt) {
         pf = MTLPixelFormatDepth32Float_Stencil8;  // depth aspect is sampled
     }
-    if (f->srgb && t->srgbDecode == GL_SKIP_DECODE_EXT) {
-        switch (pf) {
-        case MTLPixelFormatRGBA8Unorm_sRGB: pf = MTLPixelFormatRGBA8Unorm; break;
-        case MTLPixelFormatBGRA8Unorm_sRGB: pf = MTLPixelFormatBGRA8Unorm; break;
-        case MTLPixelFormatBC1_RGBA_sRGB: pf = MTLPixelFormatBC1_RGBA; break;
-        case MTLPixelFormatBC2_RGBA_sRGB: pf = MTLPixelFormatBC2_RGBA; break;
-        case MTLPixelFormatBC3_RGBA_sRGB: pf = MTLPixelFormatBC3_RGBA; break;
-        case MTLPixelFormatBC7_RGBAUnorm_sRGB: pf = MTLPixelFormatBC7_RGBAUnorm; break;
-        default: break;
+    if (!sampleStencil && isDepthOrStencil(f) && !ctx->coreProfile) {
+        // DEPTH_TEXTURE_MODE: which kind of color texture a depth texture reads as
+        switch (t->depthMode) {
+        case GL_LUMINANCE: base = {MTLTextureSwizzleRed, MTLTextureSwizzleRed, MTLTextureSwizzleRed, MTLTextureSwizzleOne}; break;
+        case GL_INTENSITY: base = {MTLTextureSwizzleRed, MTLTextureSwizzleRed, MTLTextureSwizzleRed, MTLTextureSwizzleRed}; break;
+        case GL_ALPHA: base = {MTLTextureSwizzleZero, MTLTextureSwizzleZero, MTLTextureSwizzleZero, MTLTextureSwizzleRed}; break;
+        default: break;  // GL_RED
         }
     }
+    if (f->srgb && ss.srgbDecode == GL_SKIP_DECODE_EXT) pf = linearPixelFormat(pf);
     MTLTextureSwizzleChannels sw;
     sw.red = glSwizzleToMTL(t->swizzle[0], base);
     sw.green = glSwizzleToMTL(t->swizzle[1], base);
@@ -787,6 +833,28 @@ id<MTLTexture> dummyTexture(Context* ctx, MTLTextureType type, FmtKind kind) {
 // ---------------------------------------------------------------------------
 // uploads
 // ---------------------------------------------------------------------------
+// Bytes of one datum of `type` (a whole pixel for packed types): PBO offsets must be multiples.
+static int typeDatumBytes(GLenum type) {
+    switch (type) {
+    case GL_UNSIGNED_BYTE: case GL_BYTE: case GL_UNSIGNED_BYTE_3_3_2: case GL_UNSIGNED_BYTE_2_3_3_REV: return 1;
+    case GL_UNSIGNED_SHORT: case GL_SHORT: case GL_HALF_FLOAT: case GL_UNSIGNED_SHORT_5_6_5: case GL_UNSIGNED_SHORT_5_6_5_REV:
+    case GL_UNSIGNED_SHORT_4_4_4_4: case GL_UNSIGNED_SHORT_4_4_4_4_REV: case GL_UNSIGNED_SHORT_5_5_5_1: case GL_UNSIGNED_SHORT_1_5_5_5_REV:
+        return 2;
+    case GL_FLOAT_32_UNSIGNED_INT_24_8_REV: return 8;
+    default: return 4;
+    }
+}
+
+bool pboOffsetMisaligned(const Buffer* pbo, const void* pixels, GLenum type) {
+    return pbo && ((uintptr_t)pixels % typeDatumBytes(type)) != 0;
+}
+
+PixelStore pixelStoreFor(const PixelStore& ps, GLenum target) {
+    PixelStore r = ps;
+    if (target != GL_TEXTURE_3D && target != GL_TEXTURE_2D_ARRAY && target != GL_TEXTURE_CUBE_MAP_ARRAY) r.skipImages = r.imageHeight = 0;
+    return r;
+}
+
 const void* resolveUnpackSource(Context* ctx, const void* pixels, size_t needed, bool* err) {
     *err = false;
     if (Buffer* pbo = ctx->pixelUnpackBuffer.get()) {
@@ -882,6 +950,7 @@ void uploadTexSubImage(Context* ctx, Texture* t, int level, int face, int x, int
                        GLenum type, const void* pixels) {
     if (w <= 0 || h <= 0 || d <= 0) return;
     if (!ensureTextureStorage(ctx, t)) return;
+    if (Texture* own = looseImage(ctx, t, face, level)) return uploadTexSubImage(ctx, own, 0, 0, x, y, z, w, h, d, format, type, pixels);
     const FormatInfo* f = t->storageFmt;
     // 1D arrays: GL "height" is the layer index.
     int sliceBase = face, mx = x, my = y, mz = z, mw = w, mh = h, md = d;
@@ -895,8 +964,9 @@ void uploadTexSubImage(Context* ctx, Texture* t, int level, int face, int x, int
         mz = 0;
     }
     if (level >= t->storageLevels) return;
-    ClientLayout cl = clientLayout(format, type, w, h, ctx->unpack);
-    size_t need = clientImageSize(format, type, w, h, d, ctx->unpack);
+    const PixelStore ps = pixelStoreFor(ctx->unpack, t->target);
+    ClientLayout cl = clientLayout(format, type, w, h, ps);
+    size_t need = clientImageSize(format, type, w, h, d, ps);
     if (ctx->pixelUnpackBuffer && f->comp != Comp::D32F_S8 && f->comp != Comp::Compressed && !ctx->unpack.swapBytes &&
         directUploadCompatible(f, format, type) && t->target != GL_TEXTURE_1D_ARRAY && need >= cl.skipBytes &&
         copyFromUnpackBuffer(ctx, t, (size_t)pixels + cl.skipBytes, need - cl.skipBytes, cl.rowStride, cl.imageStride, f->bytesPerPixel, level,
@@ -910,6 +980,7 @@ void uploadTexSubImage(Context* ctx, Texture* t, int level, int face, int x, int
     size_t imageBytes = rowBytes * h;
     if (f->comp == Comp::D32F_S8) {
         // Depth and stencil go through separate staging planes.
+        const size_t image = (size_t)w * mh;  // texels per slice (a row of a 1D array)
         UploadAlloc dp = ctx->upload((size_t)w * 4 * h * d, 16);
         UploadAlloc sp = ctx->upload((size_t)w * h * d, 16);
         std::vector<uint8_t> tmp((size_t)w * 8 * h);
@@ -923,9 +994,9 @@ void uploadTexSubImage(Context* ctx, Texture* t, int level, int face, int x, int
         }
         bool hasDepth = format != GL_STENCIL_INDEX, hasStencil = format == GL_DEPTH_STENCIL || format == GL_STENCIL_INDEX;
         if (hasDepth)
-            copyStagingToTexture(ctx, t, dp, (size_t)w * 4, (size_t)w * 4 * h, level, sliceBase, mx, my, mz, mw, mh, md, MTLBlitOptionDepthFromDepthStencil);
+            copyStagingToTexture(ctx, t, dp, (size_t)w * 4, image * 4, level, sliceBase, mx, my, mz, mw, mh, md, MTLBlitOptionDepthFromDepthStencil);
         if (hasStencil)
-            copyStagingToTexture(ctx, t, sp, (size_t)w, (size_t)w * h, level, sliceBase, mx, my, mz, mw, mh, md, MTLBlitOptionStencilFromDepthStencil);
+            copyStagingToTexture(ctx, t, sp, (size_t)w, image, level, sliceBase, mx, my, mz, mw, mh, md, MTLBlitOptionStencilFromDepthStencil);
         return;
     }
     if (f->comp == Comp::Compressed) {
@@ -955,6 +1026,7 @@ void uploadTexSubImage(Context* ctx, Texture* t, int level, int face, int x, int
 void uploadCompressedSubImage(Context* ctx, Texture* t, int level, int face, int x, int y, int z, int w, int h, int d, GLsizei imageSize,
                               const void* data) {
     if (!ensureTextureStorage(ctx, t)) return;
+    if (Texture* own = looseImage(ctx, t, face, level)) return uploadCompressedSubImage(ctx, own, 0, 0, x, y, z, w, h, d, imageSize, data);
     const FormatInfo* f = t->storageFmt;
     size_t rowBytes = storageRowBytes(f, w);
     size_t imgBytes = storageImageBytes(f, w, h);
@@ -992,39 +1064,33 @@ void uploadCompressedSubImage(Context* ctx, Texture* t, int level, int face, int
     copyStagingToTexture(ctx, t, up, rowBytes, imgBytes, level, slice, x, y, mz, cw, ch, d);
 }
 
-// Reads back a texture region (storage layout) into CPU memory. Synchronous.
+// Reads back a region of `d` consecutive slices (3D: depth planes) in storage layout into CPU memory, image after image.
+// Synchronous.
 bool readTextureRegion(Context* ctx, id<MTLTexture> tex, int level, int slice, int x, int y, int w, int h, std::vector<uint8_t>& out,
-                       size_t& rowBytes, const FormatInfo* f, MTLBlitOption opt) {
+                       size_t& rowBytes, const FormatInfo* f, MTLBlitOption opt, int d) {
     size_t bpp = f->bytesPerPixel;
     if (opt == MTLBlitOptionDepthFromDepthStencil) bpp = 4;
     if (opt == MTLBlitOptionStencilFromDepthStencil) bpp = 1;
     rowBytes = (size_t)w * bpp;
     if (f->comp == Comp::Compressed) rowBytes = storageRowBytes(f, w);
-    size_t imgBytes = f->comp == Comp::Compressed ? storageImageBytes(f, w, h) : rowBytes * h;
-    id<MTLBuffer> buf = ctx->dev->newBuffer(std::max<size_t>(imgBytes, 16));
-    id<MTLTexture> src = tex;
-    if (tex.sampleCount > 1) {
-        MGL_WARN("readback of multisampled texture not resolved");
-    }
-    // 3D textures: the GL layer is a depth plane, not a slice
-    int z = 0;
-    if (src.textureType == MTLTextureType3D) {
-        z = slice;
-        slice = 0;
-    }
+    const size_t imgBytes = f->comp == Comp::Compressed ? storageImageBytes(f, w, h) : rowBytes * h;
+    id<MTLBuffer> buf = ctx->dev->newBuffer(std::max<size_t>(imgBytes * d, 16));
+    if (!buf) return ctx->setError(GL_OUT_OF_MEMORY), false;
+    if (tex.sampleCount > 1) MGL_WARN("readback of multisampled texture not resolved");
     id<MTL4ComputeCommandEncoder> e = ctx->computeEncoder();
     // Sparse textures: writes to unmapped tiles linger in the (virtually tagged) GPU caches until
     // flushed with ResourceAlias visibility (see readBuffer).
-    if (src.isSparse)
+    if (tex.isSparse)
         [e barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit
                  visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias];
-    [e copyFromTexture:src sourceSlice:slice sourceLevel:level sourceOrigin:MTLOriginMake(x, y, z) sourceSize:MTLSizeMake(w, h, 1)
-              toBuffer:buf destinationOffset:0 destinationBytesPerRow:rowBytes destinationBytesPerImage:imgBytes options:opt];
-    uint64_t s = ctx->serial();
+    const bool is3D = tex.textureType == MTLTextureType3D;  // its GL layers are depth planes, not slices
+    for (int i = 0; i < (is3D ? 1 : d); i++)
+        [e copyFromTexture:tex sourceSlice:is3D ? 0 : slice + i sourceLevel:level sourceOrigin:MTLOriginMake(x, y, is3D ? slice : 0)
+                sourceSize:MTLSizeMake(w, h, is3D ? d : 1) toBuffer:buf destinationOffset:i * imgBytes destinationBytesPerRow:rowBytes
+            destinationBytesPerImage:imgBytes options:opt];
     ctx->finish();
-    (void)s;
-    out.resize(imgBytes);
-    memcpy(out.data(), bufferContents(buf), imgBytes);
+    out.resize(imgBytes * d);
+    memcpy(out.data(), bufferContents(buf), imgBytes * d);
     ctx->dev->releaseAfter(buf, 0);
     return true;
 }
@@ -1036,12 +1102,8 @@ void markTextureWrite(Context* ctx, Texture* t) {
 
 id<MTLTexture> attachmentWriteView(Context* ctx, const Attachment& a, id<MTLTexture> t) {
     if (ctx->framebufferSRGB || !t || !(t.usage & MTLTextureUsagePixelFormatView)) return t;
-    MTLPixelFormat lin;
-    switch (t.pixelFormat) {
-    case MTLPixelFormatRGBA8Unorm_sRGB: lin = MTLPixelFormatRGBA8Unorm; break;
-    case MTLPixelFormatBGRA8Unorm_sRGB: lin = MTLPixelFormatBGRA8Unorm; break;
-    default: return t;
-    }
+    const MTLPixelFormat lin = linearPixelFormat(t.pixelFormat);
+    if (lin == t.pixelFormat) return t;
     if (a.type == GL_RENDERBUFFER && a.rb) {
         if (!a.rb->linearView) a.rb->linearView = [t newTextureViewWithPixelFormat:lin];
         return a.rb->linearView;

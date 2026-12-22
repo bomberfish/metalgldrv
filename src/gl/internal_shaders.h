@@ -37,7 +37,12 @@ struct BlitParams {
     enum What { Color, Depth, Stencil } what = Color;
     MTLScissorRect scissor;
     bool scissored = false;
+    // Color, not for integer formats: what the shader sees of src
+    MTLTextureSwizzleChannels swizzle = MTLTextureSwizzleChannelsDefault;
 };
+inline bool isDefaultSwizzle(const MTLTextureSwizzleChannels& s) {
+    return s.red == MTLTextureSwizzleRed && s.green == MTLTextureSwizzleGreen && s.blue == MTLTextureSwizzleBlue && s.alpha == MTLTextureSwizzleAlpha;
+}
 // Blits into an explicit destination texture via its own render pass.
 void blitToTexture(Context* ctx, const BlitParams& p, id<MTLTexture> dst, int dstLevel, int dstSlice);
 

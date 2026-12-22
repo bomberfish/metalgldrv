@@ -659,7 +659,8 @@ void blitToTexture(Context* ctx, const BlitParams& bpIn, id<MTLTexture> dst, int
         memcpy(qa.cpu, &q, sizeof q);
         // The blit shaders use array textures; create a 2D-array view if needed.
         id<MTLTexture> src = bp.src;
-        if (src.textureType != MTLTextureType2DArray) {
+        const bool swizzled = !isDefaultSwizzle(bp.swizzle);
+        if (src.textureType != MTLTextureType2DArray || swizzled) {
             MTLPixelFormat vf = src.pixelFormat;
             if (bp.what == BlitParams::Stencil) {
                 vf = vf == MTLPixelFormatDepth32Float_Stencil8 ? MTLPixelFormatX32_Stencil8 : vf;
@@ -668,8 +669,10 @@ void blitToTexture(Context* ctx, const BlitParams& bpIn, id<MTLTexture> dst, int
             if (src.textureType == MTLTextureType2DMultisample) {
                 MGL_WARN("blit from multisample texture without resolve");
             }
-            src = [src newTextureViewWithPixelFormat:vf textureType:MTLTextureType2DArray levels:NSMakeRange(0, src.mipmapLevelCount)
-                                              slices:NSMakeRange(0, slices)];
+            const NSRange levels = NSMakeRange(0, src.mipmapLevelCount);
+            src = swizzled ? [src newTextureViewWithPixelFormat:vf textureType:MTLTextureType2DArray levels:levels slices:NSMakeRange(0, slices)
+                                                        swizzle:bp.swizzle]
+                           : [src newTextureViewWithPixelFormat:vf textureType:MTLTextureType2DArray levels:levels slices:NSMakeRange(0, slices)];
             Device::get()->retainUntil(src, ctx->serial());
         } else if (bp.what == BlitParams::Stencil && src.pixelFormat == MTLPixelFormatDepth32Float_Stencil8) {
             src = [src newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8];

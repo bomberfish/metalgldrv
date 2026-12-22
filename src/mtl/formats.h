@@ -44,6 +44,8 @@ struct FormatInfo {
 const FormatInfo* formatInfo(GLenum internalFormat);
 const FormatInfo* resolveInternalFormat(GLenum internalFormat, GLenum format, GLenum type);
 const FormatInfo* formatInfoForMTL(MTLPixelFormat f);
+// The format of the same layout without sRGB encoding, `f` itself if it has none.
+MTLPixelFormat linearPixelFormat(MTLPixelFormat f);
 // Storage format of a texture over an IOSurface (CGLTexImageIOSurface2D) given as (internalFormat, format, type), as
 // Apple's OpenGL accepts them; nullptr if unsupported. GL_BGRA data gets BGRA8 storage (B, G, R, A in memory).
 const FormatInfo* iosurfaceFormat(GLenum internalFormat, GLenum format, GLenum type);
@@ -114,7 +116,8 @@ void convertToStorage(const FormatInfo* f, GLenum format, GLenum type, const voi
 // Converts Metal storage -> client pixels (glReadPixels / glGetTexImage).
 void convertFromStorage(const FormatInfo* f, GLenum format, GLenum type, const void* src, size_t srcRowStride,
                         void* dst, size_t dstRowStride, int width, int height, bool swapBytes,
-                        bool depthPlane = true, bool clampColor = false);  // clampColor: CLAMP_READ_COLOR
+                        bool readPixels = false, bool clampColor = false);
+// readPixels: glReadPixels, where luminance is R + G + B (it is R for glGetTexImage); clampColor: CLAMP_READ_COLOR
 
 // Size in bytes of one tightly packed image in Metal storage.
 size_t storageRowBytes(const FormatInfo* f, int width);

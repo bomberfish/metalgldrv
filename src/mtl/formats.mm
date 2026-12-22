@@ -97,6 +97,8 @@ static const FormatInfo kFormats[] = {
 {GL_ALPHA8,                 MTLPixelFormatR8Unorm,                 GL_ALPHA,              FmtKind::Unorm,   Comp::U8,    1, 1, 1, 1, 0, 1, 1, SWZ(Zero, Zero, Zero, Red),   {3,0,1,2}, 0, 0, 0, 8, 0, 0, UN},
 {GL_ALPHA16,                MTLPixelFormatR16Unorm,                GL_ALPHA,              FmtKind::Unorm,   Comp::U16,   1, 2, 1, 1, 0, 1, 1, SWZ(Zero, Zero, Zero, Red),   {3,0,1,2}, 0, 0, 0,16, 0, 0, UN},
 {GL_LUMINANCE8,             MTLPixelFormatR8Unorm,                 GL_LUMINANCE,          FmtKind::Unorm,   Comp::U8,    1, 1, 1, 1, 0, 1, 1, SWZ(Red, Red, Red, One),      {0,1,2,3}, 8, 8, 8, 0, 0, 0, UN},
+{GL_SLUMINANCE8,            MTLPixelFormatRGBA8Unorm_sRGB,         GL_LUMINANCE,          FmtKind::Unorm,   Comp::U8,    4, 4, 1, 1, 1, 0, 1, RGB1, {0,0,0,3}, 8, 8, 8, 0, 0, 0, UN},
+{GL_SLUMINANCE8_ALPHA8,     MTLPixelFormatRGBA8Unorm_sRGB,         GL_LUMINANCE_ALPHA,    FmtKind::Unorm,   Comp::U8,    4, 4, 1, 1, 1, 0, 1, IDENT,{0,0,0,3}, 8, 8, 8, 8, 0, 0, UN},
 {GL_LUMINANCE16,            MTLPixelFormatR16Unorm,                GL_LUMINANCE,          FmtKind::Unorm,   Comp::U16,   1, 2, 1, 1, 0, 1, 1, SWZ(Red, Red, Red, One),      {0,1,2,3},16,16,16, 0, 0, 0, UN},
 {GL_LUMINANCE8_ALPHA8,      MTLPixelFormatRG8Unorm,                GL_LUMINANCE_ALPHA,    FmtKind::Unorm,   Comp::U8,    2, 2, 1, 1, 0, 1, 1, SWZ(Red, Red, Red, Green),    {0,3,1,2}, 8, 8, 8, 8, 0, 0, UN},
 {GL_LUMINANCE16_ALPHA16,    MTLPixelFormatRG16Unorm,               GL_LUMINANCE_ALPHA,    FmtKind::Unorm,   Comp::U16,   2, 4, 1, 1, 0, 1, 1, SWZ(Red, Red, Red, Green),    {0,3,1,2},16,16,16,16, 0, 0, UN},
@@ -178,6 +180,24 @@ static const FormatInfo kBgraFormats[] = {
 {GL_RGB8,         MTLPixelFormatBGRA8Unorm,      GL_RGB,  FmtKind::Unorm, Comp::U8, 4, 4, 1, 1, 0, 1, 1, RGB1, {2,1,0,3}, 8, 8, 8, 0, 0, 0, UN},
 };
 // clang-format on
+
+MTLPixelFormat linearPixelFormat(MTLPixelFormat f) {
+    switch (f) {
+    case MTLPixelFormatRGBA8Unorm_sRGB: return MTLPixelFormatRGBA8Unorm;
+    case MTLPixelFormatBGRA8Unorm_sRGB: return MTLPixelFormatBGRA8Unorm;
+    case MTLPixelFormatBC1_RGBA_sRGB: return MTLPixelFormatBC1_RGBA;
+    case MTLPixelFormatBC2_RGBA_sRGB: return MTLPixelFormatBC2_RGBA;
+    case MTLPixelFormatBC3_RGBA_sRGB: return MTLPixelFormatBC3_RGBA;
+    case MTLPixelFormatBC7_RGBAUnorm_sRGB: return MTLPixelFormatBC7_RGBAUnorm;
+    case MTLPixelFormatEAC_RGBA8_sRGB: return MTLPixelFormatEAC_RGBA8;
+    case MTLPixelFormatETC2_RGB8_sRGB: return MTLPixelFormatETC2_RGB8;
+    case MTLPixelFormatETC2_RGB8A1_sRGB: return MTLPixelFormatETC2_RGB8A1;
+    default:
+        if (f >= MTLPixelFormatASTC_4x4_sRGB && f <= MTLPixelFormatASTC_12x12_sRGB)
+            return (MTLPixelFormat)(f - MTLPixelFormatASTC_4x4_sRGB + MTLPixelFormatASTC_4x4_LDR);
+        return f;
+    }
+}
 
 const FormatInfo* formatInfoForMTL(MTLPixelFormat f) {
     for (auto& e : kFormats)
@@ -316,10 +336,12 @@ const FormatInfo* resolveInternalFormat(GLenum internalFormat, GLenum format, GL
         return formatInfo(type == GL_FLOAT_32_UNSIGNED_INT_24_8_REV ? GL_DEPTH32F_STENCIL8 : GL_DEPTH24_STENCIL8);
     case GL_STENCIL_INDEX: return formatInfo(GL_STENCIL_INDEX8);
     case GL_ALPHA: case GL_ALPHA4: case GL_ALPHA12: case GL_COMPRESSED_ALPHA: return formatInfo(GL_ALPHA8);
-    case GL_LUMINANCE: case GL_LUMINANCE4: case GL_LUMINANCE12: case GL_COMPRESSED_LUMINANCE: case GL_SLUMINANCE: case GL_SLUMINANCE8:
+    case GL_LUMINANCE: case GL_LUMINANCE4: case GL_LUMINANCE12: case GL_COMPRESSED_LUMINANCE:
         return formatInfo(GL_LUMINANCE8);
+    case GL_SLUMINANCE: case GL_SLUMINANCE8: case GL_COMPRESSED_SLUMINANCE: return formatInfo(GL_SLUMINANCE8);
+    case GL_SLUMINANCE_ALPHA: case GL_SLUMINANCE8_ALPHA8: case GL_COMPRESSED_SLUMINANCE_ALPHA: return formatInfo(GL_SLUMINANCE8_ALPHA8);
     case GL_LUMINANCE_ALPHA: case GL_LUMINANCE4_ALPHA4: case GL_LUMINANCE6_ALPHA2: case GL_LUMINANCE12_ALPHA4:
-    case GL_LUMINANCE12_ALPHA12: case GL_COMPRESSED_LUMINANCE_ALPHA: case GL_SLUMINANCE_ALPHA: case GL_SLUMINANCE8_ALPHA8:
+    case GL_LUMINANCE12_ALPHA12: case GL_COMPRESSED_LUMINANCE_ALPHA:
         return formatInfo(GL_LUMINANCE8_ALPHA8);
     case GL_INTENSITY: case GL_INTENSITY4: case GL_INTENSITY12: case GL_COMPRESSED_INTENSITY: return formatInfo(GL_INTENSITY8);
     case GL_DEPTH_COMPONENT24: case GL_DEPTH_COMPONENT32: return formatInfo(internalFormat);
@@ -830,11 +852,6 @@ void encodeStorage(const FormatInfo* f, const Px& px, uint8_t* dst, GLenum srcFo
         c[k] = px.f[src];
         ci[k] = px.isInt ? px.i[src] : (int64_t)px.f[src];
     }
-    // Luminance/intensity storage from luminance client data: channel0 = L(=R)
-    if ((f->baseFormat == GL_LUMINANCE || f->baseFormat == GL_INTENSITY || f->baseFormat == GL_LUMINANCE_ALPHA)) {
-        c[0] = px.f[0];
-        if (f->baseFormat == GL_LUMINANCE_ALPHA) c[1] = px.f[3];
-    }
     int n = f->channels;
     switch (f->comp) {
     case Comp::U8:
@@ -939,11 +956,10 @@ void decodeStorage(const FormatInfo* f, const uint8_t* src, Px& px) {
     float rgba[4] = {0, 0, 0, 1};
     int64_t irgba[4] = {0, 0, 0, 1};
     for (int k = 0; k < n; k++) { rgba[f->order[k]] = c[k]; irgba[f->order[k]] = ci[k]; }
-    if (f->baseFormat == GL_LUMINANCE || f->baseFormat == GL_INTENSITY) {
-        rgba[1] = rgba[2] = rgba[0];
-        if (f->baseFormat == GL_INTENSITY) rgba[3] = rgba[0];
-    } else if (f->baseFormat == GL_LUMINANCE_ALPHA) {
-        rgba[0] = c[0]; rgba[1] = rgba[2] = c[0]; rgba[3] = c[1];
+    // Luminance and intensity read back as red (glGetTexImage, glReadPixels)
+    if (f->baseFormat == GL_LUMINANCE || f->baseFormat == GL_INTENSITY || f->baseFormat == GL_LUMINANCE_ALPHA) {
+        rgba[1] = rgba[2] = 0;
+        if (f->baseFormat != GL_LUMINANCE_ALPHA) rgba[3] = 1;
     } else if (f->baseFormat == GL_RGB || f->baseFormat == GL_RG || f->baseFormat == GL_RED) {
         rgba[3] = 1; irgba[3] = 1;
         if (f->baseFormat != GL_RGB) { rgba[2] = 0; irgba[2] = 0; }
@@ -962,7 +978,7 @@ void wr(uint8_t* p, T v, bool swap) {
     memcpy(p, &v, sizeof(T));
 }
 
-void encodeClient(GLenum format, GLenum type, const Px& px, uint8_t* p, bool swap, bool clampColor) {
+void encodeClient(GLenum format, GLenum type, const Px& px, uint8_t* p, bool swap, bool readPixels, bool clampColor) {
     if (format == GL_DEPTH_COMPONENT) {
         float d = px.depth;
         switch (type) {
@@ -996,8 +1012,9 @@ void encodeClient(GLenum format, GLenum type, const Px& px, uint8_t* p, bool swa
     clientMapping(format, map, isInt, lum);
     float c[4];
     int64_t ci[4];
+    const float red = readPixels && lum ? px.f[0] + px.f[1] + px.f[2] : px.f[0];
     for (int k = 0; k < 4; k++) {
-        c[k] = px.f[k];
+        c[k] = k ? px.f[k] : red;
         if (clampColor) c[k] = std::clamp(c[k], 0.0f, 1.0f);
         ci[k] = px.isInt ? px.i[k] : (int64_t)px.f[k];
     }
@@ -1155,7 +1172,7 @@ void convertToStorage(const FormatInfo* f, GLenum format, GLenum type, const voi
 }
 
 void convertFromStorage(const FormatInfo* f, GLenum format, GLenum type, const void* src, size_t srcRowStride,
-                        void* dst, size_t dstRowStride, int width, int height, bool swapBytes, bool depthPlane,
+                        void* dst, size_t dstRowStride, int width, int height, bool swapBytes, bool readPixels,
                         bool clampColor) {
     const uint8_t* s = (const uint8_t*)src;
     uint8_t* d = (uint8_t*)dst;
@@ -1205,7 +1222,7 @@ void convertFromStorage(const FormatInfo* f, GLenum format, GLenum type, const v
         for (int x = 0; x < width; x++) {
             Px px;
             decodeStorage(f, sr + x * f->bytesPerPixel, px);
-            encodeClient(format, type, px, dr + x * ps, swapBytes, needClamp);
+            encodeClient(format, type, px, dr + x * ps, swapBytes, readPixels, needClamp);
         }
     }
 }

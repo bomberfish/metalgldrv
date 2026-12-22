@@ -40,6 +40,13 @@ static Texture* paramTexForTarget(Context* ctx, GLenum target) {
     }
 }
 
+void generateMipmaps(Context* ctx, Texture* t);
+
+// GL_GENERATE_MIPMAP: after a change of `level`.
+static void autoMipmap(Context* ctx, Texture* t, int level) {
+    if (t->generateMipmapHint && level == t->baseLevel) generateMipmaps(ctx, t);
+}
+
 static Texture* namedTex(Context* ctx, GLuint name) {
     Texture* t = ctx->share->textures.get(name);
     if (!t) ctx->setError(GL_INVALID_OPERATION, "texture %u does not exist", name);
@@ -177,22 +184,33 @@ static void defineLevel(Texture* t, int face, int level, int w, int h, int d, GL
     L.depth = d;
     L.internalFormat = internalFormat;
     L.fmt = f;
+    if (changed) t->looseImages.erase(face << 8 | level);
     if (t->iosurface) t->storageDirty = true;  // detaches the IOSurface (ensureTextureStorage)
     else if (changed) {
         // Storage may need reallocation if this level no longer fits.
         if (!t->mtl) t->storageDirty = true;
         else {
             int ref = textureStorageLevelFor(t);
-            int sw = std::max(1, t->storageW >> level), sh = std::max(1, t->storageH >> level);
-            int sd = t->target == GL_TEXTURE_3D ? std::max(1, t->storageD >> level) : d;
-            bool fits = f == t->storageFmt && level < t->storageLevels && w == sw &&
-                        (t->target == GL_TEXTURE_1D || t->target == GL_TEXTURE_1D_ARRAY || h == sh) && (t->target != GL_TEXTURE_3D || d == sd);
-            if (t->target == GL_TEXTURE_2D_ARRAY || t->target == GL_TEXTURE_CUBE_MAP_ARRAY)
-                fits = fits && d == (t->target == GL_TEXTURE_CUBE_MAP_ARRAY ? t->storageLayers * 6 : t->storageLayers);
-            if (t->target == GL_TEXTURE_1D_ARRAY) fits = fits && h == t->storageLayers;
-            if (!fits || level == ref) t->storageDirty = true;
+            if (level == ref || !imageFitsStorage(t, L, level)) t->storageDirty = true;
         }
     }
+}
+// Whether a w x h x d image (layers in h or d as for glTexImage*) at `level` is within the size limits.
+static bool imageSizeOk(GLenum target, int level, int w, int h, int d) {
+    auto fits = [&](int v, int max) { return ((int64_t)v << level) <= max; };
+    switch (target) {
+    case GL_TEXTURE_3D: case GL_PROXY_TEXTURE_3D: return fits(w, 2048) && fits(h, 2048) && fits(d, 2048);
+    case GL_TEXTURE_1D_ARRAY: case GL_PROXY_TEXTURE_1D_ARRAY: return fits(w, 16384) && h <= 2048;
+    default: return fits(w, 16384) && fits(h, 16384) && d <= 2048;
+    }
+}
+
+// The proxy texture of `target`, its image of `level` set to the given one if that would be possible (`fits`), else empty.
+static void setProxyImage(Context* ctx, GLenum target, int level, int w, int h, int d, GLenum internalFormat, const FormatInfo* f, bool fits) {
+    Ref<Texture>& pt = ctx->proxyTextures[target];
+    if (!pt) pt = newTexture(target);
+    pt->levels[0][level] = fits ? TexImageLevel{w, h, d, internalFormat, f} : TexImageLevel();
+    pt->specVersion++;
 }
 
 static void texImage(Context* ctx, GLenum target, GLint level, GLint internalformat, GLsizei w, GLsizei h, GLsizei d, GLint border,
@@ -200,10 +218,12 @@ static void texImage(Context* ctx, GLenum target, GLint level, GLint internalfor
     if (!validTexTarget(target, dims)) return ctx->setError(GL_INVALID_ENUM);
     if (level < 0 || level >= Texture::kMaxLevels) return ctx->setError(GL_INVALID_VALUE);
     if (w < 0 || h < 0 || d < 0 || border != 0) return ctx->setError(GL_INVALID_VALUE);
-    if (w > 16384 || h > 16384 || d > 2048) return ctx->setError(GL_INVALID_VALUE);
+    const bool sizeOk = imageSizeOk(target, level, w, h, d);
+    if (!sizeOk && !isProxy(target)) return ctx->setError(GL_INVALID_VALUE);
     if (GLenum e = pixelFormatTypeError(format, type)) return ctx->setError(e, "bad format/type 0x%x/0x%x", format, type);
     const FormatInfo* f = resolveInternalFormat(internalformat, format, type);
     if (!f) return ctx->setError(GL_INVALID_VALUE, "unsupported internal format 0x%x", internalformat);
+    if (pboOffsetMisaligned(ctx->pixelUnpackBuffer.get(), pixels, type)) return ctx->setError(GL_INVALID_OPERATION, "unaligned PBO offset");
     if (GLenum e = texImageFormatError(f, format, type, target))
         return ctx->setError(e, "format 0x%x/type 0x%x incompatible with internal format 0x%x", format, type, internalformat);
     // Compressed formats have no 1D images (4x4 blocks), and only some support 3D.
@@ -230,24 +250,7 @@ static void texImage(Context* ctx, GLenum target, GLint level, GLint internalfor
         // No CPU encoder for this format (ASTC): store the image uncompressed.
         f = formatInfo(f->srgb ? GL_SRGB8_ALPHA8 : GL_RGBA8);
     }
-    if (isProxy(target)) {
-        // Proxy: record the level if it would succeed, otherwise clear it (GL 4.6 §8.22).
-        Ref<Texture>& pt = ctx->proxyTextures[target];
-        if (!pt) {
-            pt = newTexture(target);
-            pt->target = target;
-        }
-        int maxDim = (target == GL_PROXY_TEXTURE_3D || target == GL_PROXY_TEXTURE_2D_ARRAY) ? 2048 : 16384;
-        bool fits = w <= 16384 && (dims < 2 || h <= 16384) && (dims < 3 || d <= 2048) && (w >> level) <= maxDim;
-        int face = 0;
-        if (fits) {
-            pt->levels[face][level] = TexImageLevel{w, dims >= 2 ? h : 1, dims >= 3 ? d : 1, (GLenum)internalformat, f};
-            pt->specVersion++;
-        } else {
-            for (int l = 0; l < Texture::kMaxLevels; l++) pt->levels[face][l] = TexImageLevel();
-        }
-        return;
-    }
+    if (isProxy(target)) return setProxyImage(ctx, target, level, w, dims >= 2 ? h : 1, dims >= 3 ? d : 1, (GLenum)internalformat, f, sizeOk);
     if (isCubeFace(target) && w != h) return ctx->setError(GL_INVALID_VALUE);
     Texture* t = texForTarget(ctx, target);
     if (!t) return;
@@ -267,10 +270,7 @@ static void texImage(Context* ctx, GLenum target, GLint level, GLint internalfor
     if (pixels || ctx->pixelUnpackBuffer) {
         if (w && h && d) uploadTexSubImage(ctx, t, level, face, 0, 0, 0, w, h, d, format, type, pixels);
     }
-    if (t->generateMipmapHint && level == t->baseLevel) {
-        extern void generateMipmaps(Context*, Texture*);
-        generateMipmaps(ctx, t);
-    }
+    autoMipmap(ctx, t, level);
 }
 
 API void APIENTRY glTexImage1D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLint border, GLenum format, GLenum type,
@@ -291,22 +291,6 @@ API void APIENTRY glTexImage3D(GLenum target, GLint level, GLint internalformat,
     texImage(ctx, target, level, internalformat, width, height, depth, border, format, type, pixels, 3);
 }
 
-// Bytes of one datum of `type` (a whole pixel for packed types): PBO offsets must be multiples.
-static int typeDatumBytes(GLenum type) {
-    switch (type) {
-    case GL_UNSIGNED_BYTE: case GL_BYTE: case GL_UNSIGNED_BYTE_3_3_2: case GL_UNSIGNED_BYTE_2_3_3_REV: return 1;
-    case GL_UNSIGNED_SHORT: case GL_SHORT: case GL_HALF_FLOAT: case GL_UNSIGNED_SHORT_5_6_5: case GL_UNSIGNED_SHORT_5_6_5_REV:
-    case GL_UNSIGNED_SHORT_4_4_4_4: case GL_UNSIGNED_SHORT_4_4_4_4_REV: case GL_UNSIGNED_SHORT_5_5_5_1: case GL_UNSIGNED_SHORT_1_5_5_5_REV:
-        return 2;
-    case GL_FLOAT_32_UNSIGNED_INT_24_8_REV: return 8;
-    default: return 4;
-    }
-}
-
-static bool pboOffsetMisaligned(Buffer* pbo, const void* pixels, GLenum type) {
-    return pbo && ((uintptr_t)pixels % typeDatumBytes(type)) != 0;
-}
-
 static void texSubImage(Context* ctx, Texture* t, GLenum target, GLint level, GLint x, GLint y, GLint z, GLsizei w, GLsizei h, GLsizei d,
                         GLenum format, GLenum type, const void* pixels) {
     if (level < 0 || level >= Texture::kMaxLevels) return ctx->setError(GL_INVALID_VALUE);
@@ -316,22 +300,23 @@ static void texSubImage(Context* ctx, Texture* t, GLenum target, GLint level, GL
     int face = faceIndex(target);
     if (t->target == GL_TEXTURE_CUBE_MAP && !isCubeFace(target)) {
         // DSA path on cube maps: z selects faces
-        face = z;
-        if (z < 0 || z + d > 6) return ctx->setError(GL_INVALID_VALUE);
+        if (z < 0 || (int64_t)z + d > 6) return ctx->setError(GL_INVALID_VALUE);
         for (int i = 0; i < d; i++) {
             const TexImageLevel& L = t->levels[z + i][level];
             if (!L.defined()) return ctx->setError(GL_INVALID_OPERATION);
+            if (x < 0 || y < 0 || (int64_t)x + w > L.width || (int64_t)y + h > L.height) return ctx->setError(GL_INVALID_VALUE);
+            if (GLenum e = texImageFormatError(L.fmt, format, type, t->target)) return ctx->setError(e);
         }
-        size_t per = clientImageSize(format, type, w, h, 1, ctx->unpack);
-        ClientLayout cl = clientLayout(format, type, w, h, ctx->unpack);
-        (void)per;
+        if (!w || !h || (!pixels && !ctx->pixelUnpackBuffer)) return;
+        const size_t stride = clientLayout(format, type, w, h, ctx->unpack).imageStride;
         for (int i = 0; i < d; i++)
-            uploadTexSubImage(ctx, t, level, z + i, x, y, 0, w, h, 1, format, type, (const uint8_t*)pixels + i * cl.imageStride);
+            uploadTexSubImage(ctx, t, level, z + i, x, y, 0, w, h, 1, format, type, (const uint8_t*)pixels + (ctx->unpack.skipImages + i) * stride);
         return;
     }
     const TexImageLevel& L = t->levels[face][level];
     if (!L.defined()) return ctx->setError(GL_INVALID_OPERATION, "texture %u (target 0x%x) level %d not defined", t->name, t->target, level);
-    if (x < 0 || y < 0 || z < 0 || x + w > L.width || y + h > L.height || z + d > L.depth) return ctx->setError(GL_INVALID_VALUE);
+    if (x < 0 || y < 0 || z < 0 || (int64_t)x + w > L.width || (int64_t)y + h > L.height || (int64_t)z + d > L.depth)
+        return ctx->setError(GL_INVALID_VALUE);
     if (GLenum e = texImageFormatError(L.fmt, format, type, t->target)) return ctx->setError(e);
     if (L.fmt->comp == Comp::Compressed) {
         // Uncompressed data into a compressed image: block-aligned regions only (§8.7), encoded on the CPU.
@@ -343,10 +328,7 @@ static void texSubImage(Context* ctx, Texture* t, GLenum target, GLint level, GL
     if (!w || !h || !d) return;
     if (!pixels && !ctx->pixelUnpackBuffer) return;
     uploadTexSubImage(ctx, t, level, face, x, y, z, w, h, d, format, type, pixels);
-    if (t->generateMipmapHint && level == t->baseLevel) {
-        extern void generateMipmaps(Context*, Texture*);
-        generateMipmaps(ctx, t);
-    }
+    autoMipmap(ctx, t, level);
 }
 
 API void APIENTRY glTexSubImage1D(GLenum target, GLint level, GLint xoffset, GLsizei width, GLenum format, GLenum type, const void* pixels) {
@@ -375,6 +357,7 @@ API void APIENTRY glTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLi
 API void APIENTRY glTextureSubImage1D(GLuint texture, GLint level, GLint xoffset, GLsizei width, GLenum format, GLenum type, const void* pixels) {
     MGL_CTX();
     Texture* t = namedTex(ctx, texture);
+    if (t && !validTexTarget(t->target, 1)) return ctx->setError(GL_INVALID_OPERATION, "wrong texture target 0x%x", t->target);
     if (t) texSubImage(ctx, t, t->target, level, xoffset, 0, 0, width, 1, 1, format, type, pixels);
 }
 
@@ -382,6 +365,7 @@ API void APIENTRY glTextureSubImage2D(GLuint texture, GLint level, GLint xoffset
                                       GLenum format, GLenum type, const void* pixels) {
     MGL_CTX();
     Texture* t = namedTex(ctx, texture);
+    if (t && (!validTexTarget(t->target, 2) || isCubeFace(t->target))) return ctx->setError(GL_INVALID_OPERATION, "wrong texture target 0x%x", t->target);
     if (t) texSubImage(ctx, t, t->target, level, xoffset, yoffset, 0, width, height, 1, format, type, pixels);
 }
 
@@ -389,6 +373,7 @@ API void APIENTRY glTextureSubImage3D(GLuint texture, GLint level, GLint xoffset
                                       GLsizei height, GLsizei depth, GLenum format, GLenum type, const void* pixels) {
     MGL_CTX();
     Texture* t = namedTex(ctx, texture);
+    if (t && !validTexTarget(t->target, 3) && t->target != GL_TEXTURE_CUBE_MAP) return ctx->setError(GL_INVALID_OPERATION, "wrong texture target 0x%x", t->target);
     if (t) texSubImage(ctx, t, t->target, level, xoffset, yoffset, zoffset, width, height, depth, format, type, pixels);
 }
 
@@ -403,7 +388,9 @@ static void compressedTexImage(Context* ctx, GLenum target, GLint level, GLenum 
     if ((target == GL_TEXTURE_3D && !compressedSupports3D(f)) || target == GL_TEXTURE_RECTANGLE || dims == 1)
         return ctx->setError(GL_INVALID_OPERATION);
     if ((size_t)imageSize != storageImageBytes(f, w, h) * (dims == 3 ? d : 1)) return ctx->setError(GL_INVALID_VALUE);
-    if (isProxy(target)) return;
+    const bool sizeOk = imageSizeOk(target, level, w, h, d);
+    if (isProxy(target)) return setProxyImage(ctx, target, level, w, h, dims == 3 ? d : 1, internalformat, f, sizeOk);
+    if (!sizeOk) return ctx->setError(GL_INVALID_VALUE);
     Texture* t = texForTarget(ctx, target);
     if (!t) return;
     if (t->immutable) return ctx->setError(GL_INVALID_OPERATION);
@@ -448,8 +435,15 @@ static void compressedSubImage(Context* ctx, Texture* t, GLenum target, GLint le
     }
     if (Buffer* pbo = ctx->pixelUnpackBuffer.get())
         if (pbo->mapped && !(pbo->mapAccess & GL_MAP_PERSISTENT_BIT)) return ctx->setError(GL_INVALID_OPERATION, "unpack buffer is mapped");
+    const bool cubeLayers = t->target == GL_TEXTURE_CUBE_MAP && !isCubeFace(target);  // DSA: z selects faces
     int face = faceIndex(target);
     if (level < 0 || level >= Texture::kMaxLevels) return ctx->setError(GL_INVALID_VALUE);
+    if (cubeLayers) {
+        if (z < 0 || d < 0 || (int64_t)z + d > 6) return ctx->setError(GL_INVALID_VALUE);
+        for (int i = 0; i < d; i++)
+            if (!t->levels[z + i][level].defined()) return ctx->setError(GL_INVALID_OPERATION, "compressed sub-image: cube map face not defined");
+        face = std::min(z, 5);
+    }
     const TexImageLevel& L = t->levels[face][level];
     if (!L.defined()) return ctx->setError(GL_INVALID_OPERATION, "compressed sub-image: texture %u level %d not defined", t->name, level);
     if (L.fmt->internalFormat != format && L.internalFormat != format)
@@ -459,12 +453,23 @@ static void compressedSubImage(Context* ctx, Texture* t, GLenum target, GLint le
     if (f->comp != Comp::Compressed) return ctx->setError(GL_INVALID_OPERATION, "compressed sub-image: texture %u is not compressed", t->name);
     if (x % f->blockW || y % f->blockH)
         return ctx->setError(GL_INVALID_OPERATION, "compressed sub-image: offset %d,%d not block aligned (texture %u)", x, y, t->name);
+    if (x < 0 || y < 0 || w < 0 || h < 0 || d < 0 || (int64_t)x + w > L.width || (int64_t)y + h > L.height || z < 0 ||
+        (int64_t)z + d > (cubeLayers ? 6 : L.depth))
+        return ctx->setError(GL_INVALID_VALUE);
     if ((w % f->blockW && x + w != L.width) || (h % f->blockH && y + h != L.height))
         return ctx->setError(GL_INVALID_OPERATION, "compressed sub-image: size %dx%d at %d,%d not block aligned in %dx%d level %d (texture %u)", w, h,
                              x, y, L.width, L.height, level, t->name);
-    if (x < 0 || y < 0 || x + w > L.width || y + h > L.height || z < 0 || z + d > L.depth) return ctx->setError(GL_INVALID_VALUE);
     if ((size_t)imageSize != storageImageBytes(f, w, h) * d)
         return ctx->setError(GL_INVALID_VALUE, "compressed sub-image: imageSize %d, expected %zu", imageSize, storageImageBytes(f, w, h) * d);
+    if (!w || !h || !d) return;
+    if (cubeLayers) {
+        const size_t image = storageImageBytes(f, w, h);
+        const CompressedLayout cl = compressedLayout(f, w, h, 3, ctx->unpack);
+        for (int i = 0; i < d; i++)  // face images are 2D: the skipped images go into the address
+            uploadCompressedSubImage(ctx, t, level, z + i, x, y, 0, w, h, 1, (GLsizei)image,
+                                     (const uint8_t*)data + cl.skipBytes - compressedLayout(f, w, h, 2, ctx->unpack).skipBytes + i * cl.imageStride);
+        return;
+    }
     uploadCompressedSubImage(ctx, t, level, face, x, y, z, w, h, d, imageSize, data);
 }
 
@@ -510,19 +515,23 @@ API void APIENTRY glCompressedTextureSubImage3D(GLuint texture, GLint level, GLi
 }
 
 // --- immutable storage ---
+static bool validStorageTarget(GLenum target, int dims) {
+    return (validTexTarget(target, dims) && !isCubeFace(target)) || (dims == 2 && target == GL_TEXTURE_CUBE_MAP);
+}
+
 static void texStorage(Context* ctx, Texture* t, GLsizei levels, GLenum internalformat, GLsizei w, GLsizei h, GLsizei d, int dims) {
     GLenum tt = t->target;
-    bool targetOk = dims == 1   ? tt == GL_TEXTURE_1D
-                    : dims == 2 ? (tt == GL_TEXTURE_2D || tt == GL_TEXTURE_1D_ARRAY || tt == GL_TEXTURE_RECTANGLE || tt == GL_TEXTURE_CUBE_MAP)
-                                : (tt == GL_TEXTURE_3D || tt == GL_TEXTURE_2D_ARRAY || tt == GL_TEXTURE_CUBE_MAP_ARRAY);
-    if (!targetOk) return ctx->setError(GL_INVALID_OPERATION, "texture storage: wrong texture target 0x%x", tt);  // DSA only
+    if (!validStorageTarget(tt, dims)) return ctx->setError(GL_INVALID_OPERATION, "texture storage: wrong texture target 0x%x", tt);  // DSA only
     if (levels < 1 || w < 1 || h < 1 || d < 1) return ctx->setError(GL_INVALID_VALUE);
     const FormatInfo* f = formatInfo(internalformat);
     if (!f) return ctx->setError(GL_INVALID_ENUM, "texStorage: unsized/unsupported format 0x%x", internalformat);
+    const bool proxy = isProxy(tt);
     if (t->immutable) return ctx->setError(GL_INVALID_OPERATION);
-    if (!t->name) return ctx->setError(GL_INVALID_OPERATION);
-    int maxDim = std::max(w, dims >= 2 && t->target != GL_TEXTURE_1D_ARRAY ? h : 1);
-    if (t->target == GL_TEXTURE_3D) maxDim = std::max(maxDim, d);
+    if (!t->name && !proxy) return ctx->setError(GL_INVALID_OPERATION);
+    const bool sizeOk = imageSizeOk(tt, 0, w, h, d);
+    if (!sizeOk && !proxy) return ctx->setError(GL_INVALID_VALUE);
+    int maxDim = std::max(w, dims >= 2 && tt != GL_TEXTURE_1D_ARRAY && tt != GL_PROXY_TEXTURE_1D_ARRAY ? h : 1);
+    if (tt == GL_TEXTURE_3D || tt == GL_PROXY_TEXTURE_3D) maxDim = std::max(maxDim, d);
     int maxLevels = 1;
     while (maxDim >> maxLevels) maxLevels++;
     if (levels > maxLevels) return ctx->setError(GL_INVALID_OPERATION);
@@ -531,7 +540,14 @@ static void texStorage(Context* ctx, Texture* t, GLsizei levels, GLenum internal
     if (t->target == GL_TEXTURE_CUBE_MAP_ARRAY && d % 6) return ctx->setError(GL_INVALID_VALUE);
     if (t->target == GL_TEXTURE_3D && !compressedSupports3D(f))
         return ctx->setError(GL_INVALID_OPERATION, "compressed format 0x%x can't be used for 3D textures", internalformat);
+    if (proxy) {
+        for (int l = 0; l < Texture::kMaxLevels; l++)
+            setProxyImage(ctx, tt, l, std::max(1, w >> l), tt == GL_PROXY_TEXTURE_1D_ARRAY ? h : std::max(1, h >> l),
+                          tt == GL_PROXY_TEXTURE_3D ? std::max(1, d >> l) : d, internalformat, f, sizeOk && l < levels);
+        return;
+    }
     if (t->sparse && !sparseStorageCheck(ctx, t, f, w, h, d)) return;
+    t->looseImages.clear();
     t->specVersion++;
     for (int face = 0; face < 6; face++)
         for (int l = 0; l < Texture::kMaxLevels; l++) t->levels[face][l] = TexImageLevel();
@@ -556,25 +572,32 @@ static void texStorage(Context* ctx, Texture* t, GLsizei levels, GLenum internal
     ensureTextureStorage(ctx, t);
 }
 
+// The texture glTexStorage* applies to: the bound one, or a new proxy.
+static Texture* storageTexture(Context* ctx, GLenum target) {
+    if (!isProxy(target)) return texForTarget(ctx, target);
+    Ref<Texture>& pt = ctx->proxyTextures[target];
+    pt = newTexture(target);
+    return pt.get();
+}
+
 API void APIENTRY glTexStorage1D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width) {
     MGL_CTX();
-    if (target != GL_TEXTURE_1D) return ctx->setError(GL_INVALID_ENUM);
-    Texture* t = texForTarget(ctx, target);
+    if (!validStorageTarget(target, 1)) return ctx->setError(GL_INVALID_ENUM);
+    Texture* t = storageTexture(ctx, target);
     if (t) texStorage(ctx, t, levels, internalformat, width, 1, 1, 1);
 }
 
 API void APIENTRY glTexStorage2D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height) {
     MGL_CTX();
-    if (target != GL_TEXTURE_2D && target != GL_TEXTURE_1D_ARRAY && target != GL_TEXTURE_RECTANGLE && target != GL_TEXTURE_CUBE_MAP)
-        return ctx->setError(GL_INVALID_ENUM);
-    Texture* t = texForTarget(ctx, target);
+    if (!validStorageTarget(target, 2)) return ctx->setError(GL_INVALID_ENUM);
+    Texture* t = storageTexture(ctx, target);
     if (t) texStorage(ctx, t, levels, internalformat, width, height, 1, 2);
 }
 
 API void APIENTRY glTexStorage3D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth) {
     MGL_CTX();
-    if (target != GL_TEXTURE_3D && target != GL_TEXTURE_2D_ARRAY && target != GL_TEXTURE_CUBE_MAP_ARRAY) return ctx->setError(GL_INVALID_ENUM);
-    Texture* t = texForTarget(ctx, target);
+    if (!validStorageTarget(target, 3)) return ctx->setError(GL_INVALID_ENUM);
+    Texture* t = storageTexture(ctx, target);
     if (t) texStorage(ctx, t, levels, internalformat, width, height, depth, 3);
 }
 
@@ -598,7 +621,8 @@ API void APIENTRY glTextureStorage3D(GLuint texture, GLsizei levels, GLenum inte
 
 static void texStorageMS(Context* ctx, Texture* t, GLsizei samples, GLenum internalformat, GLsizei w, GLsizei h, GLsizei d,
                          GLboolean fixed, bool immutable, bool is3D) {
-    if (t->target != (is3D ? GL_TEXTURE_2D_MULTISAMPLE_ARRAY : GL_TEXTURE_2D_MULTISAMPLE))
+    const bool proxy = isProxy(t->target);
+    if (!proxy && t->target != (is3D ? GL_TEXTURE_2D_MULTISAMPLE_ARRAY : GL_TEXTURE_2D_MULTISAMPLE))
         return ctx->setError(GL_INVALID_OPERATION, "multisample storage: wrong texture target");  // DSA only
     const FormatInfo* f = resolveInternalFormat(internalformat, GL_RGBA, GL_UNSIGNED_BYTE);
     // TexStorage*Multisample needs a sized format.
@@ -606,6 +630,13 @@ static void texStorageMS(Context* ctx, Texture* t, GLsizei samples, GLenum inter
     // TexStorage*Multisample needs sizes >= 1; TexImage*Multisample only rejects negative ones.
     int minSize = immutable ? 1 : 0;
     if (samples < 1 || w < minSize || h < minSize || d < minSize) return ctx->setError(GL_INVALID_VALUE);
+    if (proxy) {
+        const bool fits = imageSizeOk(t->target, 0, w, h, d) && samples <= 4;
+        setProxyImage(ctx, t->target, 0, w, h, d, internalformat, f, fits);
+        t->samples = fits ? (samples <= 2 && [ctx->dev->mtl supportsTextureSampleCount:2] ? 2 : 4) : 0;
+        t->fixedSampleLocations = fixed;
+        return;
+    }
     if (w > 16384 || h > 16384 || d > 2048) return ctx->setError(GL_INVALID_VALUE);
     if (samples > 4) return ctx->setError(GL_INVALID_OPERATION);
     if (t->immutable) return ctx->setError(GL_INVALID_OPERATION);
@@ -630,34 +661,32 @@ static void texStorageMS(Context* ctx, Texture* t, GLsizei samples, GLenum inter
 API void APIENTRY glTexImage2DMultisample(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height,
                                           GLboolean fixed) {
     MGL_CTX();
-    if (target == GL_PROXY_TEXTURE_2D_MULTISAMPLE) return;
-    if (target != GL_TEXTURE_2D_MULTISAMPLE) return ctx->setError(GL_INVALID_ENUM);
-    Texture* t = texForTarget(ctx, target);
+    if (target != GL_TEXTURE_2D_MULTISAMPLE && target != GL_PROXY_TEXTURE_2D_MULTISAMPLE) return ctx->setError(GL_INVALID_ENUM);
+    Texture* t = storageTexture(ctx, target);
     if (t) texStorageMS(ctx, t, samples, internalformat, width, height, 1, fixed, false, false);
 }
 
 API void APIENTRY glTexImage3DMultisample(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height,
                                           GLsizei depth, GLboolean fixed) {
     MGL_CTX();
-    if (target == GL_PROXY_TEXTURE_2D_MULTISAMPLE_ARRAY) return;
-    if (target != GL_TEXTURE_2D_MULTISAMPLE_ARRAY) return ctx->setError(GL_INVALID_ENUM);
-    Texture* t = texForTarget(ctx, target);
+    if (target != GL_TEXTURE_2D_MULTISAMPLE_ARRAY && target != GL_PROXY_TEXTURE_2D_MULTISAMPLE_ARRAY) return ctx->setError(GL_INVALID_ENUM);
+    Texture* t = storageTexture(ctx, target);
     if (t) texStorageMS(ctx, t, samples, internalformat, width, height, depth, fixed, false, true);
 }
 
 API void APIENTRY glTexStorage2DMultisample(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height,
                                             GLboolean fixed) {
     MGL_CTX();
-    if (target != GL_TEXTURE_2D_MULTISAMPLE) return ctx->setError(GL_INVALID_ENUM);
-    Texture* t = texForTarget(ctx, target);
+    if (target != GL_TEXTURE_2D_MULTISAMPLE && target != GL_PROXY_TEXTURE_2D_MULTISAMPLE) return ctx->setError(GL_INVALID_ENUM);
+    Texture* t = storageTexture(ctx, target);
     if (t) texStorageMS(ctx, t, samples, internalformat, width, height, 1, fixed, true, false);
 }
 
 API void APIENTRY glTexStorage3DMultisample(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height,
                                             GLsizei depth, GLboolean fixed) {
     MGL_CTX();
-    if (target != GL_TEXTURE_2D_MULTISAMPLE_ARRAY) return ctx->setError(GL_INVALID_ENUM);
-    Texture* t = texForTarget(ctx, target);
+    if (target != GL_TEXTURE_2D_MULTISAMPLE_ARRAY && target != GL_PROXY_TEXTURE_2D_MULTISAMPLE_ARRAY) return ctx->setError(GL_INVALID_ENUM);
+    Texture* t = storageTexture(ctx, target);
     if (t) texStorageMS(ctx, t, samples, internalformat, width, height, depth, fixed, true, true);
 }
 
@@ -717,6 +746,10 @@ static bool samplerParam(Context* ctx, SamplerState& s, GLenum pname, const doub
         s.maxAnisotropy = (float)std::min(v[0], 16.0);
         return true;
     case GL_TEXTURE_CUBE_MAP_SEAMLESS: s.seamless = v[0] != 0; return true;
+    case GL_TEXTURE_SRGB_DECODE_EXT:
+        if (e != GL_DECODE_EXT && e != GL_SKIP_DECODE_EXT) return ctx->setError(GL_INVALID_ENUM), true;
+        s.srgbDecode = e;
+        return true;
     case GL_TEXTURE_REDUCTION_MODE_ARB:
         if (!ctx->dev->caps.samplerReduction) return false;
         if (e != GL_WEIGHTED_AVERAGE_ARB && e != GL_MIN && e != GL_MAX) return ctx->setError(GL_INVALID_ENUM), true;
@@ -781,11 +814,6 @@ static void texParam(Context* ctx, Texture* t, GLenum pname, const double* v, in
         t->depthStencilMode = e;
         t->dropViews();
         break;
-    case GL_TEXTURE_SRGB_DECODE_EXT:
-        if (e != GL_DECODE_EXT && e != GL_SKIP_DECODE_EXT) return ctx->setError(GL_INVALID_ENUM);
-        t->srgbDecode = e;
-        t->dropViews();
-        break;
     case GL_GENERATE_MIPMAP:
         if (ctx->coreProfile) return ctx->setError(GL_INVALID_ENUM);
         t->generateMipmapHint = v[0] != 0;
@@ -806,7 +834,12 @@ static void texParam(Context* ctx, Texture* t, GLenum pname, const double* v, in
         if (e != GL_STORAGE_PRIVATE_APPLE && e != GL_STORAGE_CACHED_APPLE && e != GL_STORAGE_SHARED_APPLE) return ctx->setError(GL_INVALID_ENUM);
         t->appleStorageHint = e;
         break;
-    case GL_TEXTURE_PRIORITY: case GL_DEPTH_TEXTURE_MODE: case GL_TEXTURE_COMPARE_FAIL_VALUE_ARB:
+    case GL_DEPTH_TEXTURE_MODE:
+        if (ctx->coreProfile || (e != GL_RED && e != GL_LUMINANCE && e != GL_INTENSITY && e != GL_ALPHA)) return ctx->setError(GL_INVALID_ENUM);
+        t->depthMode = e;
+        t->dropViews();
+        break;
+    case GL_TEXTURE_PRIORITY: case GL_TEXTURE_COMPARE_FAIL_VALUE_ARB:
         if (ctx->coreProfile) return ctx->setError(GL_INVALID_ENUM);
         break;
     case 0x85B6:  // GL_TEXTURE_MINIMIZE_STORAGE_APPLE (Apple's gl.h only, not the registry): a hint, togl sets it per texture
@@ -903,7 +936,7 @@ static bool getTexParam(Context* ctx, Texture* t, GLenum pname, double* out, int
         out[0] = t->swizzle[pname - GL_TEXTURE_SWIZZLE_R]; return true;
     case GL_TEXTURE_SWIZZLE_RGBA: *n = 4; for (int k = 0; k < 4; k++) out[k] = t->swizzle[k]; return true;
     case GL_DEPTH_STENCIL_TEXTURE_MODE: out[0] = t->depthStencilMode; return true;
-    case GL_TEXTURE_SRGB_DECODE_EXT: out[0] = t->srgbDecode; return true;
+    case GL_TEXTURE_SRGB_DECODE_EXT: out[0] = s.srgbDecode; return true;
     case GL_TEXTURE_IMMUTABLE_FORMAT: out[0] = t->immutable; return true;
     case GL_TEXTURE_IMMUTABLE_LEVELS: out[0] = t->immutable ? (t->viewParent ? t->viewImmutableLevels : t->immutableLevels) : 0; return true;
     case GL_TEXTURE_VIEW_MIN_LEVEL: out[0] = t->viewMinLevel; return true;
@@ -919,7 +952,7 @@ static bool getTexParam(Context* ctx, Texture* t, GLenum pname, double* out, int
     case GL_TEXTURE_RANGE_LENGTH_APPLE: out[0] = t->appleRangeLength; return true;
     case GL_TEXTURE_RESIDENT: out[0] = 1; return !ctx->coreProfile;
     case GL_TEXTURE_PRIORITY: out[0] = 1; return !ctx->coreProfile;
-    case GL_DEPTH_TEXTURE_MODE: out[0] = GL_LUMINANCE; return !ctx->coreProfile;
+    case GL_DEPTH_TEXTURE_MODE: out[0] = t->depthMode; return !ctx->coreProfile;
     case GL_TEXTURE_SPARSE_ARB: out[0] = t->sparse; return ctx->dev->caps.sparse;
     case GL_VIRTUAL_PAGE_SIZE_INDEX_ARB: out[0] = t->pageSizeIndex; return ctx->dev->caps.sparse;
     case GL_NUM_SPARSE_LEVELS_ARB: out[0] = t->sparse && t->immutable ? t->sparseLevels : 0; return ctx->dev->caps.sparse;
@@ -1098,7 +1131,7 @@ void generateMipmaps(Context* ctx, Texture* t) {
         int w = B.width, h = B.height, d = B.depth;
         int l = base;
         int faces = t->faces();
-        while ((w > 1 || h > 1 || (t->target == GL_TEXTURE_3D && d > 1)) && l < std::min(t->maxLevel, Texture::kMaxLevels - 1)) {
+        while ((w > 1 || (h > 1 && t->target != GL_TEXTURE_1D_ARRAY) || (t->target == GL_TEXTURE_3D && d > 1)) && l < std::min(t->maxLevel, Texture::kMaxLevels - 1)) {
             w = std::max(1, w / 2);
             if (t->target != GL_TEXTURE_1D_ARRAY && t->target != GL_TEXTURE_1D) h = std::max(1, h / 2);
             if (t->target == GL_TEXTURE_3D) d = std::max(1, d / 2);
@@ -1109,6 +1142,26 @@ void generateMipmaps(Context* ctx, Texture* t) {
     if (!ensureTextureStorage(ctx, t)) return;
     if (t->storageLevels <= 1) return;
     id<MTLTexture> tex = t->mtl;
+    if (isDepthOrStencil(t->storageFmt)) {
+        // Metal generates mipmaps of color formats only: each level takes every second depth of the one above.
+        if (t->storageFmt->kind == FmtKind::Stencil) return;
+        const int last = std::min(t->maxLevel, t->storageLevels - 1);
+        const int slices = t->target == GL_TEXTURE_CUBE_MAP ? 6 : (int)tex.arrayLength * (t->isCube() ? 6 : 1);
+        for (int l = base + 1; l <= last; l++)
+            for (int slice = 0; slice < slices; slice++) {
+                BlitParams bp;
+                bp.src = tex;
+                bp.srcLevel = l - 1;
+                bp.srcSlice = slice;
+                bp.what = BlitParams::Depth;
+                bp.srcRect[0] = bp.srcRect[1] = bp.dstRect[0] = bp.dstRect[1] = 0;
+                bp.srcRect[2] = std::max(1, t->storageW >> (l - 1)), bp.srcRect[3] = std::max(1, t->storageH >> (l - 1));
+                bp.dstRect[2] = std::max(1, t->storageW >> l), bp.dstRect[3] = std::max(1, t->storageH >> l);
+                blitToTexture(ctx, bp, tex, l, slice);
+            }
+        markTextureWrite(ctx, t);
+        return;
+    }
     if (base > 0 || t->maxLevel < t->storageLevels - 1) {
         int last = std::min(t->maxLevel, t->storageLevels - 1);
         if (last <= base) return;
@@ -1125,16 +1178,13 @@ void generateMipmaps(Context* ctx, Texture* t) {
 
 static void genMip(Context* ctx, Texture* t) {
     if (t->target == GL_TEXTURE_BUFFER || t->target == GL_TEXTURE_RECTANGLE || t->samples > 0) return ctx->setError(GL_INVALID_ENUM);
-    if (t->target == GL_TEXTURE_CUBE_MAP) {
-        int b = t->baseLevel;
+    const int b = std::clamp(t->baseLevel, 0, Texture::kMaxLevels - 1);
+    const TexImageLevel& B = t->levels[0][b];
+    if (t->target == GL_TEXTURE_CUBE_MAP)
         for (int f = 1; f < 6; f++)
-            if (t->levels[f][b].fmt != t->levels[0][b].fmt || t->levels[f][b].width != t->levels[0][b].width)
-                return ctx->setError(GL_INVALID_OPERATION);
-    }
-    const TexImageLevel& B = t->levels[0][std::clamp(t->baseLevel, 0, Texture::kMaxLevels - 1)];
-    if (B.defined() && (B.fmt->comp == Comp::Compressed || isDepthOrStencil(B.fmt) || !B.fmt->filterable)) {
-        if (B.fmt->comp == Comp::Compressed || B.fmt->kind == FmtKind::UInt || B.fmt->kind == FmtKind::SInt) return ctx->setError(GL_INVALID_OPERATION);
-    }
+            if (t->levels[f][b].fmt != B.fmt || t->levels[f][b].width != B.width) return ctx->setError(GL_INVALID_OPERATION);
+    if (B.defined() && (B.fmt->comp == Comp::Compressed || B.fmt->kind == FmtKind::UInt || B.fmt->kind == FmtKind::SInt))
+        return ctx->setError(GL_INVALID_OPERATION);
     generateMipmaps(ctx, t);
 }
 
@@ -1157,14 +1207,16 @@ API void APIENTRY glGenerateTextureMipmap(GLuint texture) {
 static void texBuffer(Context* ctx, Texture* t, GLenum internalformat, GLuint buffer, GLintptr offset, GLsizeiptr size, bool range) {
     if (t->target != GL_TEXTURE_BUFFER) return ctx->setError(GL_INVALID_OPERATION);
     const FormatInfo* f = formatInfo(internalformat);
-    if (!f || f->comp == Comp::Compressed || isDepthOrStencil(f) || f->baseFormat == GL_LUMINANCE) return ctx->setError(GL_INVALID_ENUM);
+    if (!f || f->comp == Comp::Compressed || isDepthOrStencil(f) || f->baseFormat == GL_LUMINANCE || f->srgb ||
+        (f->baseFormat == GL_RGB && bufferTexelBytes(f) != 12))
+        return ctx->setError(GL_INVALID_ENUM);
     Buffer* b = nullptr;
     if (buffer) {
         b = ctx->share->buffers.get(buffer);
         if (!b) return ctx->setError(GL_INVALID_OPERATION);
     }
     if (range && b) {
-        if (offset < 0 || size <= 0 || offset + size > b->size) return ctx->setError(GL_INVALID_VALUE);
+        if (offset < 0 || size <= 0 || size > b->size - offset) return ctx->setError(GL_INVALID_VALUE);
         if (offset % 64) return ctx->setError(GL_INVALID_VALUE);
     }
     t->buffer = b;
@@ -1205,25 +1257,7 @@ API void APIENTRY glTextureBufferRange(GLuint texture, GLenum internalformat, GL
 
 // --- readback ---
 
-// Linear (non-sRGB) twin of a compressed sRGB format, for reading raw encoded values.
-static GLenum linearCompressedTwin(GLenum f) {
-    switch (f) {
-    case GL_COMPRESSED_SRGB_S3TC_DXT1_EXT: return GL_COMPRESSED_RGB_S3TC_DXT1_EXT;
-    case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT: return GL_COMPRESSED_RGBA_S3TC_DXT1_EXT;
-    case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT: return GL_COMPRESSED_RGBA_S3TC_DXT3_EXT;
-    case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT: return GL_COMPRESSED_RGBA_S3TC_DXT5_EXT;
-    case GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM: return GL_COMPRESSED_RGBA_BPTC_UNORM;
-    case GL_COMPRESSED_SRGB8_ETC2: return GL_COMPRESSED_RGB8_ETC2;
-    case GL_COMPRESSED_SRGB8_PUNCHTHROUGH_ALPHA1_ETC2: return GL_COMPRESSED_RGB8_PUNCHTHROUGH_ALPHA1_ETC2;
-    case GL_COMPRESSED_SRGB8_ALPHA8_ETC2_EAC: return GL_COMPRESSED_RGBA8_ETC2_EAC;
-    default:
-        if (f >= GL_COMPRESSED_SRGB8_ALPHA8_ASTC_4x4_KHR && f <= GL_COMPRESSED_SRGB8_ALPHA8_ASTC_12x12_KHR)
-            return f - GL_COMPRESSED_SRGB8_ALPHA8_ASTC_4x4_KHR + GL_COMPRESSED_RGBA_ASTC_4x4_KHR;
-        return f;
-    }
-}
-
-// Decodes a region of one slice of a compressed (non-3D) texture level to RGBA32F by
+// Decodes a region of one slice (3D: depth plane) of a compressed texture level to RGBA32F by
 // sampling it on the GPU. Synchronous.
 static bool decodeCompressedRegion(Context* ctx, Texture* t, int level, int slice, int x, int y, int w, int h, std::vector<uint8_t>& out,
                                    size_t& rowBytes) {
@@ -1231,9 +1265,7 @@ static bool decodeCompressedRegion(Context* ctx, Texture* t, int level, int slic
     id<MTLTexture> src = t->mtl;
     if (f->srgb) {
         if (!(src.usage & MTLTextureUsagePixelFormatView)) return false;
-        const FormatInfo* lf = formatInfo(linearCompressedTwin(f->internalFormat));
-        if (!lf) return false;
-        src = [src newTextureViewWithPixelFormat:lf->mtl];
+        src = [src newTextureViewWithPixelFormat:linearPixelFormat(src.pixelFormat)];
         ctx->dev->retainUntil(src, ctx->serial());
     }
     int lw = std::max(1, (int)(t->mtl.width >> level)), lh = std::max(1, (int)(t->mtl.height >> level));
@@ -1256,7 +1288,7 @@ static bool decodeCompressedRegion(Context* ctx, Texture* t, int level, int slic
 }
 
 static void getTexImage(Context* ctx, Texture* t, GLenum target, GLint level, GLenum format, GLenum type, GLsizei bufSize, void* pixels,
-                        int x = 0, int y = 0, int z = 0, int w = -1, int h = -1, int d = -1, bool rawCompressed = false) {
+                        int x = 0, int y = 0, int z = 0, int w = -1, int h = -1, int d = -1) {
     if (level < 0 || level >= Texture::kMaxLevels) return ctx->setError(GL_INVALID_VALUE);
     if (GLenum e = pixelFormatTypeError(format, type)) return ctx->setError(e);
     int face = faceIndex(target);
@@ -1290,9 +1322,12 @@ static void getTexImage(Context* ctx, Texture* t, GLenum target, GLint level, GL
         h = L.height;
         d = t->target == GL_TEXTURE_CUBE_MAP && !isCubeFace(target) ? 6 : L.depth;
     }
-    if (!ensureTextureStorage(ctx, t)) return;
+    if (!w || !h || !d || !ensureTextureStorage(ctx, t)) return;
+    if (Texture* own = looseImage(ctx, t, face, level)) return getTexImage(ctx, own, own->target, 0, format, type, bufSize, pixels, x, y, z, w, h, d);
     const FormatInfo* f = t->storageFmt;
-    size_t need = clientImageSize(format, type, w, h, d, ctx->pack);
+    const bool wholeCube = t->target == GL_TEXTURE_CUBE_MAP && !isCubeFace(target);
+    const PixelStore ps = wholeCube ? ctx->pack : pixelStoreFor(ctx->pack, t->target);
+    size_t need = clientImageSize(format, type, w, h, d, ps);
     uint8_t* dst = (uint8_t*)pixels;
     PackStaging staging;
     if (Buffer* pbo = ctx->pixelPackBuffer.get()) {
@@ -1304,82 +1339,56 @@ static void getTexImage(Context* ctx, Texture* t, GLenum target, GLint level, GL
     } else if (bufSize >= 0 && need > (size_t)bufSize) {
         return ctx->setError(GL_INVALID_OPERATION);
     }
-    ClientLayout cl = clientLayout(format, type, w, h, ctx->pack);
+    ClientLayout cl = clientLayout(format, type, w, h, ps);
     dst += cl.skipBytes;
-    for (int i = 0; i < d; i++) {
-        int slice, mz = z + i;
-        if (t->target == GL_TEXTURE_CUBE_MAP) slice = isCubeFace(target) ? face : mz;
-        else if (t->target == GL_TEXTURE_2D_ARRAY || t->target == GL_TEXTURE_CUBE_MAP_ARRAY) slice = mz;
-        else slice = 0;
-        if (f->comp == Comp::Compressed && !rawCompressed && t->target != GL_TEXTURE_3D) {
-            // Uncompressed readback of a compressed image: decode, then convert.
-            std::vector<uint8_t> data;
-            size_t rowBytes;
-            if (decodeCompressedRegion(ctx, t, level, slice, x, y, w, h, data, rowBytes))
-                convertFromStorage(formatInfo(GL_RGBA32F), format, type, data.data(), rowBytes, dst + i * cl.imageStride, cl.rowStride, w, h,
-                                   ctx->pack.swapBytes);
-            continue;
-        }
-        if (t->target == GL_TEXTURE_3D) {
-            // 3D: read one depth plane at a time via a 2D view is not possible; use copy with origin z.
-            size_t rowBytes = (size_t)w * f->bytesPerPixel;
-            id<MTLBuffer> buf = ctx->dev->newBuffer(rowBytes * h);
-            id<MTL4ComputeCommandEncoder> e = ctx->computeEncoder();
-            if (t->sparse)  // see readTextureRegion
-                [e barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit
-                         visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias];
-            [e copyFromTexture:t->mtl sourceSlice:0 sourceLevel:level sourceOrigin:MTLOriginMake(x, y, mz) sourceSize:MTLSizeMake(w, h, 1)
-                      toBuffer:buf destinationOffset:0 destinationBytesPerRow:rowBytes destinationBytesPerImage:rowBytes * h];
-            ctx->finish();
-            convertFromStorage(f, format, type, bufferContents(buf), rowBytes, dst + i * cl.imageStride, cl.rowStride, w, h, ctx->pack.swapBytes);
-            ctx->dev->releaseAfter(buf, 0);
-            continue;
-        }
-        int ry = y, rh = h, rslice = slice;
-        if (t->target == GL_TEXTURE_1D_ARRAY) {
-            // rows are layers
-            for (int row = 0; row < h; row++) {
-                std::vector<uint8_t> data;
-                size_t rowBytes;
-                readTextureRegion(ctx, t->mtl, level, y + row, x, 0, w, 1, data, rowBytes, f, MTLBlitOptionNone);
-                convertFromStorage(f, format, type, data.data(), rowBytes, dst + row * cl.rowStride, cl.rowStride, w, 1, ctx->pack.swapBytes);
-            }
-            return;
-        }
-        std::vector<uint8_t> data;
-        size_t rowBytes;
-        if (f->comp == Comp::D32F_S8) {
-            std::vector<uint8_t> dd, sd;
-            size_t rb1, rb2;
-            readTextureRegion(ctx, t->mtl, level, rslice, x, ry, w, rh, dd, rb1, f, MTLBlitOptionDepthFromDepthStencil);
-            readTextureRegion(ctx, t->mtl, level, rslice, x, ry, w, rh, sd, rb2, f, MTLBlitOptionStencilFromDepthStencil);
-            data.resize((size_t)w * rh * 8);
-            for (int p = 0; p < w * rh; p++) {
-                memcpy(&data[p * 8], &dd[p * 4], 4);
-                uint32_t s = sd[p];
-                memcpy(&data[p * 8 + 4], &s, 4);
-            }
-            rowBytes = (size_t)w * 8;
-        } else {
-            readTextureRegion(ctx, t->mtl, level, rslice, x, ry, w, rh, data, rowBytes, f, MTLBlitOptionNone);
-        }
-        if (f->comp == Comp::Compressed) {
-            memcpy(dst + i * data.size(), data.data(), data.size());  // glGetCompressedTexImage: images tightly packed
-        } else {
-            convertFromStorage(f, format, type, data.data(), rowBytes, dst + i * cl.imageStride, cl.rowStride, w, rh, ctx->pack.swapBytes);
-        }
+    // Slices (3D: depth planes) to read, and the images they make up: rows of the 1D arrays' one.
+    const bool rows = t->target == GL_TEXTURE_1D_ARRAY;
+    const int slice = rows ? y : t->target == GL_TEXTURE_CUBE_MAP ? (wholeCube ? z : face) : z;
+    const int count = rows ? h : d, sh = rows ? 1 : h, sy = rows ? 0 : y;
+    const size_t stride = rows ? cl.rowStride : cl.imageStride;
+    std::vector<uint8_t> data;
+    size_t rowBytes;
+    if (f->comp == Comp::Compressed) {
+        // Uncompressed readback of a compressed image: decode, then convert.
+        for (int i = 0; i < count; i++)
+            if (decodeCompressedRegion(ctx, t, level, slice + i, x, sy, w, sh, data, rowBytes))
+                convertFromStorage(formatInfo(GL_RGBA32F), format, type, data.data(), rowBytes, dst + i * stride, cl.rowStride, w, sh, ps.swapBytes);
+        return;
     }
+    if (f->comp == Comp::D32F_S8) {
+        std::vector<uint8_t> dd, sd;
+        size_t rb;
+        if (!readTextureRegion(ctx, t->mtl, level, slice, x, sy, w, sh, dd, rb, f, MTLBlitOptionDepthFromDepthStencil, count) ||
+            !readTextureRegion(ctx, t->mtl, level, slice, x, sy, w, sh, sd, rb, f, MTLBlitOptionStencilFromDepthStencil, count))
+            return;
+        data.assign(sd.size() * 8, 0);
+        for (size_t p = 0; p < sd.size(); p++) {
+            memcpy(&data[p * 8], &dd[p * 4], 4);
+            data[p * 8 + 4] = sd[p];
+        }
+        rowBytes = (size_t)w * 8;
+    } else if (!readTextureRegion(ctx, t->mtl, level, slice, x, sy, w, sh, data, rowBytes, f, MTLBlitOptionNone, count)) {
+        return;
+    }
+    for (int i = 0; i < count; i++)
+        convertFromStorage(f, format, type, data.data() + i * rowBytes * sh, rowBytes, dst + i * stride, cl.rowStride, w, sh, ps.swapBytes);
+}
+
+// glGetTexImage and glGetnTexImage targets (§8.11.4)
+static bool getTexImageTargetOk(GLenum target) {
+    return !isProxy(target) && (validTexTarget(target, 1) || validTexTarget(target, 2) || validTexTarget(target, 3));
 }
 
 API void APIENTRY glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, void* pixels) {
     MGL_CTX();
-    if (target == GL_TEXTURE_CUBE_MAP || target == GL_TEXTURE_BUFFER || isProxy(target)) return ctx->setError(GL_INVALID_ENUM);
+    if (!getTexImageTargetOk(target)) return ctx->setError(GL_INVALID_ENUM);
     Texture* t = texForTarget(ctx, target);
     if (t) getTexImage(ctx, t, target, level, format, type, -1, pixels);
 }
 
 API void APIENTRY glGetnTexImage(GLenum target, GLint level, GLenum format, GLenum type, GLsizei bufSize, void* pixels) {
     MGL_CTX();
+    if (!getTexImageTargetOk(target)) return ctx->setError(GL_INVALID_ENUM);
     Texture* t = texForTarget(ctx, target);
     if (t) getTexImage(ctx, t, target, level, format, type, bufSize, pixels);
 }
@@ -1460,26 +1469,14 @@ static void getCompressedImage(Context* ctx, Texture* t, GLenum target, GLint le
         memset(dst, 0, need);  // stored decompressed: no block data to return
         return;
     }
-    for (int i = 0; i < d; i++) {
-        int slice = wholeCube ? z + i : t->target == GL_TEXTURE_CUBE_MAP ? face : z + i;
-        if (t->target == GL_TEXTURE_2D || t->target == GL_TEXTURE_RECTANGLE) slice = 0;
-        std::vector<uint8_t> data;
-        size_t rowBytes;
-        if (t->target == GL_TEXTURE_3D) {
-            // 3D compressed textures are read a depth plane at a time.
-            size_t bpr = (size_t)((w + f->blockW - 1) / f->blockW) * f->bytesPerPixel;
-            id<MTLBuffer> buf = ctx->dev->newBuffer(sliceBytes);
-            id<MTL4ComputeCommandEncoder> e = ctx->computeEncoder();
-            [e copyFromTexture:t->mtl sourceSlice:0 sourceLevel:level sourceOrigin:MTLOriginMake(x, y, z + i) sourceSize:MTLSizeMake(w, h, 1)
-                      toBuffer:buf destinationOffset:0 destinationBytesPerRow:bpr destinationBytesPerImage:sliceBytes];
-            ctx->finish();
-            memcpy(dst + i * sliceBytes, bufferContents(buf), sliceBytes);
-            ctx->dev->releaseAfter(buf, 0);
-            continue;
-        }
-        readTextureRegion(ctx, t->mtl, level, slice, x, y, w, h, data, rowBytes, f, MTLBlitOptionNone);
-        memcpy(dst + i * sliceBytes, data.data(), std::min(sliceBytes, data.size()));
+    if (Texture* own = looseImage(ctx, t, face, level)) {
+        t = own;
+        level = face = 0;
     }
+    const int slice = t->target == GL_TEXTURE_CUBE_MAP ? (wholeCube ? z : face) : t->target == GL_TEXTURE_2D || t->target == GL_TEXTURE_RECTANGLE ? 0 : z;
+    std::vector<uint8_t> data;
+    size_t rowBytes;
+    if (readTextureRegion(ctx, t->mtl, level, slice, x, y, w, h, data, rowBytes, f, MTLBlitOptionNone, d)) memcpy(dst, data.data(), need);
 }
 
 API void APIENTRY glGetCompressedTexImage(GLenum target, GLint level, void* img) {
@@ -1515,10 +1512,26 @@ API void APIENTRY glGetCompressedTextureSubImage(GLuint texture, GLint level, GL
 id<MTLTexture> readAttachmentTexture(Context* ctx, Framebuffer* fb, const FormatInfo** f, int* level, int* slice);  // api_fbo.mm
 id<MTLTexture> readDepthStencilTexture(Context* ctx, Framebuffer* fb, bool stencil, const FormatInfo** f, int* level, int* slice);
 
+// The swizzle that turns what `src` storage holds into what `dst` storage holds: RGB framebuffers have alpha 1 whatever
+// is in the fourth channel, GL_ALPHA textures keep alpha in red, ...
+static MTLTextureSwizzleChannels copySwizzle(const FormatInfo* src, const FormatInfo* dst) {
+    if (src->kind == FmtKind::UInt || src->kind == FmtKind::SInt || dst->mtl == MTLPixelFormatBGRA8Unorm || dst->mtl == MTLPixelFormatBGRA8Unorm_sRGB)
+        return MTLTextureSwizzleChannelsDefault;
+    const MTLTextureSwizzle rgba[4] = {src->swizzle.red, src->swizzle.green, src->swizzle.blue, src->swizzle.alpha};
+    MTLTextureSwizzle c[4] = {MTLTextureSwizzleRed, MTLTextureSwizzleGreen, MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha};
+    for (int k = 0; k < std::min<int>(dst->channels, 4); k++)
+        if (k < 3 || dst->baseFormat != GL_RGB) c[k] = rgba[dst->order[k]];
+    // The storage channels that don't exist read as 0 and 1 by themselves.
+    for (int k = src->channels; k < 4; k++)
+        if (c[k] == (k == 3 ? MTLTextureSwizzleOne : MTLTextureSwizzleZero)) c[k] = (MTLTextureSwizzle)(MTLTextureSwizzleRed + k);
+    return {c[0], c[1], c[2], c[3]};
+}
+
 static void copyTexSubImage(Context* ctx, Texture* t, GLenum target, GLint level, int dx, int dy, int dz, int x, int y, int w, int h) {
     if (w <= 0 || h <= 0) return;
     Framebuffer* fb = ctx->readFb.get();
     if (!ensureTextureStorage(ctx, t)) return;
+    if (Texture* own = looseImage(ctx, t, faceIndex(target), level)) return copyTexSubImage(ctx, own, own->target, 0, dx, dy, dz, x, y, w, h);
     // Depth/stencil destinations copy from the read framebuffer's depth/stencil buffer.
     const FormatInfo* tf = formatInfoForMTL(t->mtl.pixelFormat);
     bool depthDst = tf && isDepthOrStencil(tf);
@@ -1530,41 +1543,46 @@ static void copyTexSubImage(Context* ctx, Texture* t, GLenum target, GLint level
     int face = faceIndex(target);
     int dstSlice = face;
     if (t->target == GL_TEXTURE_2D_ARRAY || t->target == GL_TEXTURE_CUBE_MAP_ARRAY) dstSlice = dz;
-    if (t->target == GL_TEXTURE_1D_ARRAY) {
-        dstSlice = dy;
-        dy = 0;
-    }
     // Clip source rect to the read buffer.
     int sw = std::max(1, (int)src.width >> slevel), sh = std::max(1, (int)src.height >> slevel);
-    int x0 = std::max(0, x), y0 = std::max(0, y), x1 = std::min(sw, x + w), y1 = std::min(sh, y + h);
+    int x0 = std::max(0, x), y0 = std::max(0, y), x1 = (int)std::min<int64_t>(sw, (int64_t)x + w), y1 = (int)std::min<int64_t>(sh, (int64_t)y + h);
     if (x1 <= x0 || y1 <= y0) return;
     dx += x0 - x;
     dy += y0 - y;
     w = x1 - x0;
     h = y1 - y0;
     ctx->applyClearNow();
-    if (src.pixelFormat == t->mtl.pixelFormat && src.sampleCount == 1 && t->target != GL_TEXTURE_3D) {
-        id<MTL4ComputeCommandEncoder> e = ctx->computeEncoder();
-        [e copyFromTexture:src sourceSlice:sslice sourceLevel:slevel sourceOrigin:MTLOriginMake(x0, y0, 0) sourceSize:MTLSizeMake(w, h, 1)
-                 toTexture:t->mtl destinationSlice:dstSlice destinationLevel:level destinationOrigin:MTLOriginMake(dx, dy, 0)];
-        [e barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageBlit | MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
-        markTextureWrite(ctx, t);
-        return;
+    const MTLTextureSwizzleChannels swizzle = depthDst ? MTLTextureSwizzleChannelsDefault : copySwizzle(sf, t->storageFmt);
+    const bool plain = isDefaultSwizzle(swizzle);
+    // 1D arrays take one framebuffer row per layer.
+    const bool rows = t->target == GL_TEXTURE_1D_ARRAY;
+    const int count = rows ? h : 1, rh = rows ? 1 : h;
+    for (int i = 0; i < count; i++) {
+        const int slice = rows ? dy + i : dstSlice, ry = rows ? 0 : dy;
+        if (src.pixelFormat == t->mtl.pixelFormat && src.sampleCount == 1 && t->target != GL_TEXTURE_3D && plain) {
+            id<MTL4ComputeCommandEncoder> e = ctx->computeEncoder();
+            [e copyFromTexture:src sourceSlice:sslice sourceLevel:slevel sourceOrigin:MTLOriginMake(x0, y0 + i, 0) sourceSize:MTLSizeMake(w, rh, 1)
+                     toTexture:t->mtl destinationSlice:slice destinationLevel:level destinationOrigin:MTLOriginMake(dx, ry, 0)];
+            [e barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageBlit | MTLStageDispatch
+                       visibilityOptions:MTL4VisibilityOptionDevice];
+            continue;
+        }
+        BlitParams bp;
+        bp.src = src;
+        bp.srcLevel = slevel;
+        bp.srcSlice = sslice;
+        bp.srcRect[0] = x0;
+        bp.srcRect[1] = y0 + i;
+        bp.srcRect[2] = x0 + w;
+        bp.srcRect[3] = y0 + i + rh;
+        bp.dstRect[0] = dx;
+        bp.dstRect[1] = ry;
+        bp.dstRect[2] = dx + w;
+        bp.dstRect[3] = ry + rh;
+        bp.what = isDepthOrStencil(sf) ? BlitParams::Depth : BlitParams::Color;
+        bp.swizzle = swizzle;
+        blitToTexture(ctx, bp, t->mtl, level, t->target == GL_TEXTURE_3D ? dz : slice);
     }
-    BlitParams bp;
-    bp.src = src;
-    bp.srcLevel = slevel;
-    bp.srcSlice = sslice;
-    bp.srcRect[0] = x0;
-    bp.srcRect[1] = y0;
-    bp.srcRect[2] = x0 + w;
-    bp.srcRect[3] = y0 + h;
-    bp.dstRect[0] = dx;
-    bp.dstRect[1] = dy;
-    bp.dstRect[2] = dx + w;
-    bp.dstRect[3] = dy + h;
-    bp.what = isDepthOrStencil(sf) ? BlitParams::Depth : BlitParams::Color;
-    blitToTexture(ctx, bp, t->mtl, level, t->target == GL_TEXTURE_3D ? dz : dstSlice);
     markTextureWrite(ctx, t);
 }
 
@@ -1607,18 +1625,26 @@ static void copySubImageChecked(Context* ctx, Texture* t, GLenum target, int dim
     const TexImageLevel& L = t->levels[faceIndex(target)][level];
     if (!L.defined()) return ctx->setError(GL_INVALID_OPERATION, "copy: level not defined");
     int lw = L.width, lh = L.height, ld = L.depth;
-    if (xo < 0 || xo + w > lw) return ctx->setError(GL_INVALID_VALUE);
-    if (dims >= 2 && (yo < 0 || yo + h > lh)) return ctx->setError(GL_INVALID_VALUE);
+    if (xo < 0 || (int64_t)xo + w > lw) return ctx->setError(GL_INVALID_VALUE);
+    if (dims >= 2 && (yo < 0 || (int64_t)yo + h > lh)) return ctx->setError(GL_INVALID_VALUE);
     if (dims == 3 && (zo < 0 || zo >= ld)) return ctx->setError(GL_INVALID_VALUE);
     if (fb->readBuffer == GL_NONE) return ctx->setError(GL_INVALID_OPERATION, "copy: read buffer is NONE");
+    if (!isDepthOrStencil(L.fmt)) {
+        const FormatInfo* rf = nullptr;
+        int rl, rs;
+        auto intKind = [](const FormatInfo* f) { return f->kind == FmtKind::UInt || f->kind == FmtKind::SInt ? f->kind : FmtKind::Float; };
+        if (readAttachmentTexture(ctx, fb, &rf, &rl, &rs) && rf && intKind(rf) != intKind(L.fmt))
+            return ctx->setError(GL_INVALID_OPERATION, "copy: integer/non-integer mismatch");
+    }
     copyTexSubImage(ctx, t, target, level, xo, yo, zo, x, y, w, h);
+    autoMipmap(ctx, t, level);
 }
 
 static void copyTexImage(Context* ctx, GLenum target, GLint level, GLenum internalformat, GLint x, GLint y, GLsizei w, GLsizei h,
                          GLint border, int dims) {
     if (!validTexTarget(target, dims) || isProxy(target)) return ctx->setError(GL_INVALID_ENUM);
     if (level < 0 || level >= Texture::kMaxLevels) return ctx->setError(GL_INVALID_VALUE);
-    if (border != 0 || w < 0 || h < 0 || w > 16384 || h > 16384) return ctx->setError(GL_INVALID_VALUE);
+    if (border != 0 || w < 0 || h < 0 || !imageSizeOk(target, level, w, h, 1)) return ctx->setError(GL_INVALID_VALUE);
     if (target == GL_TEXTURE_RECTANGLE && level != 0) return ctx->setError(GL_INVALID_VALUE);
     if (isCubeFace(target) && w != h) return ctx->setError(GL_INVALID_VALUE);
     Framebuffer* fb = ctx->readFb.get();
@@ -1663,6 +1689,7 @@ static void copyTexImage(Context* ctx, GLenum target, GLint level, GLenum intern
     if (t->immutable) return ctx->setError(GL_INVALID_OPERATION, "texture is immutable");
     defineLevel(t, faceIndex(target), level, w, dims == 2 ? h : 1, 1, internalformat, f);
     if (w > 0 && h > 0) copyTexSubImage(ctx, t, target, level, 0, 0, 0, x, y, w, dims == 2 ? h : 1);
+    autoMipmap(ctx, t, level);
 }
 
 API void APIENTRY glCopyTexImage2D(GLenum target, GLint level, GLenum internalformat, GLint x, GLint y, GLsizei width, GLsizei height,
@@ -1954,20 +1981,20 @@ API void APIENTRY glTextureView(GLuint texture, GLenum target, GLuint origtextur
     }
     int origLevels = orig->viewParent ? orig->viewNumLevels : orig->immutableLevels;
     int origLayers = viewLayersOf(orig);
-    if ((int)minlevel >= origLevels || (int)minlayer >= origLayers) return ctx->setError(GL_INVALID_VALUE);
+    if (minlevel >= (GLuint)origLevels || minlayer >= (GLuint)origLayers) return ctx->setError(GL_INVALID_VALUE);
     switch (target) {
-    case GL_TEXTURE_CUBE_MAP: if (numlayers != 6) return ctx->setError(GL_INVALID_VALUE); break;
-    case GL_TEXTURE_CUBE_MAP_ARRAY: if (numlayers % 6) return ctx->setError(GL_INVALID_VALUE); break;
+    case GL_TEXTURE_CUBE_MAP: if (std::min<GLuint>(numlayers, origLayers - minlayer) != 6) return ctx->setError(GL_INVALID_VALUE); break;
+    case GL_TEXTURE_CUBE_MAP_ARRAY: if (std::min<GLuint>(numlayers, origLayers - minlayer) % 6) return ctx->setError(GL_INVALID_VALUE); break;
     case GL_TEXTURE_1D: case GL_TEXTURE_2D: case GL_TEXTURE_3D: case GL_TEXTURE_RECTANGLE: case GL_TEXTURE_2D_MULTISAMPLE:
-        if (numlayers != 1) return ctx->setError(GL_INVALID_VALUE);
+        if (std::min<GLuint>(numlayers, origLayers - minlayer) != 1) return ctx->setError(GL_INVALID_VALUE);
         break;
     default: break;
     }
     const TexImageLevel& B = orig->levels[0][minlevel];
     if ((target == GL_TEXTURE_CUBE_MAP || target == GL_TEXTURE_CUBE_MAP_ARRAY) && B.width != B.height)
         return ctx->setError(GL_INVALID_OPERATION, "cube view of non-square image");
-    int nLevels = std::min<int>(numlevels, origLevels - minlevel);
-    int nLayers = std::min<int>(numlayers, origLayers - minlayer);
+    int nLevels = (int)std::min<GLuint>(numlevels, origLevels - minlevel);
+    int nLayers = (int)std::min<GLuint>(numlayers, origLayers - minlayer);
     if (nLevels < 1 || nLayers < 1) return ctx->setError(GL_INVALID_VALUE);
     if (!ensureTextureStorage(ctx, orig)) return ctx->setError(GL_INVALID_OPERATION);
     // Level/layer specs relative to the root texture.
@@ -2208,8 +2235,7 @@ API void APIENTRY glBindImageTextures(GLuint first, GLsizei count, const GLuint*
             continue;
         }
         GLenum fmt = t && t->levels[0][0].defined() ? t->levels[0][0].fmt->internalFormat : GL_R8;
-        glBindImageTexture(first + i, name, 0, t && (t->target == GL_TEXTURE_2D_ARRAY || t->target == GL_TEXTURE_3D || t->isCube()), 0,
-                           GL_READ_WRITE, fmt);
+        glBindImageTexture(first + i, name, 0, t != nullptr, 0, GL_READ_WRITE, fmt);
     }
 }
 
@@ -2329,8 +2355,6 @@ API void APIENTRY glSamplerParameterIuiv(GLuint sampler, GLenum pname, const GLu
 static bool getSamplerParam(Context* ctx, GLuint sampler, GLenum pname, double* out, int* n) {
     Sampler* s = samplerObj(ctx, sampler);
     if (!s) return false;
-    Texture tmp;
-    tmp.sampler = s->state;
     *n = 1;
     const SamplerState& st = s->state;
     switch (pname) {
@@ -2350,6 +2374,7 @@ static bool getSamplerParam(Context* ctx, GLuint sampler, GLenum pname, double* 
         out[0] = st.reductionMode;
         return true;
     case GL_TEXTURE_CUBE_MAP_SEAMLESS: out[0] = st.seamless; return true;
+    case GL_TEXTURE_SRGB_DECODE_EXT: out[0] = st.srgbDecode; return true;
     case GL_TEXTURE_BORDER_COLOR: *n = 4; for (int k = 0; k < 4; k++) out[k] = st.borderColor[k]; return true;
     default: ctx->setError(GL_INVALID_ENUM); return false;
     }

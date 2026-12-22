@@ -195,11 +195,11 @@ TEST(compat_apple_float_pixels) {
     CHECK_EQ(type, GL_FLOAT);
     float out[4] = {};
     glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_FLOAT, out);
-    CHECK(out[0] == 2.5f && out[1] == 2.5f && out[2] == 2.5f && out[3] == 0.25f);
+    CHECK(out[0] == 2.5f && out[1] == 0 && out[2] == 0 && out[3] == 0.25f);  // table 6.1 of the 2.1 specification: L, 0, 0, A
     uint16_t half = 0x4500;  // 5.0
     glTexImage2D(GL_TEXTURE_2D, 0, 0x881D /* GL_INTENSITY_FLOAT16_APPLE */, 1, 1, 0, GL_LUMINANCE, 0x140B /* GL_HALF_APPLE */, &half);
     glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_FLOAT, out);
-    CHECK(out[0] == 5.0f && out[3] == 5.0f);
+    CHECK(out[0] == 5.0f && out[1] == 0 && out[2] == 0 && out[3] == 1.0f);  // I, 0, 0, 1
     GLboolean isFloat = GL_TRUE;
     glGetBooleanv(0x8A0F /* GL_COLOR_FLOAT_APPLE */, &isFloat);
     CHECK(!isFloat);  // the RGBA8 window surface

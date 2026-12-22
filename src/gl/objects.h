@@ -136,6 +136,7 @@ struct SamplerState {
     float minLod = -1000, maxLod = 1000, lodBias = 0;
     GLenum compareMode = GL_NONE, compareFunc = GL_LEQUAL;
     GLenum reductionMode = GL_WEIGHTED_AVERAGE_ARB;  // ARB_texture_filter_minmax
+    GLenum srgbDecode = GL_DECODE_EXT;  // EXT_texture_sRGB_decode: applied by the texture view, not the Metal sampler
     float maxAnisotropy = 1;
     float borderColor[4] = {0, 0, 0, 0};
     bool borderIsInt = false;
@@ -184,7 +185,7 @@ public:
     int baseLevel = 0, maxLevel = 1000;
     GLenum swizzle[4] = {GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA};
     GLenum depthStencilMode = GL_DEPTH_COMPONENT;
-    GLenum srgbDecode = GL_DECODE_EXT;
+    GLenum depthMode = GL_LUMINANCE;  // GL_DEPTH_TEXTURE_MODE (compat)
     bool generateMipmapHint = false;  // GL_GENERATE_MIPMAP (compat)
 
     // Texture views (ARB_texture_view)
@@ -209,6 +210,9 @@ public:
     const FormatInfo* storageFmt = nullptr;
     int storageLevels = 0, storageW = 0, storageH = 0, storageD = 0, storageLayers = 0;
     bool storageDirty = true;  // level specs changed -> (re)allocate and migrate
+    // Images that don't fit `mtl` (levels and faces may be respecified in any order, so the ones that decide its size
+    // can come last), each in a texture of its own until they do: face << 8 | level (looseImage).
+    std::unordered_map<int, Ref<Texture>> looseImages;
     bool needsShaderWrite = false;  // bound as an image -> storage needs ShaderWrite usage
     GLenum applePurgeable = 0;      // GL_APPLE_object_purgeable: VOLATILE_APPLE / RELEASED_APPLE while purgeable
     // GL_APPLE_texture_range: where the app would like the storage (a hint; Metal storage stays private) and the
@@ -294,7 +298,7 @@ public:
     struct SampleMemo {
         bool valid = false, complete = false;
         uint32_t specVersion = 0;
-        GLenum samplerTarget = 0, depthStencilMode = 0, srgbDecode = 0;
+        GLenum samplerTarget = 0, depthStencilMode = 0;
         GLenum swizzle[4] = {};
         int baseLevel = 0, maxLevel = 0;
         SamplerState sampler;
