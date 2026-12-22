@@ -898,10 +898,10 @@ const std::vector<const Builtin*>* findBuiltins(const std::string& name) {
 }
 
 const std::string& builtinPreamble(Stage stage, bool strict) {
-    static std::string cache[2][(int)Stage::Count];
-    static bool init = false;
-    if (!init) {
-        init = true;
+    // A magic static: threads (contexts) may compile their first shaders at the same time.
+    using Cache = std::array<std::array<std::string, (int)Stage::Count>, 2>;
+    static const Cache cache = [] {
+        Cache cache;
         for (int st = 0; st < 2; st++)
         for (int s = 0; s < (int)Stage::Count; s++) {
             std::string p;
@@ -926,7 +926,8 @@ const std::string& builtinPreamble(Stage stage, bool strict) {
             if (st && (Stage)s == Stage::Fragment) p += "in int gl_ShadingRateEXT;\n";
             cache[st][s] = p;
         }
-    }
+        return cache;
+    }();
     return cache[strict ? 1 : 0][(int)stage];
 }
 
