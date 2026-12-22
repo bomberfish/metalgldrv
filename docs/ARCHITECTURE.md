@@ -117,7 +117,16 @@ Metal 4 pipelines. All compiled through `MTL4Compiler`. Render pipelines are cac
 on the variant they were built from, so they go away with the program (deleted
 or relinked).
 
-## Geometry shaders → mesh shaders (planned)
+## Compatibility profile (src/gl/compat.mm, arb_program.cpp)
+Fixed-function vertex and fragment processing are GLSL programs generated from the enabled state and cached by it;
+the matrices, lights, materials and texture environments are the `gl_*` uniforms that compatibility shaders read too.
+ARB assembly programs are translated to GLSL. The fixed-function arrays (`glVertexPointer`...) belong to the vertex
+array object and feed the same vertex fetch as generic ones; arrays in client memory are copied per draw, just the
+vertices it uses. `glBegin` / `glEnd` gather vertices into the upload ring. A display list is a vector of recorded
+calls (`MGL_RECORD` in the entry points GL compiles into lists) and belongs to the share group; the draws in it keep
+the vertices they had when it was compiled. `glPushAttrib` saves the state groups of its mask bits.
+
+## Geometry shaders → mesh shaders
 `PipelineKind::MeshGeometry`: no object stage; the mesh grid has one threadgroup
 per (input primitive × instance × GS invocation). Threads fetch the primitive's
 vertices (manual vertex pulling; formats baked into the variant) and run the VS
@@ -368,6 +377,8 @@ Read by the driver at startup (`envFlag`/`envInt` in `src/util/log.mm`, or `gete
   in its own command buffer, so it changes performance; labels name the framebuffer, the entry
   point that opened the pass, its draw count and first program), tessellation segments' render passes
   ("tess segment fb N") and their VS + TCS pre-passes (overlapping other work, so not exclusive time).
+  `METALGLDRV_PROFILE_TOP=<n>` changes how many of the passes are listed.
+* `METALGLDRV_HITCH_MS=<n>` – log GL calls that take longer than n ms.
 * `METALGLDRV_TRACE_CALLS=1|<n>` – calls per GL entry point, the 30 (or n) most frequent logged
   every 5 s from a background thread (also while the app draws nothing);
   `METALGLDRV_TRACE_SEQ=<n>` also logs each thread's first n calls in order.
@@ -412,6 +423,11 @@ Read by the driver at startup (`envFlag`/`envInt` in `src/util/log.mm`, or `gete
   sync (without it frames show out of turn: the image jumps back and forth and tears, which Apple's GL, compositing
   its windows, never shows), so they are capped at the display's refresh rate; only an explicit
   `METALGLDRV_SWAP_INTERVAL=0` presents without display sync.
+* `METALGLDRV_COLORSPACE=display|srgb|displayp3|none` – how NSOpenGL views' layers are tagged; `display` (default) is the
+  screen's own space, so that pixels aren't color matched, as with Apple's OpenGL.
+* `METALGLDRV_LAZY_COMPILE=1` – `glLinkProgram` leaves the Metal library to the first draw.
+* `METALGLDRV_DUMP_LAYOUT=1`, `METALGLDRV_DUMP_STATE=<program>` – log the vertex layouts draws use / a program's full draw
+  state, each distinct one once. `METALGLDRV_CGL_TRACE=1` – log CGL calls.
 * `METALGLDRV_CAPTURE_SEQ=<file>` – appends every presented frame, downscaled to 480x270 RGB, to the file (read
   back asynchronously; for finding out-of-order or glitched frames in a sequence).
 * `METALGLDRV_MAX_FPS`, `METALGLDRV_CAPTURE*` (frame and
@@ -452,5 +468,5 @@ A profile entry sets the same options; environment variables override it.
 
 | Profile | Executables | Options | Why |
 |---|---|---|---|
-| `doom2016` | `DOOMx64.exe` | vendor `ATI Technologies Inc.`, VRAM at most 8192 MB, `vs_position_always_invariant` | docs/doom2016.md |
+| `doom2016` | `DOOMx64.exe` | vendor `ATI Technologies Inc.`, VRAM at most 8192 MB, `vs_position_always_invariant`, framebuffers shared between contexts | docs/doom2016.md |
 | `gmod` | `gmod` | version `4.1 metalgldrv`, hides `GL_ARB_buffer_storage` | togl's persistent ring buffers (taken at 4.4+ or with the extension) bypass its buffer binding cache, so a later vertex buffer Lock maps the wrong, already mapped buffer and the engine dies in `CMeshDX8::LockVertexBuffer`; same as its `-gl_disable_arb_buffer_storage` |

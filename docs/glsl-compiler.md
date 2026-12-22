@@ -61,8 +61,15 @@ Every varying is flattened to scalar/vector leaves named `<key>_<n>` (`[[user(<k
 * `gl_FragCoord`: `[[position]]` directly (GL window y == Metal row); `origin_upper_left` uses `MGLSys::renderTargetHeight`.
 * Clip distances: `[[clip_distance]]` array sized by the shader's gl_ClipDistance (or 8 for gl_ClipVertex, using `gl_ClipPlane`), masked by `MGLSys::clipDistanceMask` (disabled planes output 1.0).
 * gl_InstanceID = instance_id − base_instance; gl_BaseVertex = [[base_vertex]]; gl_DrawID = `MGLSys::drawID`.
-* Fragment outputs: `[[color(location)]]` (+`index(1)` for dual-source), always 4-component (vec3 outputs padded with alpha 1). gl_FragColor → color(0); gl_FragData[i] → color(i) for the indices used.
+* Fragment outputs: `[[color(location)]]` (+`index(1)` for dual-source), always 4-component (vec3 outputs padded with alpha 1). gl_FragColor → color(0); gl_FragData[i] → color(i) for the indices used. Outputs with `layout(component)` that share a location are assembled into one color.
 * Compatibility-profile fragment shaders with a float color(0) apply the alpha test from `MGLSys::alphaFunc/alphaRef` (GL_ALWAYS disables it).
+
+### Source that Metal's compiler limits
+* clang nests at most 256 brackets: chains of one operator are emitted without inner parentheses and `else if` stays flat; the
+  parser rejects expressions nested deeper than 256 and statements nested deeper than 1000.
+* Constant arrays become one `constant` table per array, not a copy per use (compile times grew with every use).
+* Component stores to memory other invocations may write (buffers, `shared`, TCS / mesh outputs) store the components only;
+  indices of an lvalue with side effects are evaluated once, into temporaries.
 
 ### Compatibility uniforms
 Fed by the runtime through the default block, reported in `Reflection::uniforms` with `location == -1`:
