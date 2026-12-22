@@ -10,6 +10,9 @@ hardened runtime doesn't allow `DYLD_*` variables. It only affects games that us
 
 ## Install
 
+Releases after 0.1.1 have an installer, `metalgldrv-notproton.pkg`: open it, no password needed. Or, from a
+checkout of this repository,
+
     scripts/notproton-install.sh
 
 downloads the latest driver release and installs the plug-in; run it again to update either.

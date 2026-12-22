@@ -62,6 +62,11 @@ replace_file() {
     run mv -f "$tmp" "$dst"
 }
 
+# Signs the installed driver ad hoc if it has no valid signature; a release's Developer ID one stays.
+sign_driver() {
+    if ! codesign --verify --strict "$DYLIB" 2>/dev/null; then run codesign -f -s - "$TARGET"; fi
+}
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --app) APP="$2"; shift 2 ;;
@@ -184,7 +189,7 @@ if [[ $DRIVER_ONLY == 1 ]]; then
     say "installing driver: $TARGET"
     run mkdir -p "$DEST"
     replace_file "$DYLIB" "$TARGET"
-    run codesign -f -s - "$TARGET"
+    sign_driver
     exit 0
 fi
 [[ "$(file -b "$WINEMAC")" == *x86_64* ]] || die "winemac.so is not x86_64; this layout is not supported"
@@ -216,7 +221,7 @@ fi
 say "installing driver: $TARGET"
 run mkdir -p "$DEST"
 replace_file "$DYLIB" "$TARGET"
-run codesign -f -s - "$TARGET"
+sign_driver
 
 if [[ ! -f "$BACKUP" ]]; then
     say "backup: $BACKUP"
