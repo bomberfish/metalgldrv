@@ -404,3 +404,26 @@ TEST(srgb_decode_compressed_and_sampler) {
     CHECK(abs(p[0] - 128) < 8);
     CHECK_GL();
 }
+
+// Fixed-function texturing with depth textures: GL_DEPTH_TEXTURE_MODE and shadow comparison.
+TEST(fixed_function_depth_textures) {
+    std::vector<float> d(64, 0.5f);
+    nearestTexture(GL_TEXTURE_2D);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, 8, 8, 0, GL_DEPTH_COMPONENT, GL_FLOAT, d.data());
+    glEnable(GL_TEXTURE_2D);
+    quad();
+    CHECK_PIXEL(9, 9, 128, 128, 128, 255);
+    glTexParameteri(GL_TEXTURE_2D, GL_DEPTH_TEXTURE_MODE, GL_INTENSITY);
+    quad();
+    CHECK_PIXEL(9, 9, 128, 128, 128, 128);
+    glTexParameteri(GL_TEXTURE_2D, GL_DEPTH_TEXTURE_MODE, GL_ALPHA);
+    quad();
+    CHECK_PIXEL(9, 9, 255, 255, 255, 128);
+    glTexParameteri(GL_TEXTURE_2D, GL_DEPTH_TEXTURE_MODE, GL_LUMINANCE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_R_TO_TEXTURE);
+    quad(0.2f);
+    CHECK_PIXEL(9, 9, 255, 255, 255, 255);
+    quad(0.8f);
+    CHECK_PIXEL(9, 9, 0, 0, 0, 255);
+    CHECK_GL();
+}

@@ -1624,6 +1624,31 @@ static bool pointParamsActive(const CompatState* cs) {
     return cs->pointAtt[0] != 1 || cs->pointAtt[1] != 0 || cs->pointAtt[2] != 0 || cs->pointSizeMin != 0 || cs->pointSizeMax != 511;
 }
 
+// What fixed-function texturing does with unit u.
+struct FFTexture {
+    int target = 0;         // the texEnabled bit that wins: cube map, 3D, rectangle, 2D, 1D; 0: none
+    GLenum base = GL_RGBA;  // base format, which decides what the texture environment changes; depth textures: by GL_DEPTH_TEXTURE_MODE
+    GLenum shadow = 0;      // the GL_DEPTH_TEXTURE_MODE of a depth texture that is compared
+};
+
+static FFTexture ffTexture(Context* ctx, CompatState* cs, int u) {
+    const uint32_t e = cs->texEnabled[u];
+    FFTexture r;
+    r.target = e & 8 ? 8 : e & 4 ? 4 : e & 16 ? 16 : e & 2 ? 2 : e & 1 ? 1 : 0;
+    if (!r.target) return r;
+    const GLenum target = r.target == 8 ? GL_TEXTURE_CUBE_MAP : r.target == 4 ? GL_TEXTURE_3D : r.target == 16 ? GL_TEXTURE_RECTANGLE : r.target == 1 ? GL_TEXTURE_1D : GL_TEXTURE_2D;
+    const Texture* t = ctx->textures[u][texTargetIndex(target)].get();
+    const TexImageLevel& L = t->baseImage();
+    if (!L.fmt) return r;
+    r.base = L.fmt->baseFormat;
+    if (r.base == GL_DEPTH_COMPONENT || r.base == GL_DEPTH_STENCIL) {
+        const SamplerState& ss = ctx->samplers[u] ? ctx->samplers[u]->state : t->sampler;
+        if (ss.compareMode != GL_NONE && r.target != 4) r.shadow = t->depthMode;
+        r.base = t->depthMode == GL_RED ? GL_LUMINANCE : t->depthMode;
+    }
+    return r;
+}
+
 static std::string ffKey(Context* ctx, CompatState* cs, bool* usedUnits) {
     std::string k;
     auto add = [&](int v) { k += std::to_string(v) + ","; };
@@ -1645,12 +1670,12 @@ static std::string ffKey(Context* ctx, CompatState* cs, bool* usedUnits) {
     add(cs->vertexPointSize);
     add(pointParamsActive(cs));
     for (int u = 0; u < 8; u++) {
-        uint32_t e = cs->texEnabled[u];
-        int target = e & 8 ? 8 : e & 4 ? 4 : e & 16 ? 16 : e & 2 ? 2 : e & 1 ? 1 : 0;
-        // texture must also be complete-ish (bound); unbound default textures behave as disabled
-        usedUnits[u] = target != 0;
-        add(target);
-        if (!target) continue;
+        const FFTexture tex = ffTexture(ctx, cs, u);
+        usedUnits[u] = tex.target != 0;
+        add(tex.target);
+        if (!tex.target) continue;
+        add(tex.base);
+        add(tex.shadow);
         const TexEnv& te = cs->texEnv[u];
         add(te.mode);
         if (te.mode == GL_COMBINE || te.mode == GL_COMBINE4_NV) {
@@ -1663,33 +1688,40 @@ static std::string ffKey(Context* ctx, CompatState* cs, bool* usedUnits) {
                 add(te.opA[i]);
             }
         }
-        // base format of the bound texture determines REPLACE/DECAL behavior
-        int ti = texTargetIndex(target == 8 ? GL_TEXTURE_CUBE_MAP : target == 4 ? GL_TEXTURE_3D : target == 16 ? GL_TEXTURE_RECTANGLE : target == 1 ? GL_TEXTURE_1D : GL_TEXTURE_2D);
-        Texture* t = ctx->textures[u][ti].get();
-        const TexImageLevel& L = t->baseImage();
-        add(L.fmt ? (int)L.fmt->baseFormat : 0);
         const TexGen& g = cs->texGen[u];
         for (int c = 0; c < 4; c++) add(g.enabled[c] ? (int)g.mode[c] : 0);
     }
     return k;
 }
 
-static std::string glslTexType(int target) {
-    switch (target) {
-    case 1: return "sampler1D";
+static std::string glslTexType(const FFTexture& tex) {
+    const char* shadow = tex.shadow ? "Shadow" : "";
+    switch (tex.target) {
+    case 1: return std::string("sampler1D") + shadow;
     case 4: return "sampler3D";
-    case 8: return "samplerCube";
-    case 16: return "sampler2DRect";
-    default: return "sampler2D";
+    case 8: return std::string("samplerCube") + shadow;
+    case 16: return std::string("sampler2DRect") + shadow;
+    default: return std::string("sampler2D") + shadow;
     }
 }
 
-static std::string texLookup(int target, int u) {
-    std::string t = "gl_TexCoord[" + std::to_string(u) + "]";
-    std::string s = "tex" + std::to_string(u);
-    switch (target) {
+static std::string texLookup(const FFTexture& tex, int u) {
+    const std::string t = "gl_TexCoord[" + std::to_string(u) + "]", s = "tex" + std::to_string(u), stp = t + ".stp / " + t + ".q";
+    if (tex.shadow) {
+        const std::string r = tex.target == 1    ? "shadow1D(" + s + ", " + stp + ").r"
+                              : tex.target == 8  ? "shadowCube(" + s + ", " + t + ").r"
+                              : tex.target == 16 ? "shadow2DRect(" + s + ", " + stp + ").r"
+                                                 : "shadow2D(" + s + ", " + stp + ").r";
+        switch (tex.shadow) {
+        case GL_INTENSITY: return "vec4(" + r + ")";
+        case GL_ALPHA: return "vec4(0.0, 0.0, 0.0, " + r + ")";
+        case GL_RED: return "vec4(" + r + ", 0.0, 0.0, 1.0)";
+        default: return "vec4(vec3(" + r + "), 1.0)";
+        }
+    }
+    switch (tex.target) {
     case 1: return "texture1D(" + s + ", " + t + ".s / " + t + ".q)";
-    case 4: return "texture3D(" + s + ", " + t + ".stp / " + t + ".q)";
+    case 4: return "texture3D(" + s + ", " + stp + ")";
     case 8: return "textureCube(" + s + ", " + t + ".stp)";
     case 16: return "texture2DRect(" + s + ", " + t + ".st / " + t + ".q)";
     default: return "texture2D(" + s + ", " + t + ".st / " + t + ".q)";
@@ -1741,11 +1773,10 @@ static std::string combineExpr(GLenum fn, const std::string& a0, const std::stri
 static void ffSources(Context* ctx, CompatState* cs, std::string& vs, std::string& fs, bool allTexcoords = false) {
     vs = "#version 120\n";
     fs = "#version 120\n";
-    int targets[8] = {};
+    FFTexture tex[8];
     for (int u = 0; u < 8; u++) {
-        uint32_t e = cs->texEnabled[u];
-        targets[u] = e & 8 ? 8 : e & 4 ? 4 : e & 16 ? 16 : e & 2 ? 2 : e & 1 ? 1 : 0;
-        if (targets[u]) fs += "uniform " + glslTexType(targets[u]) + " tex" + std::to_string(u) + ";\n";
+        tex[u] = ffTexture(ctx, cs, u);
+        if (tex[u].target) fs += "uniform " + glslTexType(tex[u]) + " tex" + std::to_string(u) + ";\n";
     }
     // --- vertex ---
     if (cs->vertexPointSize) vs += "attribute float mgl_PointSizeAPPLE;\n";
@@ -1817,7 +1848,7 @@ static void ffSources(Context* ctx, CompatState* cs, std::string& vs, std::strin
         vs += "  gl_FrontColor = gl_Color;\n  gl_BackColor = gl_Color;\n  gl_FrontSecondaryColor = gl_SecondaryColor;\n";
     }
     for (int u = 0; u < 8; u++) {
-        if (!targets[u] && !allTexcoords) continue;
+        if (!tex[u].target && !allTexcoords) continue;
         std::string us = std::to_string(u);
         const TexGen& g = cs->texGen[u];
         vs += "  { vec4 tc = gl_MultiTexCoord" + us + ";\n";
@@ -1859,14 +1890,12 @@ static void ffSources(Context* ctx, CompatState* cs, std::string& vs, std::strin
     // --- fragment ---
     fs += "void main() {\n  vec4 c = gl_Color;\n";
     for (int u = 0; u < 8; u++)
-        if (targets[u]) fs += "  vec4 tx" + std::to_string(u) + " = " + texLookup(targets[u], u) + ";\n";
+        if (tex[u].target) fs += "  vec4 tx" + std::to_string(u) + " = " + texLookup(tex[u], u) + ";\n";
     for (int u = 0; u < 8; u++) {
-        if (!targets[u]) continue;
+        if (!tex[u].target) continue;
         std::string us = std::to_string(u);
         const TexEnv& e = cs->texEnv[u];
-        int ti = texTargetIndex(targets[u] == 8 ? GL_TEXTURE_CUBE_MAP : targets[u] == 4 ? GL_TEXTURE_3D : targets[u] == 16 ? GL_TEXTURE_RECTANGLE : targets[u] == 1 ? GL_TEXTURE_1D : GL_TEXTURE_2D);
-        const TexImageLevel& L = ctx->textures[u][ti]->baseImage();
-        GLenum base = L.fmt ? L.fmt->baseFormat : GL_RGBA;
+        const GLenum base = tex[u].base;
         bool hasRGB = base != GL_ALPHA, hasA = base == GL_RGBA || base == GL_ALPHA || base == GL_LUMINANCE_ALPHA || base == GL_INTENSITY;
         fs += "  { vec4 t = tx" + us + ";\n";
         switch (e.mode) {
