@@ -464,9 +464,9 @@ static void framebufferTexture(Context* ctx, Framebuffer* fb, GLenum attachment,
             level != 0)
             return ctx->setError(GL_INVALID_VALUE);
         if (t->immutable && level >= t->immutableLevels) return ctx->setError(GL_INVALID_VALUE, "level %d beyond the texture's storage", level);
-        if (textarget && textarget != t->target &&
-            !(t->target == GL_TEXTURE_CUBE_MAP && textarget >= GL_TEXTURE_CUBE_MAP_POSITIVE_X && textarget <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z))
-            return ctx->setError(GL_INVALID_OPERATION);
+        const bool cubeFace = textarget >= GL_TEXTURE_CUBE_MAP_POSITIVE_X && textarget <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z;
+        if (textarget && (t->target == GL_TEXTURE_CUBE_MAP ? !cubeFace : textarget != t->target))
+            return ctx->setError(GL_INVALID_OPERATION, "textarget 0x%x for a texture of target 0x%x", textarget, t->target);
         a.type = GL_TEXTURE;
         a.tex = t;
         a.level = level;
@@ -474,7 +474,7 @@ static void framebufferTexture(Context* ctx, Framebuffer* fb, GLenum attachment,
                                 t->target == GL_TEXTURE_CUBE_MAP_ARRAY || t->target == GL_TEXTURE_1D_ARRAY ||
                                 t->target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY);
         a.layer = layer;
-        if (textarget >= GL_TEXTURE_CUBE_MAP_POSITIVE_X && textarget <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z) a.layer = textarget - GL_TEXTURE_CUBE_MAP_POSITIVE_X;
+        if (cubeFace) a.layer = textarget - GL_TEXTURE_CUBE_MAP_POSITIVE_X;
     }
     setAttachment(ctx, fb, attachment, a);
 }
@@ -514,6 +514,9 @@ API void APIENTRY glFramebufferTexture2D(GLenum target, GLenum attachment, GLenu
     MGL_CTX();
     Framebuffer* fb = fbTarget(ctx, target);
     if (!fb && ctx->error) return;
+    if (texture && textarget != GL_TEXTURE_2D && textarget != GL_TEXTURE_RECTANGLE && textarget != GL_TEXTURE_2D_MULTISAMPLE &&
+        !(textarget >= GL_TEXTURE_CUBE_MAP_POSITIVE_X && textarget <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z))
+        return ctx->setError(GL_INVALID_OPERATION, "textarget 0x%x", textarget);
     framebufferTexture(ctx, fb, attachment, texture ? textarget : 0, texture, level, 0, false);
 }
 
@@ -521,6 +524,7 @@ API void APIENTRY glFramebufferTexture1D(GLenum target, GLenum attachment, GLenu
     MGL_CTX();
     Framebuffer* fb = fbTarget(ctx, target);
     if (!fb && ctx->error) return;
+    if (texture && textarget != GL_TEXTURE_1D) return ctx->setError(GL_INVALID_OPERATION, "textarget 0x%x", textarget);
     framebufferTexture(ctx, fb, attachment, texture ? textarget : 0, texture, level, 0, false);
 }
 
@@ -528,6 +532,8 @@ API void APIENTRY glFramebufferTexture3D(GLenum target, GLenum attachment, GLenu
     MGL_CTX();
     Framebuffer* fb = fbTarget(ctx, target);
     if (!fb && ctx->error) return;
+    if (texture && textarget != GL_TEXTURE_3D) return ctx->setError(GL_INVALID_OPERATION, "textarget 0x%x", textarget);
+    if (texture && (zoffset < 0 || zoffset >= 2048)) return ctx->setError(GL_INVALID_VALUE, "zoffset %d out of range", zoffset);
     framebufferTexture(ctx, fb, attachment, texture ? textarget : 0, texture, level, zoffset, false);
 }
 
@@ -675,7 +681,10 @@ static void fbAttachmentParam(Context* ctx, Framebuffer* fb, GLenum attachment, 
         if (a.type != GL_TEXTURE) break;
         *params = a.tex->target == GL_TEXTURE_CUBE_MAP && !a.layered ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + a.layer : 0;
         return;
-    case GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LAYER: if (a.type != GL_TEXTURE) break; *params = a.layer; return;
+    case GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LAYER:
+        if (a.type != GL_TEXTURE) break;
+        *params = a.tex->target == GL_TEXTURE_CUBE_MAP ? 0 : a.layer;  // the face is TEXTURE_CUBE_MAP_FACE
+        return;
     case GL_FRAMEBUFFER_ATTACHMENT_LAYERED: if (a.type != GL_TEXTURE) break; *params = a.layered; return;
     case GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE: *params = f ? f->rBits : 0; return;
     case GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE: *params = f ? f->gBits : 0; return;
@@ -1081,6 +1090,10 @@ bool readFramebufferPixels(Context* ctx, Framebuffer* fb, int x, int y, int w, i
             return false;
         }
     }
+    if (pboOffsetMisaligned(ctx->pixelPackBuffer.get(), pixels, type)) {
+        ctx->setError(GL_INVALID_OPERATION, "unaligned PBO offset");
+        return false;
+    }
     ctx->applyClearNow();
     src = resolveForRead(ctx, src, &slice);
     int lw = std::max(1, (int)src.width >> level), lh = std::max(1, (int)src.height >> level);
@@ -1106,7 +1119,7 @@ bool readFramebufferPixels(Context* ctx, Framebuffer* fb, int x, int y, int w, i
             ctx->setError(GL_INVALID_OPERATION, "pack buffer %u is mapped", pbo->name);
             return false;
         }
-        int x0 = std::max(0, x), y0 = std::max(0, y), x1 = std::min(lw, x + w), y1 = std::min(lh, y + h);
+        int x0 = std::max(0, x), y0 = std::max(0, y), x1 = (int)std::min<int64_t>(lw, (int64_t)x + w), y1 = (int)std::min<int64_t>(lh, (int64_t)y + h);
         if (x1 <= x0 || y1 <= y0) return true;
         size_t off = (size_t)pixels + cl.skipBytes + (size_t)(y0 - y) * cl.rowStride + (size_t)(x0 - x) * 4;
         if (off % 4 == 0 && cl.rowStride % 4 == 0) {
@@ -1141,7 +1154,7 @@ bool readFramebufferPixels(Context* ctx, Framebuffer* fb, int x, int y, int w, i
             ctx->setError(GL_INVALID_OPERATION, "pack buffer %u is mapped", pbo->name);
             return false;
         }
-        int x0 = std::max(0, x), y0 = std::max(0, y), x1 = std::min(lw, x + w), y1 = std::min(lh, y + h);
+        int x0 = std::max(0, x), y0 = std::max(0, y), x1 = (int)std::min<int64_t>(lw, (int64_t)x + w), y1 = (int)std::min<int64_t>(lh, (int64_t)y + h);
         if (x1 <= x0 || y1 <= y0) return true;
         size_t bpp = f->bytesPerPixel;
         size_t off = (size_t)pixels + cl.skipBytes + (size_t)(y0 - y) * cl.rowStride + (size_t)(x0 - x) * bpp;
@@ -1181,7 +1194,7 @@ bool readFramebufferPixels(Context* ctx, Framebuffer* fb, int x, int y, int w, i
     if (!dst) return false;
     dst += cl.skipBytes;
     // Clip the read rect; pixels outside the framebuffer are left untouched.
-    int x0 = std::max(0, x), y0 = std::max(0, y), x1 = std::min(lw, x + w), y1 = std::min(lh, y + h);
+    int x0 = std::max(0, x), y0 = std::max(0, y), x1 = (int)std::min<int64_t>(lw, (int64_t)x + w), y1 = (int)std::min<int64_t>(lh, (int64_t)y + h);
     if (x1 <= x0 || y1 <= y0) return true;
     int rw = x1 - x0, rh = y1 - y0;
     std::vector<uint8_t> data;
@@ -1220,8 +1233,14 @@ static GLenum readPixelsFormatTypeError(GLenum format, GLenum type) {
     return pixelFormatTypeError(format, type);
 }
 
-API void APIENTRY glReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type, void* pixels) {
-    MGL_CTX();
+static bool framebufferMultisampled(const Framebuffer* fb) {
+    if (fb->isDefault) return false;  // §18.2.1: only a bound framebuffer errors; a multisample default framebuffer is resolved for the read
+    for (auto& a : fb->att)
+        if ((a.type == GL_RENDERBUFFER && a.rb && a.rb->samples > 1) || (a.type == GL_TEXTURE && a.tex && a.tex->samples > 1)) return true;
+    return false;
+}
+
+static void readPixels(Context* ctx, GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type, GLsizei bufSize, void* pixels) {
     if (w < 0 || h < 0) return ctx->setError(GL_INVALID_VALUE);
     if (GLenum e = readPixelsFormatTypeError(format, type)) return ctx->setError(e, "glReadPixels format/type");
     Framebuffer* fb = ctx->readFb.get();
@@ -1229,25 +1248,19 @@ API void APIENTRY glReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum fo
     GLenum status;
     if (!mglFramebufferComplete(ctx, fb, &status))
         return ctx->setError(GL_INVALID_FRAMEBUFFER_OPERATION, "%s", framebufferIncompleteReason(ctx, fb));
-    if (!fb->isDefault) {
-        for (auto& a : fb->att)
-            if (a.type == GL_RENDERBUFFER && a.rb && a.rb->samples > 1) return ctx->setError(GL_INVALID_OPERATION);
-            else if (a.type == GL_TEXTURE && a.tex && a.tex->samples > 1) return ctx->setError(GL_INVALID_OPERATION);
-    }  // §18.2.1: only a bound framebuffer errors; a multisample default framebuffer is resolved for the read
+    if (framebufferMultisampled(fb)) return ctx->setError(GL_INVALID_OPERATION, "read from a multisample framebuffer");
     if (w == 0 || h == 0) return;
-    readFramebufferPixels(ctx, fb, x, y, w, h, format, type, pixels, ctx->pack, -1);
+    readFramebufferPixels(ctx, fb, x, y, w, h, format, type, pixels, ctx->pack, bufSize);
+}
+
+API void APIENTRY glReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type, void* pixels) {
+    MGL_CTX();
+    readPixels(ctx, x, y, w, h, format, type, -1, pixels);
 }
 
 API void APIENTRY glReadnPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type, GLsizei bufSize, void* data) {
     MGL_CTX();
-    if (w < 0 || h < 0) return ctx->setError(GL_INVALID_VALUE);
-    if (GLenum e = readPixelsFormatTypeError(format, type)) return ctx->setError(e);
-    Framebuffer* fb = ctx->readFb.get();
-    if (!fb) return ctx->setError(GL_INVALID_FRAMEBUFFER_OPERATION);
-    GLenum status;
-    if (!mglFramebufferComplete(ctx, fb, &status))
-        return ctx->setError(GL_INVALID_FRAMEBUFFER_OPERATION, "%s", framebufferIncompleteReason(ctx, fb));
-    readFramebufferPixels(ctx, fb, x, y, w, h, format, type, data, ctx->pack, bufSize);
+    readPixels(ctx, x, y, w, h, format, type, bufSize, data);
 }
 
 // ---------------------------------------------------------------------------
@@ -1257,11 +1270,13 @@ API void APIENTRY glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, 
                                     GLenum filter) {
     MGL_CTX();
     if (mask & ~(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT)) return ctx->setError(GL_INVALID_VALUE);
+    bool scaledResolve = false;
     // GL_EXT_framebuffer_multisample_blit_scaled: resolve and scale in one blit. A multisample source is
     // resolved before filtering anyway (resolveForRead), so both qualities are a linear filter of the resolve.
     if (filter == GL_SCALED_RESOLVE_FASTEST_EXT || filter == GL_SCALED_RESOLVE_NICEST_EXT) {
         if (mask & (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT)) return ctx->setError(GL_INVALID_OPERATION);
         filter = GL_LINEAR;
+        scaledResolve = true;
     }
     if (filter != GL_NEAREST && filter != GL_LINEAR) return ctx->setError(GL_INVALID_ENUM);
     if (filter == GL_LINEAR && (mask & (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT))) return ctx->setError(GL_INVALID_OPERATION);
@@ -1284,6 +1299,39 @@ API void APIENTRY glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, 
     }
     ctx->applyClearNow();
     ctx->endEncoder();
+    if (mask & (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT)) ctx->useDefaultDepthStencil(ctx->drawFb.get());
+    PassDesc dp;
+    if (!ctx->resolvePass(dp)) return;
+    // Every error is found before anything is copied.
+    const FormatInfo *colorFmt = nullptr, *depthFmt = nullptr, *stencilFmt = nullptr;
+    int cl = 0, cs = 0, dl = 0, ds = 0, sl = 0, ss = 0;
+    id<MTLTexture> color = mask & GL_COLOR_BUFFER_BIT ? readAttachmentTexture(ctx, rfb, &colorFmt, &cl, &cs) : nil;
+    id<MTLTexture> depth = mask & GL_DEPTH_BUFFER_BIT && dp.depth.tex ? readDepthStencilTexture(ctx, rfb, false, &depthFmt, &dl, &ds) : nil;
+    id<MTLTexture> stencil = mask & GL_STENCIL_BUFFER_BIT && dp.stencil.tex ? readDepthStencilTexture(ctx, rfb, true, &stencilFmt, &sl, &ss) : nil;
+    auto samplesError = [&](id<MTLTexture> src, id<MTLTexture> dst) {
+        // The default framebuffer's sample count is the driver's choice: no error for it.
+        if (rfb->isDefault || dfb->isDefault || src.sampleCount <= 1) return false;
+        if (dst.sampleCount > 1 && dst.sampleCount != src.sampleCount) return true;
+        return !scaledResolve && (std::abs((int64_t)sx1 - sx0) != std::abs((int64_t)dx1 - dx0) || std::abs((int64_t)sy1 - sy0) != std::abs((int64_t)dy1 - dy0));
+    };
+    auto kind = [](const FormatInfo* f) { return f && (f->kind == FmtKind::UInt || f->kind == FmtKind::SInt) ? f->kind : FmtKind::Float; };
+    for (int i = 0; i < kMaxDrawBuffers && color; i++) {
+        if (!dp.color[i].tex) continue;
+        if (kind(colorFmt) != kind(formatInfoForMTL(dp.color[i].tex.pixelFormat))) return ctx->setError(GL_INVALID_OPERATION, "blit between integer and other formats");
+        if (kind(colorFmt) != FmtKind::Float && filter == GL_LINEAR) return ctx->setError(GL_INVALID_OPERATION);
+        if (samplesError(color, dp.color[i].tex)) return ctx->setError(GL_INVALID_OPERATION, "multisample blit: sizes or sample counts differ");
+    }
+    if (depth && samplesError(depth, dp.depth.tex)) return ctx->setError(GL_INVALID_OPERATION, "multisample blit: sizes or sample counts differ");
+    if (stencil && samplesError(stencil, dp.stencil.tex)) return ctx->setError(GL_INVALID_OPERATION, "multisample blit: sizes or sample counts differ");
+    if (!rfb->isDefault && !dfb->isDefault) {
+        // §18.3.1: depth and stencil formats must match.
+        auto drawFormat = [&](int att) {
+            const Attachment& a = dfb->att[att];
+            return a.type == GL_RENDERBUFFER ? a.rb->fmt : a.type == GL_TEXTURE ? a.tex->storageFmt : nullptr;
+        };
+        const FormatInfo *dd = drawFormat(kAttDepth), *sd = drawFormat(kAttStencil);
+        if ((depth && dd && dd != depthFmt) || (stencil && sd && sd != stencilFmt)) return ctx->setError(GL_INVALID_OPERATION, "depth/stencil blit between formats");
+    }
     auto blitOne = [&](id<MTLTexture> src, int slevel, int sslice, id<MTLTexture> dst, int dlevel, int dslice, BlitParams::What what, bool linear) {
         if (!src || !dst) return;
         if (src.sampleCount > 1 && src.sampleCount == dst.sampleCount && src.pixelFormat == dst.pixelFormat) {
@@ -1307,8 +1355,7 @@ API void APIENTRY glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, 
         if (!ctx->framebufferSRGB && what == BlitParams::Color && (src.usage & MTLTextureUsagePixelFormatView) &&
             (src.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB || src.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB)) {
             // FRAMEBUFFER_SRGB disabled: copy encoded values as they are (no sRGB decode on read).
-            src = [src newTextureViewWithPixelFormat:src.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB ? MTLPixelFormatRGBA8Unorm
-                                                                                                       : MTLPixelFormatBGRA8Unorm];
+            src = [src newTextureViewWithPixelFormat:linearPixelFormat(src.pixelFormat)];
             ctx->dev->retainUntil(src, ctx->serial());
         }
         BlitParams bp;
@@ -1325,6 +1372,8 @@ API void APIENTRY glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, 
         bp.dstRect[3] = dy1;
         bp.linear = linear;
         bp.what = what;
+        // RGB buffers have a fourth channel in storage; their alpha is 1.
+        if (what == BlitParams::Color && colorFmt->baseFormat == GL_RGB && kind(colorFmt) == FmtKind::Float) bp.swizzle.alpha = MTLTextureSwizzleOne;
         if (ctx->scissorEnabled & 1) {
             int dw = std::max(1, (int)dst.width >> dlevel), dh = std::max(1, (int)dst.height >> dlevel);
             bp.scissored = true;
@@ -1333,7 +1382,7 @@ API void APIENTRY glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, 
         }
         // Fast path: identical rects/formats -> straight copy.
         bool sameSize = sx1 - sx0 == dx1 - dx0 && sy1 - sy0 == dy1 - dy0 && sx1 > sx0 && sy1 > sy0;
-        if (sameSize && !bp.scissored && src.pixelFormat == dst.pixelFormat && dst.sampleCount == 1 && what == BlitParams::Color &&
+        if (sameSize && !bp.scissored && isDefaultSwizzle(bp.swizzle) && src.pixelFormat == dst.pixelFormat && dst.sampleCount == 1 && what == BlitParams::Color &&
             sx0 >= 0 && sy0 >= 0 && dx0 >= 0 && dy0 >= 0 && sx1 <= (int)(src.width >> slevel) && sy1 <= (int)(src.height >> slevel) &&
             dx1 <= (int)(dst.width >> dlevel) && dy1 <= (int)(dst.height >> dlevel)) {
             id<MTL4ComputeCommandEncoder> e = ctx->computeEncoder();
@@ -1345,37 +1394,10 @@ API void APIENTRY glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, 
         }
         blitToTexture(ctx, bp, dst, dlevel, dslice);
     };
-    if (mask & (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT)) ctx->useDefaultDepthStencil(ctx->drawFb.get());
-    PassDesc dp;
-    if (!ctx->resolvePass(dp)) return;
-    if (mask & GL_COLOR_BUFFER_BIT) {
-        const FormatInfo* sf;
-        int sl, ss;
-        id<MTLTexture> src = readAttachmentTexture(ctx, rfb, &sf, &sl, &ss);
-        if (src) {
-            for (int i = 0; i < kMaxDrawBuffers; i++) {
-                if (!dp.color[i].tex) continue;
-                const FormatInfo* df = formatInfoForMTL(dp.color[i].tex.pixelFormat);
-                bool si = sf->kind == FmtKind::UInt || sf->kind == FmtKind::SInt;
-                bool di = df && (df->kind == FmtKind::UInt || df->kind == FmtKind::SInt);
-                if (si != di) return ctx->setError(GL_INVALID_OPERATION);
-                if (si && filter == GL_LINEAR) return ctx->setError(GL_INVALID_OPERATION);
-                blitOne(src, sl, ss, dp.color[i].tex, dp.color[i].level, dp.color[i].slice, BlitParams::Color, filter == GL_LINEAR);
-            }
-        }
-    }
-    if (mask & GL_DEPTH_BUFFER_BIT) {
-        const FormatInfo* sf;
-        int sl, ss;
-        id<MTLTexture> src = readDepthStencilTexture(ctx, rfb, false, &sf, &sl, &ss);
-        if (src && dp.depth.tex) blitOne(src, sl, ss, dp.depth.tex, dp.depth.level, dp.depth.slice, BlitParams::Depth, false);
-    }
-    if (mask & GL_STENCIL_BUFFER_BIT) {
-        const FormatInfo* sf;
-        int sl, ss;
-        id<MTLTexture> src = readDepthStencilTexture(ctx, rfb, true, &sf, &sl, &ss);
-        if (src && dp.stencil.tex) blitOne(src, sl, ss, dp.stencil.tex, dp.stencil.level, dp.stencil.slice, BlitParams::Stencil, false);
-    }
+    for (int i = 0; i < kMaxDrawBuffers && color; i++)
+        if (dp.color[i].tex) blitOne(color, cl, cs, dp.color[i].tex, dp.color[i].level, dp.color[i].slice, BlitParams::Color, filter == GL_LINEAR);
+    if (depth) blitOne(depth, dl, ds, dp.depth.tex, dp.depth.level, dp.depth.slice, BlitParams::Depth, false);
+    if (stencil) blitOne(stencil, sl, ss, dp.stencil.tex, dp.stencil.level, dp.stencil.slice, BlitParams::Stencil, false);
     ctx->passDirty = true;
 }
 

@@ -249,6 +249,34 @@ TEST(copy_updates_generated_mipmaps) {
     CHECK_GL();
 }
 
+// Copies and blits from a framebuffer without alpha give alpha 1; alpha and luminance-alpha textures take the alpha.
+TEST(copy_alpha_and_luminance) {
+    GLuint rgb = textureFramebuffer(GL_RGB8, GL_RGB);
+    glClearColor(1, 0.2f, 0.4f, 0.2f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    auto copied = [&](GLenum format) {
+        nearestTexture(GL_TEXTURE_2D);
+        glCopyTexImage2D(GL_TEXTURE_2D, 0, format, 0, 0, 8, 8, 0);
+        Bytes o = readImage(GL_TEXTURE_2D, 0, 256);
+        CHECK_GL();
+        return o[0] << 24 | o[1] << 16 | o[2] << 8 | o[3];
+    };
+    CHECK_EQ((unsigned)copied(GL_RGBA8), 0xff3366ffu);
+    CHECK_EQ((unsigned)copied(GL_ALPHA8), 0x000000ffu);
+    GLuint rgba = textureFramebuffer(GL_RGBA8, GL_RGBA);
+    glClear(GL_COLOR_BUFFER_BIT);
+    CHECK_EQ((unsigned)copied(GL_RGBA8), 0xff336633u);
+    CHECK_EQ((unsigned)copied(GL_ALPHA8), 0x00000033u);
+    CHECK_EQ((unsigned)copied(GL_LUMINANCE8_ALPHA8), 0xff000033u);
+    CHECK_EQ((unsigned)copied(GL_LUMINANCE8), 0xff0000ffu);
+    CHECK_EQ((unsigned)copied(GL_RG8), 0xff3300ffu);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, rgb);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, rgba);
+    glBlitFramebuffer(0, 0, 8, 8, 0, 0, 8, 8, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glBindFramebuffer(GL_FRAMEBUFFER, rgba);
+    CHECK_PIXEL(2, 2, 255, 51, 102, 255);
+}
+
 TEST(copy_integer_mismatch) {
     textureFramebuffer(GL_RGBA8UI, GL_RGBA_INTEGER);
     nearestTexture(GL_TEXTURE_2D);
@@ -426,4 +454,63 @@ TEST(fixed_function_depth_textures) {
     quad(0.8f);
     CHECK_PIXEL(9, 9, 0, 0, 0, 255);
     CHECK_GL();
+}
+
+TEST(blit_errors) {
+    auto blit = [](int sx1, int sy1, int dx1, int dy1, GLbitfield mask = GL_COLOR_BUFFER_BIT) {
+        glBlitFramebuffer(0, 0, sx1, sy1, 0, 0, dx1, dy1, mask, GL_NEAREST);
+    };
+    renderbufferFramebuffer(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RGBA8, 4);
+    renderbufferFramebuffer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RGBA8, 0);
+    blit(8, 8, 4, 4);
+    CHECK_ERROR(GL_INVALID_OPERATION);  // scaled resolve
+    glBlitFramebuffer(0, 0, 4, 4, 2, 2, 6, 6, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    CHECK_GL();
+    renderbufferFramebuffer(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RGBA8UI, 0);
+    renderbufferFramebuffer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RGBA8I, 0);
+    blit(8, 8, 8, 8);
+    CHECK_ERROR(GL_INVALID_OPERATION);
+    renderbufferFramebuffer(GL_READ_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_DEPTH_COMPONENT16, 0);
+    renderbufferFramebuffer(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_DEPTH_COMPONENT32F, 0);
+    glDrawBuffer(GL_NONE);
+    glReadBuffer(GL_NONE);
+    blit(8, 8, 8, 8, GL_DEPTH_BUFFER_BIT);
+    CHECK_ERROR(GL_INVALID_OPERATION);
+}
+
+TEST(read_pixels_errors) {
+    Bytes o(256);
+    GLuint b;
+    glGenBuffers(1, &b);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, b);
+    glBufferData(GL_PIXEL_PACK_BUFFER, 4096, nullptr, GL_STREAM_READ);
+    glReadPixels(0, 0, 8, 8, GL_RGBA, GL_FLOAT, (void*)2);
+    CHECK_ERROR(GL_INVALID_OPERATION);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    renderbufferFramebuffer(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RGBA8, 4);
+    glReadnPixels(0, 0, 8, 8, GL_RGBA, GL_UNSIGNED_BYTE, 256, o.data());
+    CHECK_ERROR(GL_INVALID_OPERATION);
+}
+
+TEST(framebuffer_texture_targets) {
+    GLuint fb, cube, vol;
+    GLint v = -1;
+    glGenFramebuffers(1, &fb);
+    glBindFramebuffer(GL_FRAMEBUFFER, fb);
+    cube = nearestTexture(GL_TEXTURE_CUBE_MAP);
+    for (int i = 0; i < 6; i++) glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + i, 0, GL_RGBA8, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_CUBE_MAP, cube, 0);
+    CHECK_ERROR(GL_INVALID_OPERATION);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_CUBE_MAP_NEGATIVE_Y, cube, 0);
+    glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LAYER, &v);
+    CHECK_EQ(v, 0);
+    glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_CUBE_MAP_FACE, &v);
+    CHECK_EQ(v, GL_TEXTURE_CUBE_MAP_NEGATIVE_Y);
+    CHECK_GL();
+    vol = nearestTexture(GL_TEXTURE_3D);
+    glTexImage3D(GL_TEXTURE_3D, 0, GL_RGBA8, 8, 8, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_3D, vol, 0);
+    CHECK_ERROR(GL_INVALID_OPERATION);
+    glFramebufferTexture3D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_3D, vol, 0, -1);
+    CHECK_ERROR(GL_INVALID_VALUE);
 }
