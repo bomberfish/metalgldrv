@@ -1,4 +1,5 @@
-// Minimal Win32 + WGL test without SDK headers: 4.6 core context, GL_VERSION, clear, read back.
+// Minimal Win32 + WGL test without SDK headers: 4.6 core context, GL_VERSION, clear, read back; then what games ask
+// of Wine besides that: compatibility contexts that share (DOOM (2016)) and a plain 3.3 core context.
 typedef void* HANDLE; typedef HANDLE HWND, HDC, HGLRC, HINSTANCE, HMODULE; typedef unsigned int UINT; typedef unsigned long DWORD;
 typedef long long LPARAM, LRESULT; typedef unsigned long long WPARAM; typedef int BOOL;
 #define API __attribute__((ms_abi)) __declspec(dllimport)
@@ -14,6 +15,7 @@ API int ChoosePixelFormat(HDC, const PFD*); API BOOL SetPixelFormat(HDC, int, co
 API HGLRC wglCreateContext(HDC); API BOOL wglMakeCurrent(HDC, HGLRC); API void* wglGetProcAddress(const char*);
 API const unsigned char* glGetString(UINT); API void glClearColor(float, float, float, float); API void glClear(UINT);
 API void glViewport(int, int, int, int); API void glReadPixels(int, int, int, int, UINT, UINT, void*); API UINT glGetError(void);
+API void glGenTextures(int, UINT*); API void glBindTexture(UINT, UINT); API unsigned char glIsTexture(UINT);
 API HANDLE GetStdHandle(DWORD); API BOOL WriteFile(HANDLE, const void*, DWORD, DWORD*, void*); API void Sleep(DWORD); API void ExitProcess(UINT);
 typedef HGLRC (__attribute__((ms_abi)) *CCA)(HDC, HGLRC, const int*);
 static LRESULT __attribute__((ms_abi)) proc(HWND h, UINT m, WPARAM w, LPARAM l) { return DefWindowProcA(h, m, w, l); }
@@ -39,6 +41,17 @@ void __attribute__((ms_abi)) start(void) {
     for (int i = 0; i < 30; i++) { MSG m; while (PeekMessageA(&m, 0, 0, 0, 1)) DispatchMessageA(&m);
         glClearColor(1, 0, 0, 1); glClear(0x4000); glReadPixels(160, 120, 1, 1, 0x1908, 0x1401, px); SwapBuffers(dc); Sleep(16); }
     wsprintfA(buf, "pixel: %d %d %d %d, glGetError %x\n", px[0], px[1], px[2], px[3], glGetError()); out(buf);
+    // Sharing is per profile: newer Wines refuse a core and a compatibility context sharing with each other.
+    UINT tex = 0;
+    int compat43[] = {0x2091, 4, 0x2092, 3, 0x9126, 2, 0}, core33[] = {0x2091, 3, 0x2092, 3, 0x9126, 1, 0};
+    HGLRC first = cca(dc, 0, compat43);
+    if (first && wglMakeCurrent(dc, first)) { glGenTextures(1, &tex); glBindTexture(0x0DE1, tex); }
+    HGLRC second = first ? cca(dc, first, compat43) : 0;
+    BOOL current = second && wglMakeCurrent(dc, second);
+    wsprintfA(buf, "4.3 compatibility contexts: created %d %d, shared %d\n", first != 0, second != 0, current && glIsTexture(tex));
+    out(buf);
+    HGLRC c33 = cca(dc, 0, core33);
+    out(c33 && wglMakeCurrent(dc, c33) ? "3.3 core context: ok\n" : "3.3 core context: not available\n");
     ExitProcess(px[0] == 255 && px[1] == 0 ? 0 : 4);
 }
 int _fltused = 0;
