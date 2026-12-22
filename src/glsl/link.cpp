@@ -212,7 +212,6 @@ struct Walker {
         expr(s->expr);
         stmt(s->init);
         expr(s->cond);
-        stmt(s->condDecl);
         expr(s->incr);
         stmt(s->then);
         stmt(s->els);
@@ -448,6 +447,11 @@ void Linker::assignAttributes() {
         if (ca != cb) return !ca;
         return a->id < b->id;
     });
+    // the same attribute declared in several shader objects of the stage
+    {
+        std::set<std::string> names;
+        std::erase_if(attrs, [&](const Variable* v) { return !names.insert(v->name).second; });
+    }
     // taken: 0 free, 1 user attribute, 2 compatibility attribute (may alias user attributes, as in NVIDIA's GL)
     std::vector<int> taken(32, 0);
     std::vector<std::pair<const Variable*, int>> assigned;
@@ -594,6 +598,10 @@ void Linker::addUniformEntries(const std::string& name, const Type& t, TL L, uin
                                uint32_t stageMask, bool ssbo, int topArraySize, uint32_t topArrayStride, int& location,
                                std::set<int>& usedLocs, const Qualifiers* q) {
     auto& refl = prog_->refl;
+    if (!ok_) return;
+    if (refl.uniforms.size() + refl.bufferVariables.size() > (1u << 20) ||
+        (blockIndex < 0 && !t.stripArrays().isOpaque() && t.totalArrayElements() > kMaxUniformLocations))
+        return error("'" + name + "' : too many uniforms");
     if (t.base == BT::Struct && t.dims.empty()) {
         for (size_t i = 0; i < t.sdef->members.size(); i++)
             addUniformEntries(name + "." + t.sdef->members[i].name, t.sdef->members[i].type, L->members[i], off + L->offsets[i],
@@ -717,9 +725,6 @@ void Linker::assignUniforms() {
     for (int s = 0; s < (int)Stage::Count; s++) {
         StageCode& sc = prog_->stages[s];
         if (!sc.main) continue;
-        for (auto* v : sc.globals) {
-            (void)v;
-        }
         std::vector<const Variable*> used(sc.used.begin(), sc.used.end());
         std::sort(used.begin(), used.end(), [](const Variable* a, const Variable* b) { return a->id < b->id; });
         // declared-but-unreferenced shared/std140/std430 blocks are active without being referenced by this stage
@@ -857,11 +862,19 @@ void Linker::assignUniforms() {
     }
     refl.defaultUniformSize = roundUp(off, 16);
     refl.defaultUniformInit.assign(refl.defaultUniformSize, 0);
+    // Any declaration may have the initializer, not just the first one (nor one in a shader that uses the uniform).
+    std::map<std::string, const Variable*> initialized;
+    for (auto& stage : prog_->stages)
+        for (auto& sh : stage.shaders)
+            for (auto& g : sh->globals)
+                if (g.kind == GlobalDecl::Var && g.var->q.storage == Storage::Uniform && !g.var->block && g.var->constVal)
+                    initialized.insert({g.var->name, g.var});
     for (auto& e : defaults) {
-        if (!e.v->constVal) continue;
+        auto it = initialized.find(e.v->name);
+        if (it == initialized.end() || it->second->type.str() != e.v->type.str()) continue;
         TL L = computeLayout(e.v->type, Packing::Std430, e.v->q.layout.matrix == 2);
         size_t ci = 0;
-        writeInit(e.v->type, L, *e.v->constVal, ci, refl.defaultUniformInit.data() + prog_->defaultOffsets[e.v->name]);
+        writeInit(e.v->type, L, *it->second->constVal, ci, refl.defaultUniformInit.data() + prog_->defaultOffsets[e.v->name]);
     }
 
     // --- blocks ---------------------------------------------------------------
@@ -2042,7 +2055,6 @@ bool Linker::tesAffineAnalysis() {
                 st(s->init);
                 if (s->expr) ex(s->expr);
                 if (s->cond) ex(s->cond);
-                st(s->condDecl);
                 st(s->then);
                 for (auto* b : s->body) st(b);
                 if (s->incr) ex(s->incr);

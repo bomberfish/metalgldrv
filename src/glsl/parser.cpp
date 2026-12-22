@@ -118,6 +118,7 @@ private:
     Qualifiers defaultUbo_, defaultSsbo_;
     std::unordered_map<const Builtin*, Function*> builtinFns_;
     std::unordered_map<Variable*, int> maxIndex_;
+    std::unordered_set<const Variable*> dynIndexed_;  // implicitly sized arrays indexed with a non-constant expression
     std::map<std::pair<StructDef*, int>, int> maxMemberIndex_;  // implicitly sized block members
 
     // ---- token helpers --------------------------------------------------
@@ -343,6 +344,8 @@ private:
 
     // statements
     Stmt* parseStatement();
+    Expr* parseLoopCondition(const char* loop, Stmt*& decl);
+    Stmt* withCondVar(Stmt* decl, Stmt* loop);
     Stmt* parseCompound(bool newScope);
     bool startsDeclaration();
     Stmt* parseLocalDeclaration();
@@ -501,7 +504,8 @@ void Parser::finalize() {
     }
     // Implicitly sized arrays
     for (auto& [v, mx] : maxIndex_) {
-        if (!v->type.dims.empty() && v->type.dims[0] == 0 && !(v->q.storage == Storage::Buffer)) v->type.dims[0] = mx + 1;
+        bool max = dynIndexed_.count(v) && (v->builtin == BuiltinVar::TexCoord || v->builtin == BuiltinVar::FragData);
+        if (!v->type.dims.empty() && v->type.dims[0] == 0) v->type.dims[0] = max ? 8 : mx + 1;
     }
     for (auto& v : sh_.vars) {
         // implicitly sized globals and locals (float[] x = ..., y;) that were never indexed
@@ -511,6 +515,9 @@ void Parser::finalize() {
             // dynamically indexed builtin arrays get the implementation maximum; unused ones stay minimal
             v.type.dims[0] = bi ? (v.used || v.written ? 8 : 1) : 1;
         }
+        // arrays of uniform / buffer blocks that were never indexed
+        if (v.block && !v.type.dims.empty() && v.type.dims[0] == 0 && (v.q.storage == Storage::Uniform || v.q.storage == Storage::Buffer))
+            v.type.dims[0] = 1;
     }
     // Unsized arrays that are not the last member of a block are sized by the largest
     // constant index used (GLSL 4.60 §4.1.9); only the last member of a buffer block is runtime-sized.
@@ -582,10 +589,8 @@ void Parser::checkWriteOnlyReads() {
                 for (auto* a : e->args) visitE(a, true);
                 return;
             case EK::Call:
-                for (size_t i = 0; i < e->args.size(); i++) {
-                    bool out = e->fn && i < e->fn->params.size() && e->fn->params[i]->q.storage == Storage::Out;
-                    visitE(e->args[i], out);
-                }
+            case EK::Builtin:
+                for (size_t i = 0; i < e->args.size(); i++) visitE(e->args[i], argOut(e, i) == 1);
                 return;
             default:
                 for (auto* a : e->args) visitE(a, false);
@@ -599,7 +604,6 @@ void Parser::checkWriteOnlyReads() {
         visitE(st->expr, false);
         visitS(st->init);
         visitE(st->cond, false);
-        visitS(st->condDecl);
         visitE(st->incr, false);
         visitS(st->then);
         visitS(st->els);
@@ -928,6 +932,9 @@ void Parser::parseArrayDims(Type& t) {
     }
     // appended dims are innermost relative to existing name dims; caller handles order
     t.dims.insert(t.dims.end(), d.begin(), d.end());
+    int64_t total = 1;
+    for (int n : t.dims)
+        if ((total *= std::max(n, 1)) > (1 << 30)) fail("array is too large");
     checkArrayOfArrays(t);
 }
 
@@ -1211,6 +1218,25 @@ void Parser::parseBlock(Qualifiers q, std::vector<Stmt*>* out) {
             auto& rec = q.storage == Storage::In ? sh_.perVertexIn : sh_.perVertexOut;
             rec.clear();
             for (auto& m : sd->members) rec.push_back(m.type.str() + " " + m.name);
+        }
+        if (inst.empty() || inst == "gl_in" || inst == "gl_out") {
+            // gl_ClipDistance / gl_CullDistance / gl_TexCoord get the redeclared sizes
+            auto it = scopes_[0].find(inst);
+            const StructDef* bd = !inst.empty() && it != scopes_[0].end() && it->second.var ? it->second.var->block : nullptr;
+            for (auto& m : sd->members) {
+                if (m.type.dims.size() != 1 || m.type.dims[0] <= 0) continue;
+                Type* bt = nullptr;
+                if (inst.empty()) {
+                    auto mt = scopes_[0].find(m.name);
+                    if (mt != scopes_[0].end() && mt->second.var && !mt->second.var->block) {
+                        bt = &mt->second.var->type;
+                        mt->second.var->redeclared = true;
+                    }
+                } else if (int k = bd ? bd->findMember(m.name) : -1; k >= 0) {
+                    bt = &const_cast<StructDef*>(bd)->members[k].type;
+                }
+                if (bt && bt->dims.size() == 1) bt->dims[0] = m.type.dims[0];
+            }
         }
         if (q.storage == Storage::Out && inst.empty()) {
             // transform feedback qualifiers (enhanced layouts) apply to the builtin outputs
@@ -1807,7 +1833,10 @@ bool Parser::startsDeclaration() {
 
 Stmt* Parser::parseLocalDeclaration() {
     if (acceptKw("precision")) {
-        while (!accept(";")) p_++;
+        while (!accept(";")) {
+            if (peek().kind == PK::End) fail("unexpected end of input, missing ';'");
+            p_++;
+        }
         return S(SK::Empty);
     }
     Qualifiers q;
@@ -1819,6 +1848,44 @@ Stmt* Parser::parseLocalDeclaration() {
     std::string name = expectDeclName();
     parseDeclarators(q, t, name, false, &s->vars);
     return s;
+}
+
+// Condition of a for or while loop. One that declares a variable (while (bool b = ...)) becomes an assignment to a
+// variable that `decl` declares ahead of the loop.
+Expr* Parser::parseLoopCondition(const char* loop, Stmt*& decl) {
+    Expr* c = nullptr;
+    if (startsDeclaration()) {
+        int ln = line();
+        Qualifiers q;
+        parseQualifiers(q);
+        Type t = parseTypeSpecifier();
+        std::string name = expectIdent();
+        expect("=");
+        Expr* init = convert(parseExpression(), t, "initializer");
+        Variable* v = newVar(name, t, q);
+        declareVar(v);
+        v->written = v->used = true;
+        decl = S(SK::Decl);
+        decl->line = ln;
+        decl->vars.push_back(v);
+        Expr* ve = E(EK::Var, t, ln);
+        ve->var = v;
+        c = E(EK::Assign, t, ln);
+        c->op = Op::Assign;
+        c->args = {ve, init};
+    } else {
+        c = parseExpression();
+    }
+    if (!(c->type.isScalar() && c->type.base == BT::Bool)) fail(std::string(loop) + " condition must be a scalar boolean", c->line);
+    return c;
+}
+
+Stmt* Parser::withCondVar(Stmt* decl, Stmt* loop) {
+    if (!decl) return loop;
+    Stmt* b = S(SK::Block);
+    b->line = loop->line;
+    b->body = {decl, loop};
+    return b;
 }
 
 Stmt* Parser::parseStatement() {
@@ -1858,11 +1925,8 @@ Stmt* Parser::parseStatement() {
                 expect(";");
                 s->init = es;
             }
-            if (!isP(";")) {
-                Expr* c = parseExpression();
-                if (!(c->type.isScalar() && c->type.base == BT::Bool)) fail("for condition must be a scalar boolean", c->line);
-                s->cond = c;
-            }
+            Stmt* condVar = nullptr;
+            if (!isP(";")) s->cond = parseLoopCondition("for", condVar);
             expect(";");
             if (!isP(")")) s->incr = parseExpression();
             expect(")");
@@ -1872,22 +1936,23 @@ Stmt* Parser::parseStatement() {
             pop();
             loopDepth_--;
             pop();
-            return s;
+            return withCondVar(condVar, s);
         }
         if (acceptKw("while")) {
             Stmt* s = S(SK::While);
             s->line = ln;
             expect("(");
-            Expr* c = parseExpression();
-            if (!(c->type.isScalar() && c->type.base == BT::Bool)) fail("while condition must be a scalar boolean", c->line);
-            s->expr = c;
+            push();
+            Stmt* condVar = nullptr;
+            s->expr = parseLoopCondition("while", condVar);
             expect(")");
             loopDepth_++;
             push();
             s->then = parseStatement();
             pop();
             loopDepth_--;
-            return s;
+            pop();
+            return withCondVar(condVar, s);
         }
         if (acceptKw("do")) {
             Stmt* s = S(SK::DoWhile);
@@ -2364,7 +2429,8 @@ Expr* Parser::mkIndex(Expr* b, Expr* i, int ln) {
         // constant indexing only (other unsized arrays stay lenient for old shaders).
         if (!preamble_ && (b->var->builtin == BuiltinVar::ClipDistance || b->var->builtin == BuiltinVar::CullDistance))
             fail("'" + b->var->name + "' must be redeclared with an explicit size to be indexed with a non-constant expression", ln);
-        b->var->used = true;  // dynamic indexing of implicitly-sized array: size to the maximum at finalize
+        b->var->used = true;
+        dynIndexed_.insert(b->var);  // sized to the maximum at finalize
     }
     return e;
 }
@@ -2708,10 +2774,17 @@ Expr* Parser::mkCall(const std::string& name, std::vector<Expr*> args, int ln) {
                 continue;
             }
             if (at == pt) continue;
-            // unsized array params match any size
-            if (pt.isArray() && at.isArray() && pt.dims.size() == at.dims.size() && pt.stripArrays() == at.stripArrays()) continue;
+            // unsized arrays (params, or args sized by later uses) match any size
+            if (pt.isArray() && at.isArray() && pt.dims.size() == at.dims.size() && pt.stripArrays() == at.stripArrays()) {
+                bool same = true;
+                for (size_t d = 0; d < pt.dims.size(); d++) same &= !pt.dims[d] || !at.dims[d] || pt.dims[d] == at.dims[d];
+                if (!same) return -1;
+                continue;
+            }
             int c = convCost(at, pt);
             if (c < 0) return -1;
+            // int -> uint came with GLSL 4.00; before it, f(1) means f(float) rather than f(uint)
+            if (at.base == BT::Int && pt.base == BT::UInt && !sh_.es && sh_.version < 400 && !extEnabled("GL_ARB_gpu_shader5")) c = 5;
             total += c;
         }
         return total;

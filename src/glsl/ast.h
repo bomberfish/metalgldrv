@@ -251,7 +251,6 @@ struct Stmt {
     Expr* expr = nullptr;          // Expr, Return value, If/While/DoWhile/Switch cond, Case label
     Stmt* init = nullptr;          // For
     Expr* cond = nullptr;          // For condition (may be null)
-    Stmt* condDecl = nullptr;      // For/While: condition declaring a variable
     Expr* incr = nullptr;          // For
     Stmt* then = nullptr;          // If then / loop body
     Stmt* els = nullptr;
@@ -297,11 +296,8 @@ struct Shader {
 };
 
 // Builtin function descriptor
-enum class BIOp : uint16_t;  // defined in builtins.h
-
 struct Builtin {
     std::string name;
-    BIOp op;
     Type ret;
     std::vector<Type> params;
     std::vector<uint8_t> paramOut;  // 1 = out, 2 = inout
@@ -320,7 +316,5 @@ inline int argOut(const Expr* call, size_t i) {
 
 // helpers (types.cpp)
 uint32_t glTypeEnum(const Type& t);
-std::string typeMangle(const Type& t);
-bool isIntegerType(const Type& t);
 
 }  // namespace glsl

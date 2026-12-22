@@ -1,5 +1,6 @@
 #include "glsl/builtins.h"
 
+#include <array>
 #include <cstring>
 #include <sstream>
 #include <unordered_map>
@@ -154,7 +155,6 @@ struct Ctx {
     Builtin* add(const std::string& name, const Type& ret, std::vector<Type> params, std::vector<uint8_t> outs = {}) {
         auto b = std::make_unique<Builtin>();
         b->name = name;
-        b->op = BIOp::Generic;
         b->ret = ret;
         b->params = std::move(params);
         b->paramOut = outs.empty() ? std::vector<uint8_t>(b->params.size(), 0) : std::move(outs);

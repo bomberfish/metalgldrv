@@ -2451,7 +2451,6 @@ static bool usesPrecise(const Function* f) {
         ex(s->expr);
         st(s->init);
         ex(s->cond);
-        st(s->condDecl);
         ex(s->incr);
         st(s->then);
         st(s->els);
@@ -2683,7 +2682,6 @@ void Emitter::prepareStage(Stage s) {
         ve(st->expr);
         vs(st->init);
         ve(st->cond);
-        vs(st->condDecl);
         ve(st->incr);
         vs(st->then);
         vs(st->els);
@@ -2733,7 +2731,6 @@ void Emitter::emitBody(Stage s, std::string& o, const std::string& preG, const s
             walkE(st->expr, false);
             walkS(st->init);
             walkE(st->cond, false);
-            walkS(st->condDecl);
             walkE(st->incr, false);
             walkS(st->then);
             walkS(st->els);
@@ -3435,8 +3432,7 @@ void Emitter::emitFS(std::string& o, bool meshInput) {
             ve(st->expr);
             vs(st->init);
             ve(st->cond);
-            vs(st->condDecl);
-            ve(st->incr);
+                ve(st->incr);
             vs(st->then);
             vs(st->els);
             for (auto* v : st->vars) ve(v->init);

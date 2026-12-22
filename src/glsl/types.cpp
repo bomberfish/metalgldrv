@@ -83,10 +83,6 @@ std::string Type::str() const {
     return s;
 }
 
-std::string typeMangle(const Type& t) { return t.str(); }
-
-bool isIntegerType(const Type& t) { return t.isIntLike(); }
-
 uint32_t glTypeEnum(const Type& t0) {
     Type t = t0.stripArrays();
     using namespace gl;

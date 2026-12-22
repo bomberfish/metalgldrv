@@ -229,7 +229,10 @@ void Preprocessor::splitLines(const std::vector<std::string>& sources, std::vect
         int line = 1;
         for (size_t i = 0; i < s.size(); i++) {
             char c = s[i];
-            if (c == '\r' && i + 1 < s.size() && s[i + 1] == '\n') continue;
+            if (c == '\r') {  // CRLF, or CR alone
+                if (i + 1 < s.size() && s[i + 1] == '\n') continue;
+                c = '\n';
+            }
             all += c;
             cfile.push_back((int)f);
             cline.push_back(line);

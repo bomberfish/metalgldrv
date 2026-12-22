@@ -74,7 +74,6 @@ void walkStmt(const Stmt* s, const std::function<void(const Expr*)>& f) {
     walkExpr(s->expr, f);
     walkStmt(s->init, f);
     walkExpr(s->cond, f);
-    walkStmt(s->condDecl, f);
     walkExpr(s->incr, f);
     walkStmt(s->then, f);
     walkStmt(s->els, f);
@@ -211,7 +210,6 @@ std::vector<bool> usedArrayElements(const StageCode& sc, const Variable* v, int 
         visit(s->expr);
         stmt(s->init);
         visit(s->cond);
-        stmt(s->condDecl);
         visit(s->incr);
         stmt(s->then);
         stmt(s->els);

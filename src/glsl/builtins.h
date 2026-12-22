@@ -6,8 +6,6 @@
 
 namespace glsl {
 
-enum class BIOp : uint16_t { Generic };
-
 // All builtin overloads of a function name (null if none).
 const std::vector<const Builtin*>* findBuiltins(const std::string& name);
 
