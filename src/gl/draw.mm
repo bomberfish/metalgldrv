@@ -71,6 +71,12 @@ bool isTriangleMode(GLenum m) {
            m == GL_TRIANGLES_ADJACENCY || m == GL_TRIANGLE_STRIP_ADJACENCY;
 }
 
+static uint32_t allOnesIndex(GLenum indexType) { return indexType == GL_UNSIGNED_BYTE ? 0xff : indexType == GL_UNSIGNED_SHORT ? 0xffff : 0xffffffffu; }
+// The index that restarts primitives (while PRIMITIVE_RESTART or PRIMITIVE_RESTART_FIXED_INDEX is on).
+static uint32_t restartIndex(const Context* ctx, GLenum indexType) {
+    return ctx->primitiveRestartFixed ? allOnesIndex(indexType) : ctx->primitiveRestartIndex;
+}
+
 // Reads index i from a CPU index array.
 inline uint32_t readIndex(const uint8_t* p, GLenum type, size_t i) {
     switch (type) {
@@ -1376,9 +1382,8 @@ static bool prepareIndices(Context* ctx, const DrawParams& d, IndexInfo& out, ui
         }
     if (needCpuMinMax && wantManualFetch(ctx)) needCpuMinMax = false;  // no CPU-side vertex range needed
     bool restart = ctx->primitiveRestart || ctx->primitiveRestartFixed;
-    uint32_t restartIdx = ctx->primitiveRestartFixed ? (d.indexType == GL_UNSIGNED_BYTE ? 0xff : d.indexType == GL_UNSIGNED_SHORT ? 0xffff : 0xffffffffu)
-                                                      : ctx->primitiveRestartIndex;
-    uint32_t allOnes = d.indexType == GL_UNSIGNED_BYTE ? 0xff : d.indexType == GL_UNSIGNED_SHORT ? 0xffff : 0xffffffffu;
+    uint32_t restartIdx = restartIndex(ctx, d.indexType);
+    uint32_t allOnes = allOnesIndex(d.indexType);
     bool expand = mode == GL_TRIANGLE_FAN || mode == GL_LINE_LOOP || mode == GL_QUADS || mode == GL_QUAD_STRIP || mode == GL_POLYGON;
     bool convert = d.indexed && (d.indexType == GL_UNSIGNED_BYTE || (restart && restartIdx != allOnes));
     if (d.indexed && ib && (expand || convert || needCpuMinMax) && ib->lastGpuWrite && !ctx->dev->isComplete(ib->lastGpuWrite))
@@ -1714,8 +1719,7 @@ bool pdcPrimitives(Context* ctx, const DrawParams& d, std::vector<uint32_t>& ids
     std::vector<uint8_t> odd;
     if (d.mode == GL_TRIANGLE_STRIP || d.mode == GL_TRIANGLE_STRIP_ADJACENCY) {
         bool restart = src && (ctx->primitiveRestart || ctx->primitiveRestartFixed);
-        uint32_t restartIdx = ctx->primitiveRestartFixed ? (d.indexType == GL_UNSIGNED_BYTE ? 0xff : d.indexType == GL_UNSIGNED_SHORT ? 0xffff : 0xffffffffu)
-                                                          : ctx->primitiveRestartIndex;
+        uint32_t restartIdx = restartIndex(ctx, d.indexType);
         auto run = [&](size_t n) {
             size_t tris = d.mode == GL_TRIANGLE_STRIP ? (n > 2 ? n - 2 : 0) : (n >= 6 ? (n - 4) / 2 : 0);
             for (size_t i = 0; i < tris; i++) odd.push_back(i & 1);
@@ -1904,8 +1908,7 @@ GLenum listModeFor(GLenum mode) {
 void decomposeToList(Context* ctx, const DrawParams& d, const uint8_t* src, std::vector<uint32_t>& out) {
     auto get = [&](size_t i) -> uint32_t { return src ? readIndex(src, d.indexType, i) : (uint32_t)(d.first + i); };
     bool restart = src && (ctx->primitiveRestart || ctx->primitiveRestartFixed);
-    uint32_t restartIdx = ctx->primitiveRestartFixed ? (d.indexType == GL_UNSIGNED_BYTE ? 0xff : d.indexType == GL_UNSIGNED_SHORT ? 0xffff : 0xffffffffu)
-                                                      : ctx->primitiveRestartIndex;
+    uint32_t restartIdx = restartIndex(ctx, d.indexType);
     std::vector<std::pair<size_t, size_t>> runs;
     size_t start = 0;
     for (size_t i = 0; i < (size_t)d.count; i++)
@@ -3434,8 +3437,7 @@ static void countDrawPrimitives(Context* ctx, const DrawParams& d, uint64_t* ver
         *prims = primitivesOf(d.mode, (uint64_t)d.count, ctx->patchVertices);
         return;
     }
-    uint32_t restartIdx = ctx->primitiveRestartFixed ? (d.indexType == GL_UNSIGNED_BYTE ? 0xff : d.indexType == GL_UNSIGNED_SHORT ? 0xffff : 0xffffffffu)
-                                                      : ctx->primitiveRestartIndex;
+    uint32_t restartIdx = restartIndex(ctx, d.indexType);
     uint64_t v = 0, p = 0, run = 0;
     for (GLsizei i = 0; i < d.count; i++) {
         if (readIndex(src, d.indexType, i) == restartIdx) {
@@ -3843,8 +3845,7 @@ static Ref<VertexArray> clientArraysInBuffers(Context* ctx, const DrawParams* dr
             src = ib->cpu ? ib->cpu + (size_t)d.indices : bufferBytes(ctx, ib, (size_t)d.indices, (size_t)d.count * indexSize(d.indexType));
         }
         if (!src) continue;
-        const uint32_t restartIdx = !ctx->primitiveRestartFixed ? ctx->primitiveRestartIndex
-                                    : d.indexType == GL_UNSIGNED_BYTE ? 0xff : d.indexType == GL_UNSIGNED_SHORT ? 0xffff : 0xffffffffu;
+        const uint32_t restartIdx = restartIndex(ctx, d.indexType);
         for (GLsizei k = 0; k < d.count; k++) {
             const uint32_t v = readIndex(src, d.indexType, k);
             if (restart && v == restartIdx) continue;
