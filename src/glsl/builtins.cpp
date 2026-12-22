@@ -73,6 +73,12 @@ const char* kSigs[] = {
     "uint atomicCounterMin(atomic_uint,uint)", "uint atomicCounterMax(atomic_uint,uint)", "uint atomicCounterAnd(atomic_uint,uint)",
     "uint atomicCounterOr(atomic_uint,uint)", "uint atomicCounterXor(atomic_uint,uint)",
     "uint atomicCounterExchange(atomic_uint,uint)", "uint atomicCounterCompSwap(atomic_uint,uint,uint)",
+    // ARB_shader_atomic_counter_ops
+    "uint atomicCounterAddARB(atomic_uint,uint)", "uint atomicCounterSubtractARB(atomic_uint,uint)",
+    "uint atomicCounterMinARB(atomic_uint,uint)", "uint atomicCounterMaxARB(atomic_uint,uint)",
+    "uint atomicCounterAndARB(atomic_uint,uint)", "uint atomicCounterOrARB(atomic_uint,uint)",
+    "uint atomicCounterXorARB(atomic_uint,uint)", "uint atomicCounterExchangeARB(atomic_uint,uint)",
+    "uint atomicCounterCompSwapARB(atomic_uint,uint,uint)",
     // barriers
     "void barrier()", "void memoryBarrier()", "void memoryBarrierAtomicCounter()", "void memoryBarrierBuffer()",
     "void memoryBarrierShared()", "void memoryBarrierImage()", "void groupMemoryBarrier()",
@@ -385,86 +391,33 @@ void addTextureFunctions(Ctx& c) {
             }
         }
     }
-    // Legacy (GLSL <= 1.20 / compatibility) and extension spellings.
-    auto S = [](const char* n) { return *typeKeyword(n); };
-    const Type V2 = Type::vector(BT::Float, 2), V3 = Type::vector(BT::Float, 3), V4 = Type::vector(BT::Float, 4);
-    struct L { const char* name; const char* sampler; std::vector<Type> coords; bool bias, lod, grad; Type ret; };
-    const std::vector<L> legacy = {
-        {"texture1D", "sampler1D", {F}, true, false, false, V4},
-        {"texture1DProj", "sampler1D", {V2, V4}, true, false, false, V4},
-        {"texture2D", "sampler2D", {V2}, true, false, false, V4},
-        {"texture2DProj", "sampler2D", {V3, V4}, true, false, false, V4},
-        {"texture3D", "sampler3D", {V3}, true, false, false, V4},
-        {"texture3DProj", "sampler3D", {V4}, true, false, false, V4},
-        {"textureCube", "samplerCube", {V3}, true, false, false, V4},
-        {"shadow1D", "sampler1DShadow", {V3}, true, false, false, V4},
-        {"shadow2D", "sampler2DShadow", {V3}, true, false, false, V4},
-        {"shadow1DProj", "sampler1DShadow", {V4}, true, false, false, V4},
-        {"shadow2DProj", "sampler2DShadow", {V4}, true, false, false, V4},
-        {"texture2DRect", "sampler2DRect", {V2}, false, false, false, V4},
-        {"texture2DRectProj", "sampler2DRect", {V3, V4}, false, false, false, V4},
-        {"shadow2DRect", "sampler2DRectShadow", {V3}, false, false, false, V4},
-        {"shadow2DRectProj", "sampler2DRectShadow", {V4}, false, false, false, V4},
-        {"texture1DArray", "sampler1DArray", {V2}, true, false, false, V4},
-        {"texture2DArray", "sampler2DArray", {V3}, true, false, false, V4},
-        {"shadow1DArray", "sampler1DArrayShadow", {V3}, true, false, false, V4},
-        {"shadow2DArray", "sampler2DArrayShadow", {V4}, false, false, false, V4},
-    };
-    for (auto& l : legacy) {
-        Type T = S(l.sampler);
-        for (auto& p : l.coords) {
-            c.add(l.name, l.ret, {T, p});
-            if (l.bias) c.addBias(l.name, l.ret, {T, p, F});
+    // Spellings with the sampler type in the name: GLSL <= 1.20, EXT_gpu_shader4, ARB_shader_texture_lod and EXT_texture_array.
+    // texture2DProjLod is textureProjLod of a sampler2D; the shadow functions return vec4 (d, d, d, 1).
+    struct Old { std::string name; const Builtin* b; };
+    std::vector<Old> olds;
+    for (auto& bp : c.all) {
+        const Builtin& b = *bp;
+        if (b.params.empty() || b.params[0].base != BT::Sampler || b.params[0].ms) continue;
+        const Type& T = b.params[0];
+        const bool lookup = b.name.compare(0, 7, "texture") == 0, fetch = b.name.compare(0, 10, "texelFetch") == 0;
+        if (!lookup && !fetch) continue;
+        std::string base = fetch ? "texelFetch" : b.name.compare(0, 11, "textureSize") == 0 ? "textureSize" : "texture";
+        const std::string rest = b.name.substr(base.size());
+        if (rest.find("Quer") != std::string::npos || rest.find("Gather") != std::string::npos || (T.dim == Dim::Cube && T.arrayed)) continue;
+        if (T.shadow && base == "texture") base = "shadow";
+        else if (T.shadow) continue;
+        const char* dim = T.dim == Dim::D1 ? "1D" : T.dim == Dim::D2 ? "2D" : T.dim == Dim::D3 ? "3D" : T.dim == Dim::Cube ? "Cube"
+                        : T.dim == Dim::Rect ? "2DRect" : "Buffer";
+        const std::string name = base + dim + (T.arrayed ? "Array" : "") + rest;
+        olds.push_back({name, &b});
+        if (rest.size() >= 3 && (rest.find("Lod") != std::string::npos || rest.find("Grad") != std::string::npos) &&
+            rest.find("Offset") == std::string::npos) {
+            olds.push_back({name + "ARB", &b});
+            olds.push_back({name + "EXT", &b});
         }
     }
-    const std::vector<L> lods = {
-        {"texture1DLod", "sampler1D", {F}, 0, 1, 0, V4},          {"texture1DProjLod", "sampler1D", {V2, V4}, 0, 1, 0, V4},
-        {"texture2DLod", "sampler2D", {V2}, 0, 1, 0, V4},         {"texture2DProjLod", "sampler2D", {V3, V4}, 0, 1, 0, V4},
-        {"texture3DLod", "sampler3D", {V3}, 0, 1, 0, V4},         {"texture3DProjLod", "sampler3D", {V4}, 0, 1, 0, V4},
-        {"textureCubeLod", "samplerCube", {V3}, 0, 1, 0, V4},     {"shadow1DLod", "sampler1DShadow", {V3}, 0, 1, 0, V4},
-        {"shadow2DLod", "sampler2DShadow", {V3}, 0, 1, 0, V4},    {"shadow1DProjLod", "sampler1DShadow", {V4}, 0, 1, 0, V4},
-        {"shadow2DProjLod", "sampler2DShadow", {V4}, 0, 1, 0, V4}, {"texture2DArrayLod", "sampler2DArray", {V3}, 0, 1, 0, V4},
-        {"texture1DArrayLod", "sampler1DArray", {V2}, 0, 1, 0, V4}, {"texture2DLodEXT", "sampler2D", {V2}, 0, 1, 0, V4},
-        {"texture2DProjLodEXT", "sampler2D", {V3, V4}, 0, 1, 0, V4}, {"textureCubeLodEXT", "samplerCube", {V3}, 0, 1, 0, V4},
-        {"texture2DLodARB", "sampler2D", {V2}, 0, 1, 0, V4},
-    };
-    for (auto& l : lods) {
-        Type T = S(l.sampler);
-        for (auto& p : l.coords) c.add(l.name, l.ret, {T, p, F});
-    }
-    struct Gd { const char* name; const char* sampler; std::vector<Type> coords; Type grad; };
-    const std::vector<Gd> grads = {
-        {"texture1DGradARB", "sampler1D", {F}, F},           {"texture1DProjGradARB", "sampler1D", {V2, V4}, F},
-        {"texture2DGradARB", "sampler2D", {V2}, V2},         {"texture2DProjGradARB", "sampler2D", {V3, V4}, V2},
-        {"texture3DGradARB", "sampler3D", {V3}, V3},         {"texture3DProjGradARB", "sampler3D", {V4}, V3},
-        {"textureCubeGradARB", "samplerCube", {V3}, V3},     {"shadow1DGradARB", "sampler1DShadow", {V3}, F},
-        {"shadow2DGradARB", "sampler2DShadow", {V3}, V2},    {"shadow2DProjGradARB", "sampler2DShadow", {V4}, V2},
-        {"texture2DRectGradARB", "sampler2DRect", {V2}, V2}, {"texture2DGradEXT", "sampler2D", {V2}, V2},
-        {"texture2DProjGradEXT", "sampler2D", {V3, V4}, V2}, {"textureCubeGradEXT", "samplerCube", {V3}, V3},
-    };
-    for (auto& g : grads) {
-        Type T = S(g.sampler);
-        for (auto& p : g.coords) c.add(g.name, V4, {T, p, g.grad, g.grad});
-    }
-    // EXT_gpu_shader4 spellings
-    for (const char* pfx : {"", "i", "u"}) {
-        auto st = [&](const char* n) { return S((std::string(pfx) + n).c_str()); };
-        Type G4 = Type::vector(st("sampler2D").sampled, 4);
-        c.add("texelFetch1D", G4, {st("sampler1D"), I, I});
-        c.add("texelFetch2D", G4, {st("sampler2D"), Type::vector(BT::Int, 2), I});
-        c.add("texelFetch3D", G4, {st("sampler3D"), Type::vector(BT::Int, 3), I});
-        c.add("texelFetch2DRect", G4, {st("sampler2DRect"), Type::vector(BT::Int, 2)});
-        c.add("texelFetch1DArray", G4, {st("sampler1DArray"), Type::vector(BT::Int, 2), I});
-        c.add("texelFetch2DArray", G4, {st("sampler2DArray"), Type::vector(BT::Int, 3), I});
-        c.add("texelFetchBuffer", G4, {st("samplerBuffer"), I});
-        c.add("textureSize1D", I, {st("sampler1D"), I});
-        c.add("textureSize2D", Type::vector(BT::Int, 2), {st("sampler2D"), I});
-        c.add("textureSize3D", Type::vector(BT::Int, 3), {st("sampler3D"), I});
-        c.add("textureSizeCube", Type::vector(BT::Int, 2), {st("samplerCube"), I});
-        c.add("textureSize2DRect", Type::vector(BT::Int, 2), {st("sampler2DRect")});
-        c.add("textureSize2DArray", Type::vector(BT::Int, 3), {st("sampler2DArray"), I});
-        c.add("textureSizeBuffer", I, {st("samplerBuffer")});
-    }
+    for (auto& o : olds)
+        c.add(o.name, o.name.compare(0, 6, "shadow") == 0 ? Type::vector(BT::Float, 4) : o.b->ret, o.b->params)->stageMask = o.b->stageMask;
 }
 
 // ARB_sparse_texture2: sparse*ARB lookups return a residency code and write the texel to an out

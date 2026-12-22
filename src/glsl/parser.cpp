@@ -402,7 +402,16 @@ bool Parser::run(const PPResult& pp) {
             if (sh_.es ? sh_.version < 310 : (sh_.version < 430 && !viaExt))
                 fail("compute shaders require GLSL 4.30 (or GL_ARB_compute_shader) / GLSL ES 3.10", 0);
         }
-        parseTokens(pp.tokens);
+        std::vector<PPToken> toks;
+        if (extEnabled("GL_EXT_gpu_shader4")) {  // "unsigned int" is its spelling of uint
+            toks = pp.tokens;
+            for (size_t k = 0; k + 1 < toks.size(); k++)
+                if (toks[k].kind == PK::Ident && toks[k].text == "unsigned" && toks[k + 1].kind == PK::Ident && toks[k + 1].text == "int") {
+                    toks[k].text = "uint";
+                    toks.erase(toks.begin() + k + 1);
+                }
+        }
+        parseTokens(toks.empty() ? pp.tokens : toks);
         finalize();
         finalizeXfb();
         checkInterfaceLocations();

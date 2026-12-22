@@ -1733,6 +1733,7 @@ std::string Emitter::callBuiltin(const Expr* e) {
         return "atomic_thread_fence(" + flags + ", memory_order_seq_cst)";
     }
     if (n.compare(0, 13, "atomicCounter") == 0) {
+        const std::string n = e->fn->name.ends_with("ARB") ? e->fn->name.substr(0, e->fn->name.size() - 3) : e->fn->name;
         std::string pre;
         std::string p = atomicPtr(A[0], pre);
         if (n == "atomicCounterIncrement") return fsrAtomic("atomic_fetch_add_explicit(" + p + ", 1u, memory_order_relaxed)", "uint");
@@ -1901,36 +1902,16 @@ std::string Emitter::builtinF64(const Expr* e) {
 
 // Legacy texture function names -> (modern name, legacy vec4 shadow result)
 static std::pair<std::string, bool> canonicalTexName(const std::string& n) {
-    static const std::unordered_map<std::string, std::string> m = {
-        {"texture1D", "texture"}, {"texture2D", "texture"}, {"texture3D", "texture"}, {"textureCube", "texture"},
-        {"texture2DRect", "texture"}, {"texture1DArray", "texture"}, {"texture2DArray", "texture"},
-        {"shadow1D", "texture"}, {"shadow2D", "texture"}, {"shadow2DRect", "texture"}, {"shadow1DArray", "texture"},
-        {"shadow2DArray", "texture"},
-        {"texture1DProj", "textureProj"}, {"texture2DProj", "textureProj"}, {"texture3DProj", "textureProj"},
-        {"texture2DRectProj", "textureProj"}, {"shadow1DProj", "textureProj"}, {"shadow2DProj", "textureProj"},
-        {"shadow2DRectProj", "textureProj"},
-        {"texture1DLod", "textureLod"}, {"texture2DLod", "textureLod"}, {"texture3DLod", "textureLod"},
-        {"textureCubeLod", "textureLod"}, {"shadow1DLod", "textureLod"}, {"shadow2DLod", "textureLod"},
-        {"texture2DArrayLod", "textureLod"}, {"texture1DArrayLod", "textureLod"}, {"texture2DLodEXT", "textureLod"},
-        {"textureCubeLodEXT", "textureLod"}, {"texture2DLodARB", "textureLod"},
-        {"texture1DProjLod", "textureProjLod"}, {"texture2DProjLod", "textureProjLod"}, {"texture3DProjLod", "textureProjLod"},
-        {"shadow1DProjLod", "textureProjLod"}, {"shadow2DProjLod", "textureProjLod"}, {"texture2DProjLodEXT", "textureProjLod"},
-        {"texture1DGradARB", "textureGrad"}, {"texture2DGradARB", "textureGrad"}, {"texture3DGradARB", "textureGrad"},
-        {"textureCubeGradARB", "textureGrad"}, {"shadow1DGradARB", "textureGrad"}, {"shadow2DGradARB", "textureGrad"},
-        {"texture2DRectGradARB", "textureGrad"}, {"texture2DGradEXT", "textureGrad"}, {"textureCubeGradEXT", "textureGrad"},
-        {"texture1DProjGradARB", "textureProjGrad"}, {"texture2DProjGradARB", "textureProjGrad"},
-        {"texture3DProjGradARB", "textureProjGrad"}, {"shadow2DProjGradARB", "textureProjGrad"},
-        {"texture2DProjGradEXT", "textureProjGrad"},
-        {"texelFetch1D", "texelFetch"}, {"texelFetch2D", "texelFetch"}, {"texelFetch3D", "texelFetch"},
-        {"texelFetch2DRect", "texelFetch"}, {"texelFetch1DArray", "texelFetch"}, {"texelFetch2DArray", "texelFetch"},
-        {"texelFetchBuffer", "texelFetch"},
-        {"textureSize1D", "textureSize"}, {"textureSize2D", "textureSize"}, {"textureSize3D", "textureSize"},
-        {"textureSizeCube", "textureSize"}, {"textureSize2DRect", "textureSize"}, {"textureSize2DArray", "textureSize"},
-        {"textureSizeBuffer", "textureSize"},
-    };
-    auto it = m.find(n);
-    if (it == m.end()) return {n, false};
-    return {it->second, n.compare(0, 6, "shadow") == 0};
+    auto starts = [&](size_t at, const char* p) { return n.compare(at, strlen(p), p) == 0; };
+    const bool shadow = starts(0, "shadow");
+    std::string base = shadow ? "shadow" : starts(0, "texelFetch") ? "texelFetch" : starts(0, "textureSize") ? "textureSize" : "texture";
+    for (const char* dim : {"1DArray", "2DArray", "2DRect", "1D", "2D", "3D", "Cube", "Buffer"}) {  // longest first
+        if (!starts(base.size(), dim)) continue;
+        std::string rest = n.substr(base.size() + strlen(dim));
+        if (rest.size() > 3 && (rest.ends_with("ARB") || rest.ends_with("EXT")) && !rest.ends_with("ClampARB")) rest.resize(rest.size() - 3);
+        return {(shadow ? "texture" : base) + rest, shadow};
+    }
+    return {n, false};
 }
 
 std::string Emitter::textureFn(const Expr* e, const std::string& rawName) {

@@ -211,3 +211,53 @@ TEST(glsl_tess_eval_nonlinear_outputs) {
     }
     CHECK_GL();
 }
+
+// Functions of the extensions that name the sampler type (EXT_gpu_shader4, ARB_shader_texture_lod, EXT_texture_array), and
+// ARB_shader_atomic_counter_ops' own names.
+TEST(glsl_extension_functions) {
+    GLuint tex[2];
+    glGenTextures(2, tex);
+    glBindTexture(GL_TEXTURE_2D, tex[0]);
+    const GLubyte red[16] = {255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255}, blue[4] = {0, 0, 255, 255};
+    glTexStorage2D(GL_TEXTURE_2D, 2, GL_RGBA8, 2, 2);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, red);
+    glTexSubImage2D(GL_TEXTURE_2D, 1, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, blue);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, tex[1]);
+    const GLint seven[4] = {7, 0, 0, 0};
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA32I, 1, 1);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGBA_INTEGER, GL_INT, seven);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    GLuint p = link({{GL_VERTEX_SHADER, kFullscreen}, {GL_FRAGMENT_SHADER, R"(#version 120
+#extension GL_EXT_gpu_shader4 : enable
+#extension GL_ARB_shader_texture_lod : enable
+uniform sampler2D s;
+uniform isampler2D i;
+uniform sampler2DRect r;
+uniform sampler1DArray a;
+void main() {
+    unsigned int n = 1u;
+    vec4 c = texture2DLodOffset(s, vec2(0.25), 0.0, ivec2(1, 0));             // (0, 1, 0, 1)
+    c += texture2DGrad(s, vec2(0.25), vec2(4.0), vec2(4.0));                    // (0, 0, 1, 1)
+    c.r = texture2D(i, vec2(0.5)).r == 7 && texelFetch2DOffset(s, ivec2(0), 0, ivec2(1)) == vec4(1) ? float(n) : 0.5;
+    if (c.r == 0.25) c = texture2DRectProjGradARB(r, vec3(1), vec2(1), vec2(1)) + vec4(textureSize1DArray(a, 0), 0, 0);
+    gl_FragColor = c;
+})"}});
+    CHECK(p != 0);
+    glUseProgram(p);
+    glUniform1i(glGetUniformLocation(p, "i"), 1);
+    glUniform1i(glGetUniformLocation(p, "r"), 2);
+    glUniform1i(glGetUniformLocation(p, "a"), 3);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    CHECK_PIXEL(10, 10, 255, 255, 255, 255);
+    glDeleteProgram(p);
+    glActiveTexture(GL_TEXTURE0);
+    glDeleteTextures(2, tex);
+    CHECK(compiles(GL_FRAGMENT_SHADER, "#version 430\n#extension GL_ARB_shader_atomic_counter_ops : enable\nlayout(binding = 0) uniform atomic_uint c;\n"
+                                       "out vec4 o; void main() { o = vec4(atomicCounterAddARB(c, 2u) + atomicCounterCompSwapARB(c, 1u, 2u)); }"));
+    CHECK_GL();
+}
