@@ -18,7 +18,7 @@ std::string pipelineValidationError(ProgramPipelineObj* pp);  // api_shader.mm
 GLenum framebufferStatus(Context* ctx, Framebuffer* fb);
 const char* framebufferIncompleteReason(Context* ctx, Framebuffer* fb);
 bool mglCheckDrawConditional(Context* ctx);
-ProgramObj* mglCompatPrepareDraw(Context* ctx, ProgramObj* prog);  // compat.mm (fixed-function emulation + gl_* uniforms)
+ProgramObj* mglCompatPrepareDraw(Context* ctx, ProgramObj* prog, GLenum mode);  // compat.mm (fixed-function emulation + gl_* uniforms)
 void mglCompatFinishDraw(Context* ctx);
 bool mglXfbPrepareDraw(Context* ctx, GLenum mode, uint64_t vertices);  // api_xfb.mm
 void mglQueryNotifyDraw(Context* ctx, GLenum mode, uint64_t vertices, uint64_t instances);  // api_query.mm
@@ -132,7 +132,7 @@ static void applyDynamicState(Context* ctx, E e, GLenum mode, bool viewportArray
         [e setFrontFacingWinding:(MTLWinding)winding];
         es.winding = winding;
     }
-    int fill = ctx->polygonMode == GL_FILL ? MTLTriangleFillModeFill : MTLTriangleFillModeLines;
+    int fill = ctx->drawPolygonMode() == GL_FILL ? MTLTriangleFillModeFill : MTLTriangleFillModeLines;
     if (es.fill != fill) {
         [e setTriangleFillMode:(MTLTriangleFillMode)fill];
         es.fill = fill;
@@ -142,8 +142,8 @@ static void applyDynamicState(Context* ctx, E e, GLenum mode, bool viewportArray
         [e setDepthClipMode:(MTLDepthClipMode)clip];
         es.depthClip = clip;
     }
-    bool offsetOn = (ctx->polygonMode == GL_FILL && ctx->polygonOffsetFill) || (ctx->polygonMode == GL_LINE && ctx->polygonOffsetLine) ||
-                    (ctx->polygonMode == GL_POINT && ctx->polygonOffsetPoint);
+    bool offsetOn = (ctx->drawPolygonMode() == GL_FILL && ctx->polygonOffsetFill) || (ctx->drawPolygonMode() == GL_LINE && ctx->polygonOffsetLine) ||
+                    (ctx->drawPolygonMode() == GL_POINT && ctx->polygonOffsetPoint);
     if (!isTriangleMode(mode)) offsetOn = false;
     float bias = offsetOn ? ctx->polygonOffsetUnits : 0, slope = offsetOn ? ctx->polygonOffsetFactor : 0,
           clampv = offsetOn ? ctx->polygonOffsetClamp : 0;
@@ -2885,7 +2885,7 @@ static bool tessMetalWanted(Context* ctx, ProgramObj* prog, const glsl::VariantK
     if (!r.tessMetal || prog->composite || d.indirect || ctx->patchVertices < 1 || ctx->patchVertices > 32) return false;
     // nothing that needs the emulation's per-primitive work or a Metal 4 render pass
     if (vk.pdc || vk.fsr || ctx->rasterizerDiscard || ctx->statsQueriesActive || mglQueryVisibilityActive(ctx)) return false;
-    if (ctx->polygonMode == GL_POINT) return false;
+    if (ctx->drawPolygonMode() == GL_POINT) return false;
     // METALGLDRV_TESS_METAL=0: always the emulation (read per draw: tests switch it)
     return envFlagCached("METALGLDRV_TESS_METAL", true) && ctx->dev->classicQueue();
 }
@@ -3802,7 +3802,7 @@ static bool tessFusedWanted(Context* ctx, ProgramObj* prog, const glsl::VariantK
     if (tessLevelsTrivial(ctx, prog)) return true;
     // affine: the same filled triangles at any levels (polygon modes would draw the sub-triangles' edges or
     // vertices); the fused vertex function culls patches by their outer levels itself
-    return r.tesAffine && ctx->polygonMode == GL_FILL && !ctx->strict();
+    return r.tesAffine && ctx->drawPolygonMode() == GL_FILL && !ctx->strict();
 }
 
 // Whether the sub-draws of a multi-draw can share one emulation pass: tessellation without a geometry
@@ -3832,7 +3832,7 @@ static void executeDrawImpl(Context* ctx, const DrawParams& d, const DrawParams*
         Context* c;
         ~CompatDraw() { if (c) mglCompatFinishDraw(c); }
     } compatDraw{ctx->coreProfile ? nullptr : ctx};
-    if (!ctx->coreProfile && !(prog && prog->composite)) prog = mglCompatPrepareDraw(ctx, prog);
+    if (!ctx->coreProfile && !(prog && prog->composite)) prog = mglCompatPrepareDraw(ctx, prog, d.mode);
     if (!prog) return;
     if (!prog->program) return;  // last successfully linked executable
     if (!mglCheckDrawConditional(ctx)) return;

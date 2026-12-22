@@ -128,6 +128,8 @@ struct TexGen {
     float objPlane[4][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}};
 };
 
+constexpr GLuint kFixedUnits = 8;  // GL_MAX_TEXTURE_UNITS: texture units of the fixed-function pipeline
+
 // CA_POINTSIZE: GL_APPLE_vertex_point_size's per-vertex point size (an attribute of fixed-function programs).
 enum CompatAttr { CA_VERTEX, CA_NORMAL, CA_COLOR, CA_SECONDARY, CA_FOG, CA_TEX0, CA_POINTSIZE = CA_TEX0 + 8, CA_COUNT };
 const char* kAttrNames[CA_COUNT] = {"gl_Vertex", "gl_Normal", "gl_Color", "gl_SecondaryColor", "gl_FogCoord",
@@ -357,6 +359,8 @@ static int texTargetBit(GLenum cap) {
     }
 }
 
+static void trackColorMaterial(CompatState* cs);
+
 // Capabilities that are accepted and have no effect: their bit in CompatState::inertCaps, or 0.
 static uint32_t inertCap(GLenum cap) {
     switch (cap) {
@@ -371,8 +375,13 @@ static uint32_t inertCap(GLenum cap) {
 
 bool mglCompatCap(Context* ctx, GLenum cap, bool v) {
     CompatState* cs = compat(ctx);
+    const bool texgen = cap >= GL_TEXTURE_GEN_S && cap <= GL_TEXTURE_GEN_Q;
+    if ((texTargetBit(cap) || texgen) && ctx->activeTexture >= kFixedUnits) {  // fixed-function texturing has only those
+        ctx->setError(GL_INVALID_OPERATION);
+        return true;
+    }
     if (int bit = texTargetBit(cap)) {
-        uint32_t& e = cs->texEnabled[std::min<int>(ctx->activeTexture, 7)];
+        uint32_t& e = cs->texEnabled[ctx->activeTexture];
         e = v ? (e | bit) : (e & ~bit);
         return true;
     }
@@ -390,7 +399,10 @@ bool mglCompatCap(Context* ctx, GLenum cap, bool v) {
     }
     switch (cap) {
     case GL_LIGHTING: cs->lighting = v; return true;
-    case GL_COLOR_MATERIAL: cs->colorMaterial = v; return true;
+    case GL_COLOR_MATERIAL:
+        trackColorMaterial(cs);
+        cs->colorMaterial = v;
+        return true;
     case GL_NORMALIZE: cs->normalize = v; return true;
     case GL_RESCALE_NORMAL: cs->rescaleNormal = v; return true;
     case GL_FOG: cs->fog = v; return true;
@@ -402,7 +414,7 @@ bool mglCompatCap(Context* ctx, GLenum cap, bool v) {
     case GL_FRAGMENT_PROGRAM_ARB: ctx->arbFragmentProgram = v; return true;
     case GL_RASTER_POSITION_UNCLIPPED_IBM: cs->rasterUnclippedIBM = v; return true;
     case GL_TEXTURE_GEN_S: case GL_TEXTURE_GEN_T: case GL_TEXTURE_GEN_R: case GL_TEXTURE_GEN_Q:
-        cs->texGen[std::min<int>(ctx->activeTexture, 7)].enabled[cap - GL_TEXTURE_GEN_S] = v;
+        cs->texGen[ctx->activeTexture].enabled[cap - GL_TEXTURE_GEN_S] = v;
         return true;
     case GL_AUTO_NORMAL: cs->autoNormal = v; return true;
     default: break;
@@ -414,6 +426,10 @@ bool mglCompatCap(Context* ctx, GLenum cap, bool v) {
 
 bool mglCompatIsEnabled(Context* ctx, GLenum cap, bool* out) {
     CompatState* cs = compat(ctx);
+    if ((texTargetBit(cap) || (cap >= GL_TEXTURE_GEN_S && cap <= GL_TEXTURE_GEN_Q)) && ctx->activeTexture >= kFixedUnits) {
+        *out = false;
+        return true;
+    }
     if (int bit = texTargetBit(cap)) {
         *out = cs->texEnabled[std::min<int>(ctx->activeTexture, 7)] & bit;
         return true;
@@ -482,6 +498,10 @@ bool mglCompatGet(Context* ctx, GLenum pname, double* out, int* n, bool* isFloat
         *n = 1;
         *isFloat = f;
         return true;
+    };
+    auto arrayBinding = [&](int a) {
+        const Buffer* b = clientArrays(ctx)[a].buffer.get();
+        return one(b ? b->name : 0, false);
     };
     int unit = std::min<int>(ctx->activeTexture, 7);
     switch (pname) {
@@ -573,7 +593,34 @@ bool mglCompatGet(Context* ctx, GLenum pname, double* out, int* n, bool* isFloat
     case GL_VERTEX_ARRAY_TYPE: return one(clientArrays(ctx)[CA_VERTEX].type, false);
     case GL_VERTEX_ARRAY_STRIDE: return one(clientArrays(ctx)[CA_VERTEX].stride, false);
     case GL_COLOR_ARRAY_SIZE: return one(clientArrays(ctx)[CA_COLOR].size, false);
+    case GL_COLOR_ARRAY_TYPE: return one(clientArrays(ctx)[CA_COLOR].type, false);
+    case GL_COLOR_ARRAY_STRIDE: return one(clientArrays(ctx)[CA_COLOR].stride, false);
+    case GL_NORMAL_ARRAY_TYPE: return one(clientArrays(ctx)[CA_NORMAL].type, false);
+    case GL_NORMAL_ARRAY_STRIDE: return one(clientArrays(ctx)[CA_NORMAL].stride, false);
+    case GL_SECONDARY_COLOR_ARRAY_SIZE: return one(clientArrays(ctx)[CA_SECONDARY].size, false);
+    case GL_SECONDARY_COLOR_ARRAY_TYPE: return one(clientArrays(ctx)[CA_SECONDARY].type, false);
+    case GL_SECONDARY_COLOR_ARRAY_STRIDE: return one(clientArrays(ctx)[CA_SECONDARY].stride, false);
+    case GL_FOG_COORD_ARRAY_TYPE: return one(clientArrays(ctx)[CA_FOG].type, false);
+    case GL_FOG_COORD_ARRAY_STRIDE: return one(clientArrays(ctx)[CA_FOG].stride, false);
     case GL_TEXTURE_COORD_ARRAY_SIZE: return one(clientArrays(ctx)[CA_TEX0 + cs->clientActiveTexture].size, false);
+    case GL_TEXTURE_COORD_ARRAY_TYPE: return one(clientArrays(ctx)[CA_TEX0 + cs->clientActiveTexture].type, false);
+    case GL_TEXTURE_COORD_ARRAY_STRIDE: return one(clientArrays(ctx)[CA_TEX0 + cs->clientActiveTexture].stride, false);
+    case GL_VERTEX_ARRAY_BUFFER_BINDING: return arrayBinding(CA_VERTEX);
+    case GL_COLOR_ARRAY_BUFFER_BINDING: return arrayBinding(CA_COLOR);
+    case GL_NORMAL_ARRAY_BUFFER_BINDING: return arrayBinding(CA_NORMAL);
+    case GL_SECONDARY_COLOR_ARRAY_BUFFER_BINDING: return arrayBinding(CA_SECONDARY);
+    case GL_FOG_COORD_ARRAY_BUFFER_BINDING: return arrayBinding(CA_FOG);
+    case GL_TEXTURE_COORD_ARRAY_BUFFER_BINDING: return arrayBinding(CA_TEX0 + cs->clientActiveTexture);
+    case GL_PERSPECTIVE_CORRECTION_HINT: case GL_POINT_SMOOTH_HINT: case GL_FOG_HINT: case GL_GENERATE_MIPMAP_HINT: return one(ctx->hints[4], false);
+    case GL_FOG_INDEX: return one(cs->fogIndex, true);
+    // state of features that are accepted and have no effect: its initial values
+    case GL_EDGE_FLAG: case GL_CURRENT_INDEX: case GL_LINE_STIPPLE_REPEAT: return one(1, false);
+    case GL_LINE_STIPPLE_PATTERN: return one(0xffff, false);
+    case GL_RENDER_MODE: return one(GL_RENDER, false);
+    case GL_RED_SCALE: case GL_GREEN_SCALE: case GL_BLUE_SCALE: case GL_ALPHA_SCALE: case GL_DEPTH_SCALE: return one(1, true);
+    case GL_RED_BIAS: case GL_GREEN_BIAS: case GL_BLUE_BIAS: case GL_ALPHA_BIAS: case GL_DEPTH_BIAS: return one(0, true);
+    case GL_NAME_STACK_DEPTH: case GL_MAP_COLOR: case GL_MAP_STENCIL: case GL_INDEX_SHIFT: case GL_INDEX_OFFSET: return one(0, false);
+    case GL_MAX_NAME_STACK_DEPTH: return one(64, false);
     case GL_RED_BITS: case GL_GREEN_BITS: case GL_BLUE_BITS: case GL_ALPHA_BITS: return one(8, false);
     case GL_DEPTH_BITS: return one(24, false);
     case GL_STENCIL_BITS: return one(8, false);
@@ -994,8 +1041,27 @@ API void APIENTRY glLightiv(GLenum light, GLenum pname, const GLint* params) {
     glLightfv(light, pname, f);
 }
 
+// While GL_COLOR_MATERIAL is enabled its materials are the current color. Shaders of fixed-function draws use the color
+// itself; this stores it, for when the materials are used in another way.
+static void trackColorMaterial(CompatState* cs) {
+    if (!cs->colorMaterial) return;
+    for (int f = 0; f < 2; f++) {
+        if (cs->colorMaterialFace == (f ? GL_FRONT : GL_BACK)) continue;
+        MaterialState& m = cs->material[f];
+        const float* c = cs->current[CA_COLOR];
+        switch (cs->colorMaterialMode) {
+        case GL_AMBIENT: memcpy(m.ambient, c, 16); break;
+        case GL_DIFFUSE: memcpy(m.diffuse, c, 16); break;
+        case GL_SPECULAR: memcpy(m.specular, c, 16); break;
+        case GL_EMISSION: memcpy(m.emission, c, 16); break;
+        default: memcpy(m.ambient, c, 16); memcpy(m.diffuse, c, 16); break;
+        }
+    }
+}
+
 static void materialParam(Context* ctx, GLenum face, GLenum pname, const float* p) {
     CompatState* cs = compat(ctx);
+    if (face != GL_FRONT && face != GL_BACK && face != GL_FRONT_AND_BACK) return ctx->setError(GL_INVALID_ENUM);
     if (pname == GL_SHININESS && (p[0] < 0 || p[0] > kMaxLightExponent)) return ctx->setError(GL_INVALID_VALUE);
     for (int f = 0; f < 2; f++) {
         if ((f == 0 && face == GL_BACK) || (f == 1 && face == GL_FRONT)) continue;
@@ -1035,7 +1101,11 @@ API void APIENTRY glMaterialiv(GLenum face, GLenum pname, const GLint* params) {
 API void APIENTRY glColorMaterial(GLenum face, GLenum mode) {
     MGL_CTX();
     MGL_RECORD(glColorMaterial(face, mode));
+    if (face != GL_FRONT && face != GL_BACK && face != GL_FRONT_AND_BACK) return ctx->setError(GL_INVALID_ENUM);
+    if (mode != GL_AMBIENT && mode != GL_DIFFUSE && mode != GL_SPECULAR && mode != GL_EMISSION && mode != GL_AMBIENT_AND_DIFFUSE)
+        return ctx->setError(GL_INVALID_ENUM);
     CompatState* cs = compat(ctx);
+    trackColorMaterial(cs);
     cs->colorMaterialFace = face;
     cs->colorMaterialMode = mode;
 }
@@ -1124,13 +1194,18 @@ API void APIENTRY glTexEnvfv(GLenum target, GLenum pname, const GLfloat* values)
     if (pname == GL_TEXTURE_ENV_COLOR) memcpy(params, values, sizeof params);
     MGL_RECORD(glTexEnvfv(target, pname, params));
     CompatState* cs = compat(ctx);
-    int u = std::min<int>(ctx->activeTexture, 7);
-    TexEnv& e = cs->texEnv[u];
+    if (ctx->activeTexture >= kFixedUnits) return ctx->setError(GL_INVALID_OPERATION);
+    TexEnv& e = cs->texEnv[ctx->activeTexture];
     if (target == GL_TEXTURE_FILTER_CONTROL) {
-        if (pname == GL_TEXTURE_LOD_BIAS) e.lodBias = params[0];
+        if (pname != GL_TEXTURE_LOD_BIAS) return ctx->setError(GL_INVALID_ENUM);
+        e.lodBias = params[0];
         return;
     }
-    if (target == GL_POINT_SPRITE) return;  // GL_COORD_REPLACE: always on for sprites
+    if (target == GL_POINT_SPRITE) {
+        if (pname != GL_COORD_REPLACE) return ctx->setError(GL_INVALID_ENUM);
+        e.coordReplace = params[0] != 0;
+        return;
+    }
     if (target != GL_TEXTURE_ENV) return ctx->setError(GL_INVALID_ENUM);
     GLenum v = (GLenum)params[0];
     switch (pname) {
@@ -1165,11 +1240,13 @@ API void APIENTRY glTexEnviv(GLenum target, GLenum pname, const GLint* params) {
 
 API void APIENTRY glGetTexEnvfv(GLenum target, GLenum pname, GLfloat* params) {
     MGL_CTX();
-    TexEnv& e = compat(ctx)->texEnv[std::min<int>(ctx->activeTexture, 7)];
+    if (ctx->activeTexture >= kFixedUnits) return ctx->setError(GL_INVALID_OPERATION);
+    const TexEnv& e = compat(ctx)->texEnv[ctx->activeTexture];
     switch (pname) {
     case GL_TEXTURE_ENV_COLOR: memcpy(params, e.color, 16); break;
     case GL_TEXTURE_ENV_MODE: params[0] = (float)e.mode; break;
     case GL_TEXTURE_LOD_BIAS: params[0] = e.lodBias; break;
+    case GL_COORD_REPLACE: params[0] = e.coordReplace; break;
     case GL_COMBINE_RGB: params[0] = (float)e.combineRGB; break;
     case GL_COMBINE_ALPHA: params[0] = (float)e.combineA; break;
     case GL_SRC0_RGB: case GL_SRC1_RGB: case GL_SRC2_RGB: params[0] = (float)e.srcRGB[pname - GL_SRC0_RGB]; break;
@@ -1188,7 +1265,10 @@ API void APIENTRY glGetTexEnvfv(GLenum target, GLenum pname, GLfloat* params) {
 API void APIENTRY glGetTexEnviv(GLenum target, GLenum pname, GLint* params) {
     float f[4] = {};
     glGetTexEnvfv(target, pname, f);
-    for (int i = 0; i < (pname == GL_TEXTURE_ENV_COLOR ? 4 : 1); i++) params[i] = (GLint)f[i];
+    if (pname == GL_TEXTURE_ENV_COLOR)
+        for (int i = 0; i < 4; i++) params[i] = (GLint)lround(std::clamp(f[i], -1.0f, 1.0f) * 2147483647.0);
+    else
+        params[0] = (GLint)f[0];
 }
 
 API void APIENTRY glTexGenfv(GLenum coord, GLenum pname, const GLfloat* values) {
@@ -1197,8 +1277,9 @@ API void APIENTRY glTexGenfv(GLenum coord, GLenum pname, const GLfloat* values) 
     if (pname != GL_TEXTURE_GEN_MODE) memcpy(params, values, sizeof params);
     MGL_RECORD(glTexGenfv(coord, pname, params));
     if (coord < GL_S || coord > GL_Q) return ctx->setError(GL_INVALID_ENUM);
+    if (ctx->activeTexture >= kFixedUnits) return ctx->setError(GL_INVALID_OPERATION);
     CompatState* cs = compat(ctx);
-    TexGen& g = cs->texGen[std::min<int>(ctx->activeTexture, 7)];
+    TexGen& g = cs->texGen[ctx->activeTexture];
     int c = coord - GL_S;
     switch (pname) {
     case GL_TEXTURE_GEN_MODE: g.mode[c] = (GLenum)params[0]; break;
@@ -1639,6 +1720,7 @@ API void APIENTRY glPushAttrib(GLbitfield mask) {
     if (cs->attribStack.size() >= 16) return ctx->setError(GL_STACK_OVERFLOW);
     SavedAttribs& s = cs->attribStack.emplace_back();
     s.mask = mask;
+    trackColorMaterial(cs);
     s.plain.reserve(8192);
     forEachAttrib(ctx, cs, mask, [&](auto&... field) {
         (s.plain.insert(s.plain.end(), (const uint8_t*)&field, (const uint8_t*)&field + sizeof field), ...);
@@ -1787,13 +1869,14 @@ static FFTexture ffTexture(Context* ctx, CompatState* cs, int u) {
     return r;
 }
 
-static std::string ffKey(Context* ctx, CompatState* cs, bool* usedUnits) {
+static std::string ffKey(Context* ctx, CompatState* cs, bool points, bool* usedUnits) {
     std::string k;
     auto add = [&](int v) { k += std::to_string(v) + ","; };
     add(cs->lighting);
     if (cs->lighting) {
         for (auto& l : cs->lights) add(l.enabled ? (l.position[3] == 0 ? 1 : 2) + (l.spotCutoff != 180 ? 2 : 0) : 0);
         add(cs->colorMaterial ? (int)cs->colorMaterialMode : 0);
+        if (cs->colorMaterial) add(cs->colorMaterialFace);
         add(cs->twoSide);
         add(cs->localViewer);
         add(cs->specularVector);
@@ -1804,7 +1887,7 @@ static std::string ffKey(Context* ctx, CompatState* cs, bool* usedUnits) {
     if (cs->fog) add(cs->fogCoordSrc == GL_FOG_COORD);
     if (cs->fog) add(cs->fogDistance);
     add(cs->colorSum);
-    add(cs->pointSprite);
+    add(cs->shadeModel == GL_FLAT);
     add(cs->vertexPointSize);
     add(pointParamsActive(cs));
     for (int u = 0; u < 8; u++) {
@@ -1815,6 +1898,8 @@ static std::string ffKey(Context* ctx, CompatState* cs, bool* usedUnits) {
         add(tex.base);
         add(tex.shadow);
         const TexEnv& te = cs->texEnv[u];
+        add(points && cs->pointSprite && te.coordReplace);
+        if (te.lodBias != 0) k += "b" + std::to_string(te.lodBias) + ",";
         add(te.mode);
         if (te.mode == GL_COMBINE || te.mode == GL_COMBINE4_NV) {
             add(te.combineRGB);
@@ -1843,8 +1928,8 @@ static std::string glslTexType(const FFTexture& tex) {
     }
 }
 
-static std::string texLookup(const FFTexture& tex, int u) {
-    const std::string t = "gl_TexCoord[" + std::to_string(u) + "]", s = "tex" + std::to_string(u), stp = t + ".stp / " + t + ".q";
+static std::string texLookup(const FFTexture& tex, int u, float lodBias) {
+    const std::string t = "tc" + std::to_string(u), s = "tex" + std::to_string(u), stp = t + ".stp / " + t + ".q";
     if (tex.shadow) {
         const std::string r = tex.target == 1    ? "shadow1D(" + s + ", " + stp + ").r"
                               : tex.target == 8  ? "shadowCube(" + s + ", " + t + ").r"
@@ -1857,12 +1942,13 @@ static std::string texLookup(const FFTexture& tex, int u) {
         default: return "vec4(vec3(" + r + "), 1.0)";
         }
     }
+    const std::string bias = lodBias != 0 ? ", " + std::to_string(lodBias) + ")" : ")";
     switch (tex.target) {
-    case 1: return "texture1D(" + s + ", " + t + ".s / " + t + ".q)";
-    case 4: return "texture3D(" + s + ", " + stp + ")";
-    case 8: return "textureCube(" + s + ", " + t + ".stp)";
+    case 1: return "texture1D(" + s + ", " + t + ".s / " + t + ".q" + bias;
+    case 4: return "texture3D(" + s + ", " + stp + bias;
+    case 8: return "textureCube(" + s + ", " + t + ".stp" + bias;
     case 16: return "texture2DRect(" + s + ", " + t + ".st / " + t + ".q)";
-    default: return "texture2D(" + s + ", " + t + ".st / " + t + ".q)";
+    default: return "texture2D(" + s + ", " + t + ".st / " + t + ".q" + bias;
     }
 }
 
@@ -1871,7 +1957,7 @@ static std::string combineSrc(GLenum src, GLenum op, bool alpha, int u) {
     switch (src) {
     case GL_TEXTURE: base = "t"; break;
     case GL_CONSTANT: base = "gl_TextureEnvColor[" + std::to_string(u) + "]"; break;
-    case GL_PRIMARY_COLOR: base = "gl_Color"; break;
+    case GL_PRIMARY_COLOR: base = "primary"; break;
     case GL_PREVIOUS: base = "c"; break;
     case GL_ZERO: base = "vec4(0.0)"; break;  // NV_texture_env_combine4
     default:
@@ -1908,9 +1994,16 @@ static std::string combineExpr(GLenum fn, const std::string& a0, const std::stri
 // The fixed-function vertex and fragment shaders for the current state (GLSL 1.20 compatibility).
 // allTexcoords: the vertex shader passes every unit's texture coordinates (for an ARB fragment program, which
 // reads fragment.texcoord[n] whether or not fixed-function texturing is enabled on unit n).
-static void ffSources(Context* ctx, CompatState* cs, std::string& vs, std::string& fs, bool allTexcoords = false) {
-    vs = "#version 120\n";
-    fs = "#version 120\n";
+// points: the draw's primitives are points (which can be sprites).
+// pair: the two shaders are used together, so colors can go through varyings of their own (flat ones, back faces').
+static void ffSources(Context* ctx, CompatState* cs, bool points, bool pair, std::string& vs, std::string& fs, bool allTexcoords = false) {
+    const bool flat = pair && cs->shadeModel == GL_FLAT, backColors = pair && cs->lighting && cs->twoSide, own = flat || backColors;
+    vs = fs = own ? "#version 130\n" : "#version 120\n";
+    if (own) {
+        const std::string colors = backColors ? "mglFront, mglFront2, mglBack, mglBack2" : "mglFront, mglFront2";
+        vs += (flat ? "flat out vec4 " : "out vec4 ") + colors + ";\n";
+        fs += (flat ? "flat in vec4 " : "in vec4 ") + colors + ";\n";
+    }
     FFTexture tex[8];
     for (int u = 0; u < 8; u++) {
         tex[u] = ffTexture(ctx, cs, u);
@@ -1936,7 +2029,8 @@ static void ffSources(Context* ctx, CompatState* cs, std::string& vs, std::strin
         bool cm = cs->colorMaterial;
         GLenum cmm = cs->colorMaterialMode;
         auto matTerm = [&](const char* face, const char* term, GLenum mode) -> std::string {
-            if (cm && (cmm == mode || (cmm == GL_AMBIENT_AND_DIFFUSE && (mode == GL_AMBIENT || mode == GL_DIFFUSE)))) return "gl_Color";
+            if (cm && cs->colorMaterialFace != (face == std::string("gl_FrontMaterial") ? GL_BACK : GL_FRONT) &&
+                (cmm == mode || (cmm == GL_AMBIENT_AND_DIFFUSE && (mode == GL_AMBIENT || mode == GL_DIFFUSE)))) return "gl_Color";
             return std::string(face) + "." + term;
         };
         for (int side = 0; side < (cs->twoSide ? 2 : 1); side++) {
@@ -2024,11 +2118,18 @@ static void ffSources(Context* ctx, CompatState* cs, std::string& vs, std::strin
         const char* dist = cs->fogDistance == GL_EYE_RADIAL_NV ? "length(eye.xyz)" : cs->fogDistance == GL_EYE_PLANE ? "-eye.z" : "abs(eye.z)";
         vs += cs->fogCoordSrc == GL_FOG_COORD ? std::string("  gl_FogFragCoord = gl_FogCoord;\n") : std::string("  gl_FogFragCoord = ") + dist + ";\n";
     }
+    if (own) vs += "  mglFront = gl_FrontColor;\n  mglFront2 = gl_FrontSecondaryColor;\n";
+    if (backColors) vs += "  mglBack = gl_BackColor;\n  mglBack2 = gl_BackSecondaryColor;\n";
     vs += "}\n";
     // --- fragment ---
-    fs += "void main() {\n  vec4 c = gl_Color;\n";
-    for (int u = 0; u < 8; u++)
-        if (tex[u].target) fs += "  vec4 tx" + std::to_string(u) + " = " + texLookup(tex[u], u) + ";\n";
+    const std::string color = !own ? "gl_Color" : backColors ? "(gl_FrontFacing ? mglFront : mglBack)" : "mglFront";
+    const std::string color2 = !own ? "gl_SecondaryColor" : backColors ? "(gl_FrontFacing ? mglFront2 : mglBack2)" : "mglFront2";
+    fs += "void main() {\n  vec4 primary = " + color + ", c = primary;\n";
+    for (int u = 0; u < 8; u++) {
+        if (!tex[u].target) continue;
+        const std::string tc = points && cs->pointSprite && cs->texEnv[u].coordReplace ? "vec4(gl_PointCoord, 0.0, 1.0)" : "gl_TexCoord[" + std::to_string(u) + "]";
+        fs += "  vec4 tc" + std::to_string(u) + " = " + tc + ";\n  vec4 tx" + std::to_string(u) + " = " + texLookup(tex[u], u, cs->texEnv[u].lodBias) + ";\n";
+    }
     for (int u = 0; u < 8; u++) {
         if (!tex[u].target) continue;
         std::string us = std::to_string(u);
@@ -2050,8 +2151,8 @@ static void ffSources(Context* ctx, CompatState* cs, std::string& vs, std::strin
             if (hasA) fs += base == GL_INTENSITY ? "    c.a = mix(c.a, gl_TextureEnvColor[" + us + "].a, t.a);\n" : "    c.a *= t.a;\n";
             break;
         case GL_ADD:
-            if (hasRGB) fs += "    c.rgb += t.rgb;\n";
-            if (hasA) fs += base == GL_INTENSITY ? "    c.a += t.a;\n" : "    c.a *= t.a;\n";
+            if (hasRGB) fs += "    c.rgb = min(c.rgb + t.rgb, 1.0);\n";
+            if (hasA) fs += base == GL_INTENSITY ? "    c.a = min(c.a + t.a, 1.0);\n" : "    c.a *= t.a;\n";
             break;
         case GL_COMBINE: {
             std::string r = combineExpr(e.combineRGB, combineSrc(e.srcRGB[0], e.opRGB[0], false, u), combineSrc(e.srcRGB[1], e.opRGB[1], false, u),
@@ -2086,7 +2187,7 @@ static void ffSources(Context* ctx, CompatState* cs, std::string& vs, std::strin
         }
         fs += "  }\n";
     }
-    if (cs->colorSum || (cs->lighting && cs->colorControl == GL_SEPARATE_SPECULAR_COLOR)) fs += "  c.rgb += gl_SecondaryColor.rgb;\n";
+    if (cs->colorSum || (cs->lighting && cs->colorControl == GL_SEPARATE_SPECULAR_COLOR)) fs += "  c.rgb += " + color2 + ".rgb;\n";
     if (cs->fog) {
         switch (cs->fogMode) {
         case GL_LINEAR: fs += "  float f = (gl_Fog.end - gl_FogFragCoord) * gl_Fog.scale;\n"; break;
@@ -2133,9 +2234,9 @@ static Ref<ProgramObj> linkCompatProgram(const std::string& vs, const std::strin
     return p;
 }
 
-static Ref<ProgramObj> buildFFProgram(Context* ctx, CompatState* cs, const bool* units) {
+static Ref<ProgramObj> buildFFProgram(Context* ctx, CompatState* cs, bool points) {
     std::string vs, fs;
-    ffSources(ctx, cs, vs, fs);
+    ffSources(ctx, cs, points, true, vs, fs);
     return linkCompatProgram(vs, fs);
 }
 
@@ -2259,6 +2360,7 @@ static void feedUniforms(Context* ctx, CompatState* cs, ProgramObj* p) {
         for (int k = 0; k < 7; k++) writeU(p, std::string("gl_Point.") + ptn[k], &pt[k], 1);
     }
     if (cu.kinds & GU_MATERIAL) {
+        trackColorMaterial(cs);
         for (int f = 0; f < 2; f++) {
             std::string m = f ? "gl_BackMaterial." : "gl_FrontMaterial.";
             const MaterialState& ms = cs->material[f];
@@ -2399,18 +2501,18 @@ static void writeArray(ProgramObj* p, const char* name, const float (*v)[4], int
 
 // The program for enabled ARB vertex / fragment programs (a fixed-function shader for a stage without one), or
 // nullptr with an error when an enabled program isn't valid.
-static ProgramObj* arbDrawProgram(Context* ctx, CompatState* cs, ArbProgram* avp, ArbProgram* afp) {
+static ProgramObj* arbDrawProgram(Context* ctx, CompatState* cs, ArbProgram* avp, ArbProgram* afp, bool points) {
     if ((avp && !avp->tr.ok) || (afp && !afp->tr.ok)) {
         ctx->setError(GL_INVALID_OPERATION, "the enabled ARB program is not valid");
         return nullptr;
     }
     std::string key = "v" + std::to_string(avp ? avp->version : 0) + "f" + std::to_string(afp ? afp->version : 0);
     bool units[8] = {};
-    if (!avp || !afp) key += (afp ? "T" : "") + ffKey(ctx, cs, units);
+    if (!avp || !afp) key += (afp ? "T" : "") + ffKey(ctx, cs, points, units);
     auto it = cs->arbPrograms.find(key);
     if (it == cs->arbPrograms.end()) {
         std::string vs, fs;
-        if (!avp || !afp) ffSources(ctx, cs, vs, fs, afp != nullptr);
+        if (!avp || !afp) ffSources(ctx, cs, points, false, vs, fs, afp != nullptr);
         std::map<std::string, int> attribs;
         if (avp) {
             vs = avp->tr.glsl;
@@ -2437,13 +2539,13 @@ static ProgramObj* arbDrawProgram(Context* ctx, CompatState* cs, ArbProgram* avp
     return p;
 }
 
-ProgramObj* mglCompatPrepareDraw(Context* ctx, ProgramObj* prog) {
+ProgramObj* mglCompatPrepareDraw(Context* ctx, ProgramObj* prog, GLenum mode) {
     CompatState* cs = compat(ctx);
     const bool userProg = prog != nullptr;
     ArbProgram* avp = !prog ? mglArbProgram(ctx, true) : nullptr;
     ArbProgram* afp = !prog ? mglArbProgram(ctx, false) : nullptr;
     if (avp || afp) {
-        prog = arbDrawProgram(ctx, cs, avp, afp);
+        prog = arbDrawProgram(ctx, cs, avp, afp, mode == GL_POINTS);
         if (!prog) return nullptr;
         ctx->compatVertexPointSize = false;
         bindCompatAttribs(ctx, cs, prog);
@@ -2453,9 +2555,9 @@ ProgramObj* mglCompatPrepareDraw(Context* ctx, ProgramObj* prog) {
     }
     if (!prog) {
         bool units[8] = {};
-        std::string key = ffKey(ctx, cs, units);
+        std::string key = ffKey(ctx, cs, mode == GL_POINTS, units);
         auto it = cs->ffPrograms.find(key);
-        if (it == cs->ffPrograms.end()) it = cs->ffPrograms.emplace(key, buildFFProgram(ctx, cs, units)).first;
+        if (it == cs->ffPrograms.end()) it = cs->ffPrograms.emplace(key, buildFFProgram(ctx, cs, mode == GL_POINTS)).first;
         prog = it->second.get();
         if (!prog) return nullptr;
     }
@@ -2466,7 +2568,6 @@ ProgramObj* mglCompatPrepareDraw(Context* ctx, ProgramObj* prog) {
     // alpha test (applied in compat fragment shaders via MGLSys)
     ctx->compatAlphaFunc = cs->alphaTest ? cs->alphaFunc : GL_ALWAYS;
     ctx->compatAlphaRef = cs->alphaRef;
-    // flat shading: GL_FLAT on legacy color varyings
     return prog;
 }
 
@@ -3555,6 +3656,7 @@ API void APIENTRY glGetLightiv(GLenum light, GLenum pname, GLint* params) {
 
 static int getMaterial(Context* ctx, GLenum face, GLenum pname, float* out) {
     if (face != GL_FRONT && face != GL_BACK) return ctx->setError(GL_INVALID_ENUM), 0;
+    trackColorMaterial(compat(ctx));
     const MaterialState& m = compat(ctx)->material[face == GL_BACK];
     switch (pname) {
     case GL_AMBIENT: memcpy(out, m.ambient, 16); return 4;
@@ -3640,8 +3742,7 @@ API void APIENTRY glPixelZoom(GLfloat xfactor, GLfloat yfactor) {
 }
 
 // The internal program and objects that draw rectangles of pixels at window coordinates. Rendering state
-// (depth / stencil tests, blending, alpha test, scissor, write masks) applies; the app's bindings and program
-// are restored afterwards.
+// (depth / stencil tests, blending, alpha test, scissor, write masks) applies.
 static bool metaEnsure(Context* ctx) {
     CompatState* cs = compat(ctx);
     if (cs->metaProg) return true;
@@ -3678,7 +3779,6 @@ static bool metaEnsure(Context* ctx) {
 
 // Uploads `w` x `h` texels of `internalFormat` from `format` / `type` data with default unpacking.
 static void metaUpload(Context* ctx, GLint internalFormat, int w, int h, GLenum format, GLenum type, const void* data) {
-    CompatState* cs = compat(ctx);
     PixelStore saved = ctx->unpack;
     Ref<Buffer> savedPbo = ctx->pixelUnpackBuffer;
     ctx->unpack = PixelStore();
@@ -3750,6 +3850,9 @@ static void metaDraw(Context* ctx, float x0, float y0, float x1, float y1, float
     glBindBuffer(GL_ARRAY_BUFFER, (GLuint)savedBuf);
     glBindVertexArray((GLuint)savedVao);
     ctx->program = savedProg;
+    ctx->vao = savedVao;
+    ctx->cullFace = cull;
+    memcpy(ctx->polygonMode, poly, sizeof poly);
 }
 
 // glBitmap with the bits already unpacked into one byte per pixel (0 / 1), rows bottom to top.

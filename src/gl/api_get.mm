@@ -660,7 +660,7 @@ static bool getState(Context* ctx, GLenum pname, int index, Value& v) {
     case GL_STENCIL_BACK_PASS_DEPTH_PASS: v = E(ctx->stencil[1].dppass); return true;
     case GL_CULL_FACE_MODE: v = E(ctx->cullMode); return true;
     case GL_FRONT_FACE: v = E(ctx->frontFace); return true;
-    case GL_POLYGON_MODE: { Value r; r.type = VT::Enum; r.n = 2; r.i[0] = r.i[1] = ctx->polygonMode; v = r; return true; }
+    case GL_POLYGON_MODE: { Value r; r.type = VT::Enum; r.n = 2; r.i[0] = ctx->polygonMode[0]; r.i[1] = ctx->polygonMode[1]; v = r; return true; }
     case GL_POLYGON_OFFSET_FACTOR: v = F(ctx->polygonOffsetFactor); return true;
     case GL_POLYGON_OFFSET_UNITS: v = F(ctx->polygonOffsetUnits); return true;
     case GL_POLYGON_OFFSET_CLAMP: v = F(ctx->polygonOffsetClamp); return true;

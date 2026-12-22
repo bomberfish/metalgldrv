@@ -271,7 +271,9 @@ public:
     StencilFace extStencilBack;
     bool cullFace = false;
     GLenum cullMode = GL_BACK, frontFace = GL_CCW;
-    GLenum polygonMode = GL_FILL;
+    GLenum polygonMode[2] = {GL_FILL, GL_FILL};  // front, back (they differ only in compatibility contexts)
+    // The one draws use: Metal has a single fill mode, so back faces get their own only when front faces are culled.
+    GLenum drawPolygonMode() const { return polygonMode[cullFace && cullMode == GL_FRONT]; }
     bool polygonOffsetFill = false, polygonOffsetLine = false, polygonOffsetPoint = false;
     float polygonOffsetFactor = 0, polygonOffsetUnits = 0, polygonOffsetClamp = 0;
     float lineWidth = 1, pointSize = 1;

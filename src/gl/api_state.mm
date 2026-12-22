@@ -563,7 +563,8 @@ API void APIENTRY glPolygonMode(GLenum face, GLenum mode) {
     MGL_RECORD(glPolygonMode(face, mode));
     if (face != GL_FRONT_AND_BACK && (ctx->coreProfile || (face != GL_FRONT && face != GL_BACK))) return ctx->setError(GL_INVALID_ENUM);
     if (mode != GL_POINT && mode != GL_LINE && mode != GL_FILL) return ctx->setError(GL_INVALID_ENUM);
-    ctx->polygonMode = mode;
+    if (face != GL_BACK) ctx->polygonMode[0] = mode;
+    if (face != GL_FRONT) ctx->polygonMode[1] = mode;
 }
 
 API void APIENTRY glPolygonOffset(GLfloat factor, GLfloat units) {
