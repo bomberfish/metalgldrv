@@ -185,6 +185,7 @@ private:
     int lineOffset_ = 0;  // #line adjustment: reported = physical + offset
     int fileOverride_ = -1;
     bool sawNonDirective_ = false;
+    size_t expanded_ = 0;  // tokens that macros have produced
 
     void error(int line, const std::string& msg) {
         res_.ok = false;
@@ -194,11 +195,6 @@ private:
         res_.log += "WARNING: " + std::to_string(curFile_) + ":" + std::to_string(line) + ": " + msg + "\n";
     }
 
-    int macroId(const std::string& name) {
-        auto it = macros_.find(name);
-        if (it != macros_.end()) return it->second.id;
-        return -1;
-    }
     void define(const std::string& name, const std::string& value) {
         Macro m;
         m.id = (int)macroNames_.size();
@@ -341,6 +337,7 @@ std::vector<PPToken> Preprocessor::substitute(const Macro& m, const std::vector<
         return {};
     };
     const auto& body = m.body;
+    bool left = false;  // whether the left operand of a following ## has a token (an empty argument has none)
     for (size_t i = 0; i < body.size(); i++) {
         const PPToken& t = body[i];
         // stringification (not GLSL, tolerated)
@@ -361,12 +358,15 @@ std::vector<PPToken> Preprocessor::substitute(const Macro& m, const std::vector<
         bool prevIsPaste = i > 0 && body[i - 1].kind == PK::Punct && body[i - 1].text == "##";
         if (t.kind == PK::Punct && t.text == "##") {
             // paste: merge last output token with next token (first of arg)
-            if (i + 1 < body.size() && !out.empty()) {
+            if (i + 1 < body.size()) {
                 const PPToken& nt = body[i + 1];
                 std::vector<PPToken> rhs;
                 int pi = paramIndex(nt);
                 if (pi >= 0) rhs = argTokens(pi); else rhs.push_back(nt);
-                if (!rhs.empty()) {
+                if (!rhs.empty() && !left) {
+                    for (auto& r : rhs) { r.line = line; out.push_back(r); }
+                    left = true;
+                } else if (!rhs.empty()) {
                     std::string merged = out.back().text + rhs[0].text;
                     std::vector<PPToken> relexed;
                     lexLine(merged, out.back().file, line, relexed);
@@ -379,6 +379,7 @@ std::vector<PPToken> Preprocessor::substitute(const Macro& m, const std::vector<
             continue;
         }
         int pi = paramIndex(t);
+        left = pi < 0 || !argTokens(pi).empty();
         if (pi >= 0) {
             auto a = argTokens(pi);
             if (nextIsPaste || prevIsPaste) {
@@ -396,12 +397,17 @@ std::vector<PPToken> Preprocessor::substitute(const Macro& m, const std::vector<
         out.push_back(y);
     }
     for (auto& t : out) for (int h : hs) hsAdd(t.hide, h);
+    expanded_ += out.size();
     return out;
 }
 
 void Preprocessor::expand(std::vector<PPToken> input, std::vector<PPToken>& out, bool inIf) {
     std::vector<PPToken> stack(input.rbegin(), input.rend());
     while (!stack.empty()) {
+        if (expanded_ > 4000000) {
+            if (res_.ok) error(curLine_, "macros expand to too many tokens");
+            return;
+        }
         PPToken t = std::move(stack.back());
         stack.pop_back();
         if (t.kind != PK::Ident) { out.push_back(std::move(t)); continue; }
@@ -482,8 +488,15 @@ struct IfEval {
     bool err = false;
     explicit IfEval(const std::vector<PPToken>& toks) : t(toks) {}
     bool is(const char* s) const { return p < t.size() && t[p].kind == PK::Punct && t[p].text == s; }
+    int depth = 0;
     long long primary() {
-        if (p >= t.size()) { err = true; return 0; }
+        if (p >= t.size() || depth > 256) { err = true; p = t.size(); return 0; }
+        depth++;
+        long long v = operand();
+        depth--;
+        return v;
+    }
+    long long operand() {
         const PPToken& k = t[p];
         if (k.kind == PK::Punct) {
             if (k.text == "(") { p++; long long v = expr(0); if (!is(")")) err = true; else p++; return v; }
@@ -800,11 +813,12 @@ void Preprocessor::directive(const Line& ln, std::vector<PPToken>& toks, std::ve
     if (d == "line") {
         std::vector<PPToken> ex;
         expand(rest, ex, false);
-        if (ex.empty() || ex[0].kind != PK::Number) { error(line, "#line requires a line number"); return; }
-        int n = std::atoi(ex[0].text.c_str());
+        IfEval e(ex);
+        const int n = (int)e.expr(1);
+        if (e.err) { error(line, "#line requires a line number"); return; }
         // the line after the directive gets number n
         lineOffset_ = n - ((ln.lines.empty() ? line : ln.lines.back()) + 1);
-        if (ex.size() > 1 && ex[1].kind == PK::Number) fileOverride_ = std::atoi(ex[1].text.c_str());
+        if (e.p < ex.size()) fileOverride_ = (int)e.expr(1);
         return;
     }
     if (d == "pragma") {

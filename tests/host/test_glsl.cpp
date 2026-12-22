@@ -308,3 +308,32 @@ TEST(glsl_constant_builtins) {
         CHECK(r[0] == (float)atoi(want));
     }
 }
+
+// Metal's compiler nests 256 brackets at most; long operator chains and else-if ladders don't need them.
+TEST(glsl_long_chains) {
+    std::string sum = "r[0]", ladder = "    int k = int(r[1]) + 300;\n";
+    for (int i = 0; i < 600; i++) sum += " + 1.0 * r[1]";
+    for (int i = 0; i < 500; i++) ladder += (i ? "    else if (k == " : "    if (k == ") + std::to_string(i) + ") r[2] = " + std::to_string(i) + ".0;\n";
+    auto r = run("", ladder + "    r[1] = 1; r[0] = 0;\n    r[0] = " + sum + ";\n");
+    CHECK(r[0] == 600);
+    CHECK(r[2] == 299);  // r[1] is -1 at first
+}
+
+// Source that would overflow the stack, or never finish, is an error.
+TEST(glsl_excessive_nesting_is_an_error) {
+    const std::string head = "#version 460\nout vec4 c;\n";
+    CHECK(!compiles(GL_FRAGMENT_SHADER, (head + "void main() { c = vec4(" + std::string(50000, '(') + "1" + std::string(50000, ')') + "); }").c_str()));
+    CHECK(!compiles(GL_FRAGMENT_SHADER, (head + "#if " + std::string(50000, '(') + "1" + std::string(50000, ')') + "\n#endif\nvoid main() {}").c_str()));
+    std::string bomb = head + "#define A0 1.0\n";
+    for (int i = 1; i < 40; i++) bomb += "#define A" + std::to_string(i) + " A" + std::to_string(i - 1) + " + A" + std::to_string(i - 1) + "\n";
+    CHECK(!compiles(GL_FRAGMENT_SHADER, (bomb + "void main() { c = vec4(A39); }").c_str()));
+    CHECK(!compiles(GL_VERTEX_SHADER, "#version 460\nlayout(location = 0) out float a[1000000000];\nvoid main() { gl_Position = vec4(0); }"));
+}
+
+TEST(glsl_preprocessor_expressions) {
+    auto r = run("#define DECL(a, b) float a##b\n#line 10 + 5\nconst int line = __LINE__;\n", R"(
+    DECL(, foo) = 1.0;
+    DECL(bar, ) = 2.0;
+    r[0] = foo; r[1] = bar; r[2] = float(line);)");
+    CHECK(r[0] == 1 && r[1] == 2 && r[2] == 15);
+}

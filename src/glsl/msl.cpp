@@ -1194,8 +1194,25 @@ std::string Emitter::ex(const Expr* e) {
             for (int i = 0; i < e->nswz; i++) sw += kSwz[e->swz[i]];
             return s + "." + sw;
         }
-        case EK::Binary:
-            return binary(e->op, ex(e->args[0]), e->args[0]->type, ex(e->args[1]), e->args[1]->type, e->type);
+        case EK::Binary: {
+            // Chains of one operator are written without the inner parentheses: clang nests at most 256 brackets.
+            std::vector<const Expr*> chain = {e};
+            auto plain = [](const Expr* x) {
+                const Type &a = x->args[0]->type, &b = x->args[1]->type;
+                return x->type.base != BT::Double && !a.isMatrix() && !b.isMatrix() &&
+                       (x->op == Op::Add || x->op == Op::Mul || x->op == Op::BitAnd || x->op == Op::BitOr || x->op == Op::BitXor ||
+                        x->op == Op::LogAnd || x->op == Op::LogOr);
+            };
+            while (plain(chain.back()) && chain.back()->args[0]->kind == EK::Binary && chain.back()->args[0]->op == e->op && plain(chain.back()->args[0]))
+                chain.push_back(chain.back()->args[0]);
+            std::string r = ex(chain.back()->args[0]);
+            for (size_t i = chain.size(); i--;) {
+                const Expr* x = chain[i];
+                r = binary(x->op, r, x->args[0]->type, ex(x->args[1]), x->args[1]->type, x->type);
+                if (i) r = r.substr(1, r.size() - 2);
+            }
+            return r;
+        }
         case EK::Unary: {
             const Expr* a = e->args[0];
             switch (e->op) {
@@ -2403,9 +2420,17 @@ void Emitter::stmt(const Stmt* s, std::string& o, int in) {
         case SK::If:
             o += ind(in) + "if (" + ex(s->expr) + ") ";
             block(s->then, o, in);
-            if (s->els) {
-                o += " else ";
-                block(s->els, o, in);
+            for (const Stmt* els = s->els; els;) {
+                while (els->kind == SK::Block && els->body.size() == 1) els = els->body[0];
+                if (els->kind != SK::If) {
+                    o += " else ";
+                    block(els, o, in);
+                    break;
+                }
+                // not a block with an if in it: clang nests at most 256 brackets
+                o += " else if (" + ex(els->expr) + ") ";
+                block(els->then, o, in);
+                els = els->els;
             }
             o += "\n";
             return;
@@ -5546,7 +5571,6 @@ std::string Emitter::xfbVertexStores() {
 }
 
 void Emitter::emitXfb(std::string& o) {
-    const Reflection& R = RF(lastPreRaster());
     bool gs = SC(Stage::Geometry).main != nullptr;
     if (SC(Stage::TessEval).main) {
         emitTessControlPass(o);

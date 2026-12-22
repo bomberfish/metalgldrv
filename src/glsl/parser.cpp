@@ -356,6 +356,16 @@ private:
     Expr* parseConditional();
     Expr* parseBinary(int minPrec);
     Expr* parseUnary();
+    // Source nested deeper than this is rejected instead of overflowing the stack (Metal's compiler takes 256 brackets).
+    int stmtDepth_ = 0, exprDepth_ = 0;
+    struct Nesting {
+        int& depth;
+        Nesting(Parser& p, int& d, int limit) : depth(d) {
+            if (depth >= limit) p.fail("nested too deeply");
+            depth++;
+        }
+        ~Nesting() { depth--; }
+    };
     Expr* parsePostfix(Expr* e);
     Expr* parsePrimary();
     std::vector<Expr*> parseArgs();
@@ -470,7 +480,7 @@ void Parser::finalize() {
                 int n = locsPer * t.totalArrayElements();
                 int c0 = std::max(0, v.q.layout.component);
                 uint32_t mask = b.cols || comps > 4 ? 0xF : (((1u << comps) - 1) << c0) & 0xF;
-                for (int l = v.q.layout.location; l < v.q.layout.location + n; l++) {
+                for (int l = v.q.layout.location; l < std::min(v.q.layout.location + n, 1024); l++) {  // the rest is out of range, checked below
                     if (used[l] & mask) fail("location " + std::to_string(l) + " is used by more than one variable ('" + v.name + "')", v.line);
                     used[l] |= mask;
                 }
@@ -1898,6 +1908,7 @@ Stmt* Parser::withCondVar(Stmt* decl, Stmt* loop) {
 }
 
 Stmt* Parser::parseStatement() {
+    Nesting nest(*this, stmtDepth_, 1000);
     const auto& t = peek();
     int ln = t.line;
     if (isP("{")) return parseCompound(true);
@@ -2134,7 +2145,8 @@ static int binPrec(const PPToken& t, Op& op) {
 
 Expr* Parser::parseBinary(int minPrec) {
     Expr* l = parseUnary();
-    for (;;) {
+    for (int n = 0;; n++) {
+        if (n > 4000) fail("expression is too long");  // the compiler's passes recurse into operands
         Op op;
         int pr = binPrec(peek(), op);
         if (pr < 0 || pr < minPrec) break;
@@ -2147,6 +2159,7 @@ Expr* Parser::parseBinary(int minPrec) {
 }
 
 Expr* Parser::parseUnary() {
+    Nesting nest(*this, exprDepth_, 256);
     const auto& t = peek();
     int ln = t.line;
     if (t.kind == PK::Punct) {

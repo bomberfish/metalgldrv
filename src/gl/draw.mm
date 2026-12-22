@@ -2959,7 +2959,7 @@ static bool tessPrepNeedsMain(Context* ctx, ProgramObj* prog) {
 }
 
 // The root Metal storage of the texture a program's slot samples (nil for nothing bound: a dummy).
-static __unsafe_unretained id<MTLTexture> slotTextureRoot(Context* ctx, ProgramObj* prog, size_t i, const glsl::Slot& sl) {
+static id<MTLTexture> slotTextureRoot(Context* ctx, ProgramObj* prog, size_t i, const glsl::Slot& sl) {
     int unit = i < prog->samplerUnits.size() ? prog->samplerUnits[i] : -1;
     Texture* t = nullptr;
     if (sl.kind == glsl::SlotKind::Image) {
