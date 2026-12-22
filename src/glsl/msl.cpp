@@ -282,6 +282,24 @@ private:
         return scalarLit(t.base, cv.c[i++]);
     }
 
+    // Constant arrays live once in the program's constant memory: a literal at each use costs Metal compile time and is
+    // copied to the stack to be indexed.
+    std::map<const ConstVal*, std::string> constArrays_;
+    std::map<std::string, std::string> constArrayByText_;
+    std::string constArrayDecls_;
+    std::string constArray(const Type& t, const ConstVal& cv) {
+        auto it = constArrays_.find(&cv);
+        if (it != constArrays_.end()) return it->second;
+        size_t i = 0;
+        std::string text = lit(t, cv, i);
+        std::string& name = constArrayByText_[text];
+        if (name.empty()) {
+            name = "mgl_ca" + std::to_string(constArrayByText_.size());
+            constArrayDecls_ += "constant " + mt(t) + " " + name + " = " + text + ";\n";
+        }
+        return constArrays_[&cv] = name;
+    }
+
     // Base-type conversion of a same-shaped value (scalar, vector or matrix). Doubles go through the fp64 library.
     std::string conv(const std::string& s, const Type& from, const Type& to) {
         if (from.base == to.base) return s;
@@ -1112,6 +1130,7 @@ std::string Emitter::incdec(const Expr* e) {
 std::string Emitter::ex(const Expr* e) {
     if (!hoisted_.empty())
         if (auto it = hoisted_.find(e); it != hoisted_.end()) return it->second;
+    if (e->cv && e->type.isArray() && e->kind != EK::Assign && e->kind != EK::Call) return constArray(e->type, *e->cv);
     if (e->cv && (e->type.isNumeric()) && e->kind != EK::Assign && e->kind != EK::Call) {
         size_t i = 0;
         return lit(e->type, *e->cv, i);
@@ -1138,6 +1157,7 @@ std::string Emitter::ex(const Expr* e) {
                 }
                 if (v->type.isOpaque()) fail("opaque variable '" + v->name + "' used as a value");
                 if (v->constVal && v->q.storage == Storage::Const && !v->param) {
+                    if (v->type.isArray()) return constArray(v->type, *v->constVal);
                     size_t i = 0;
                     return lit(v->type, *v->constVal, i);
                 }
@@ -2827,6 +2847,9 @@ void Emitter::emitBody(Stage s, std::string& o, const std::string& preG, const s
     useStage(s);
     StageInfo& si = si_[(int)s];
     helpers_.clear();
+    constArrays_.clear();
+    constArrayByText_.clear();
+    constArrayDecls_.clear();
     helperByKey_.clear();
     needEq_ = false;
     sgLane_ = false;
@@ -3017,7 +3040,7 @@ void Emitter::emitBody(Stage s, std::string& o, const std::string& preG, const s
     }
     if (hasShared_) o += "struct MGLShared {\n" + sharedDecl + "};\n";
     if (si.hasPayload) o += "struct MGLPayload {\n" + payloadDecl + "};\n";
-    o += helpers_;
+    o += constArrayDecls_ + helpers_;
     o += preG;
     o += "struct G {\n" + members + extraMembers + init + funcs + extraMethods + "};\n";
     si.mainName = fnNames_.at(sc_->main);
