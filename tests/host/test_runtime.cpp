@@ -361,3 +361,52 @@ TEST(debug_output) {
     glDeleteBuffers(1, &b);
     CHECK_GL();
 }
+
+// glDebugMessageControl: the last call that matches a message decides, and groups restore the state outside them.
+TEST(debug_message_control) {
+    glEnable(GL_DEBUG_OUTPUT);
+    glEnable(GL_DEBUG_OUTPUT_SYNCHRONOUS);
+    static int seen;
+    glDebugMessageCallback([](GLenum, GLenum, GLuint, GLenum, GLsizei, const GLchar*, const void*) { seen++; }, nullptr);
+    auto inserted = [](GLenum source, GLenum type, GLuint id, GLenum severity) {
+        seen = 0;
+        glDebugMessageInsert(source, type, id, severity, -1, "x");
+        return seen;
+    };
+    const GLenum app = GL_DEBUG_SOURCE_APPLICATION, third = GL_DEBUG_SOURCE_THIRD_PARTY, other = GL_DEBUG_TYPE_OTHER, marker = GL_DEBUG_TYPE_MARKER,
+                 high = GL_DEBUG_SEVERITY_HIGH, low = GL_DEBUG_SEVERITY_LOW, any = GL_DONT_CARE;
+    const GLuint id = 5;
+    glDebugMessageControl(app, other, any, 1, &id, GL_FALSE);
+    CHECK_EQ(inserted(app, other, 5, high), 0);
+    CHECK_EQ(inserted(app, other, 6, high), 1);
+    CHECK_EQ(inserted(app, marker, 5, high), 1);
+    CHECK_EQ(inserted(third, other, 5, high), 1);
+    glDebugMessageControl(app, marker, any, 0, nullptr, GL_TRUE);  // another type: id 5 stays disabled
+    CHECK_EQ(inserted(app, other, 5, high), 0);
+    glPushDebugGroup(app, 1, -1, "group");
+    glDebugMessageControl(app, other, any, 0, nullptr, GL_TRUE);
+    CHECK_EQ(inserted(app, other, 5, high), 1);
+    glPopDebugGroup();
+    CHECK_EQ(inserted(app, other, 5, high), 0);
+    CHECK_EQ(inserted(app, other, 6, low), 0);
+    glDebugMessageControl(any, any, any, 0, nullptr, GL_FALSE);
+    glDebugMessageControl(any, any, high, 0, nullptr, GL_TRUE);
+    CHECK_EQ(inserted(app, other, 5, high), 1);
+    glDebugMessageControl(app, any, any, 0, nullptr, GL_FALSE);
+    CHECK_EQ(inserted(app, other, 5, high), 0);
+    CHECK_EQ(inserted(third, other, 5, high), 1);
+    glDebugMessageCallback(nullptr, nullptr);
+    CHECK_GL();
+}
+
+TEST(sync_object_label) {
+    GLsync s = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    glObjectPtrLabel(s, -1, "fence");
+    char b[4];
+    GLsizei n = -1;
+    glGetObjectPtrLabel(s, sizeof b, &n, b);
+    CHECK(std::string(b) == "fen");
+    CHECK_EQ(n, 3);
+    glDeleteSync(s);
+    CHECK_GL();
+}

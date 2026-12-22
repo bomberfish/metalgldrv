@@ -176,11 +176,16 @@ public:
     GLDEBUGPROC debugCallback = nullptr;
     const void* debugUserParam = nullptr;
     std::vector<DebugMessage> debugLog;
-    struct DebugGroup { GLenum source; GLuint id; std::string message; };
+    // glDebugMessageControl calls, oldest first: the last one that matches a message decides. GL_DONT_CARE matches all.
+    struct DebugRule {
+        GLenum source, type, severity;
+        bool oneId;
+        GLuint id;
+        bool enabled;
+    };
+    std::vector<DebugRule> debugRules;
+    struct DebugGroup { GLenum source; GLuint id; std::string message; std::vector<DebugRule> rules; };  // rules: debugRules outside it
     std::vector<DebugGroup> debugGroups;
-    // message control: key = (source,type,severity) enable flags; id overrides
-    std::map<uint64_t, bool> debugControl;
-    std::map<uint64_t, bool> debugIdControl;
     void debugMessage(GLenum source, GLenum type, GLuint id, GLenum severity, const std::string& msg);
 
     // ---- surfaces ----

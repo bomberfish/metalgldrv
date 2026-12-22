@@ -153,19 +153,12 @@ static uint64_t debugKey(GLenum source, GLenum type, GLenum severity) {
 
 void Context::debugMessage(GLenum source, GLenum type, GLuint id, GLenum severity, const std::string& msg) {
     if (!debugOutput) return;
-    auto it = debugIdControl.find((uint64_t)source << 40 | (uint64_t)type << 32 | id);
-    if (it != debugIdControl.end()) {
-        if (!it->second) return;
-    } else {
-        // GL 4.6 §20.4: all messages start enabled except those of severity LOW.
-        bool enabled = severity != GL_DEBUG_SEVERITY_LOW;
-        for (auto& [k, v] : debugControl) {
-            GLenum ks = (GLenum)(k >> 40), kt = (GLenum)((k >> 20) & 0xfffff), kv = (GLenum)(k & 0xfffff);
-            if ((ks == GL_DONT_CARE || ks == source) && (kt == GL_DONT_CARE || kt == type) && (kv == GL_DONT_CARE || kv == severity))
-                enabled = v;
-        }
-        if (!enabled) return;
-    }
+    bool enabled = severity != GL_DEBUG_SEVERITY_LOW;  // GL 4.6 20.4: what is enabled initially
+    for (const DebugRule& r : debugRules)
+        if ((r.source == GL_DONT_CARE || r.source == source) && (r.type == GL_DONT_CARE || r.type == type) &&
+            (r.severity == GL_DONT_CARE || r.severity == severity) && (!r.oneId || r.id == id))
+            enabled = r.enabled;
+    if (!enabled) return;
     if (debugCallback) {
         debugCallback(source, type, id, severity, (GLsizei)msg.size(), msg.c_str(), debugUserParam);
     } else if (debugLog.size() < 64) {

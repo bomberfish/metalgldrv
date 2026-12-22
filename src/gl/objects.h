@@ -548,6 +548,7 @@ public:
 class SyncObj : public RefCounted {
 public:
     uint64_t serial = 0;
+    std::string label;  // KHR_debug
     bool signaled() const;
 };
 

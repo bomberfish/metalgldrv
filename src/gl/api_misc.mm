@@ -48,17 +48,15 @@ API void APIENTRY glDebugMessageControl(GLenum source, GLenum type, GLenum sever
     if (!validSource(source, true) || !validType(type, true) || !validSeverity(severity, true)) return ctx->setError(GL_INVALID_ENUM);
     if (count < 0) return ctx->setError(GL_INVALID_VALUE);
     if (count > 0 && (source == GL_DONT_CARE || type == GL_DONT_CARE || severity != GL_DONT_CARE)) return ctx->setError(GL_INVALID_OPERATION);
-    if (count > 0) {
-        for (int i = 0; i < count; i++) ctx->debugIdControl[(uint64_t)source << 40 | (uint64_t)type << 32 | ids[i]] = enabled;
-        return;
-    }
-    // Later rules override earlier ones; also clear id rules that this matches.
-    ctx->debugControl[(uint64_t)source << 40 | (uint64_t)type << 20 | severity] = enabled;
-    for (auto it = ctx->debugIdControl.begin(); it != ctx->debugIdControl.end();) {
-        GLenum ks = (GLenum)(it->first >> 40), kt = (GLenum)((it->first >> 32) & 0xff);
-        (void)kt;
-        if (source == GL_DONT_CARE || ks == source) it = ctx->debugIdControl.erase(it);
-        else ++it;
+    auto& rules = ctx->debugRules;
+    for (int i = 0; i < std::max(count, 1); i++) {
+        Context::DebugRule n{source, type, severity, count > 0, count > 0 ? ids[i] : 0, enabled != GL_FALSE};
+        // Earlier rules for messages this one covers no longer matter.
+        std::erase_if(rules, [&](const Context::DebugRule& r) {
+            return (n.source == GL_DONT_CARE || n.source == r.source) && (n.type == GL_DONT_CARE || n.type == r.type) &&
+                   (n.severity == GL_DONT_CARE || n.severity == r.severity) && (!n.oneId || (r.oneId && r.id == n.id));
+        });
+        rules.push_back(n);
     }
 }
 API void APIENTRY glDebugMessageControlARB(GLenum s, GLenum t, GLenum v, GLsizei c, const GLuint* i, GLboolean e) { glDebugMessageControl(s, t, v, c, i, e); }
@@ -112,7 +110,7 @@ API void APIENTRY glPushDebugGroup(GLenum source, GLuint id, GLsizei length, con
     if (ctx->debugGroups.size() >= 63) return ctx->setError(GL_STACK_OVERFLOW);
     std::string msg = length < 0 ? std::string(message) : std::string(message, length);
     if (msg.size() >= 1024) return ctx->setError(GL_INVALID_VALUE);
-    ctx->debugGroups.push_back({source, id, msg});
+    ctx->debugGroups.push_back({source, id, msg, ctx->debugRules});
     ctx->debugMessage(source, GL_DEBUG_TYPE_PUSH_GROUP, id, GL_DEBUG_SEVERITY_NOTIFICATION, msg);
 }
 API void APIENTRY glPushDebugGroupKHR(GLenum s, GLuint i, GLsizei l, const GLchar* m) { glPushDebugGroup(s, i, l, m); }
@@ -122,6 +120,7 @@ API void APIENTRY glPopDebugGroup(void) {
     if (ctx->debugGroups.empty()) return ctx->setError(GL_STACK_UNDERFLOW);
     auto g = ctx->debugGroups.back();
     ctx->debugGroups.pop_back();
+    ctx->debugRules = std::move(g.rules);
     ctx->debugMessage(g.source, GL_DEBUG_TYPE_POP_GROUP, g.id, GL_DEBUG_SEVERITY_NOTIFICATION, g.message);
 }
 API void APIENTRY glPopDebugGroupKHR(void) { glPopDebugGroup(); }
@@ -144,22 +143,33 @@ static Object* labelTarget(Context* ctx, GLenum identifier, GLuint name) {
     }
 }
 
+// Sets `label` from glObject*Label's arguments. False (with an error) if it is too long.
+static bool setLabel(Context* ctx, std::string& label, GLsizei length, const GLchar* text) {
+    std::string l = !text ? std::string() : length < 0 ? std::string(text) : std::string(text, length);
+    if (l.size() >= 256) return ctx->setError(GL_INVALID_VALUE), false;
+    label = std::move(l);
+    return true;
+}
+static void getLabel(Context* ctx, const std::string& l, GLsizei bufSize, GLsizei* length, GLchar* label) {
+    if (bufSize < 0) return ctx->setError(GL_INVALID_VALUE);
+    GLsizei n = label && bufSize > 0 ? std::min<GLsizei>((GLsizei)l.size(), bufSize - 1) : (GLsizei)l.size();
+    if (label && bufSize > 0) {
+        memcpy(label, l.data(), n);
+        label[n] = 0;
+    }
+    if (length) *length = n;
+}
+
 API void APIENTRY glObjectLabel(GLenum identifier, GLuint name, GLsizei length, const GLchar* label) {
     MGL_CTX();
     Object* o = labelTarget(ctx, identifier, name);
     if (o == (Object*)-1) return ctx->setError(GL_INVALID_ENUM);
     if (!o) return ctx->setError(GL_INVALID_VALUE);
-    if (!label) {
-        o->label.clear();
-        return;
-    }
-    std::string l = length < 0 ? std::string(label) : std::string(label, length);
-    if (l.size() >= 256) return ctx->setError(GL_INVALID_VALUE);
-    o->label = l;
+    if (!setLabel(ctx, o->label, length, label) || !label) return;
     if (Texture* t = dynamic_cast<Texture*>(o)) {
-        if (t->mtl) t->mtl.label = @(l.c_str());
+        if (t->mtl) t->mtl.label = @(o->label.c_str());
     } else if (Buffer* b = dynamic_cast<Buffer*>(o)) {
-        if (b->mtl) b->mtl.label = @(l.c_str());
+        if (b->mtl) b->mtl.label = @(o->label.c_str());
     }
 }
 API void APIENTRY glObjectLabelKHR(GLenum i, GLuint n, GLsizei l, const GLchar* s) { glObjectLabel(i, n, l, s); }
@@ -169,25 +179,24 @@ API void APIENTRY glGetObjectLabel(GLenum identifier, GLuint name, GLsizei bufSi
     Object* o = labelTarget(ctx, identifier, name);
     if (o == (Object*)-1) return ctx->setError(GL_INVALID_ENUM);
     if (!o) return ctx->setError(GL_INVALID_VALUE);
-    if (bufSize < 0) return ctx->setError(GL_INVALID_VALUE);
-    GLsizei n = label && bufSize > 0 ? std::min<GLsizei>((GLsizei)o->label.size(), bufSize - 1) : (GLsizei)o->label.size();
-    if (label && bufSize > 0) {
-        memcpy(label, o->label.data(), n);
-        label[n] = 0;
-    }
-    if (length) *length = n;
+    getLabel(ctx, o->label, bufSize, length, label);
 }
 API void APIENTRY glGetObjectLabelKHR(GLenum i, GLuint n, GLsizei b, GLsizei* l, GLchar* s) { glGetObjectLabel(i, n, b, l, s); }
 
+// Labels of sync objects.
+static Ref<SyncObj> labeledSync(Context* ctx, const void* ptr) {
+    std::lock_guard<std::recursive_mutex> g(ctx->share->mutex);
+    auto it = ctx->share->syncs.find((SyncObj*)ptr);
+    if (it == ctx->share->syncs.end()) return ctx->setError(GL_INVALID_VALUE), nullptr;
+    return it->second;
+}
 API void APIENTRY glObjectPtrLabel(const void* ptr, GLsizei length, const GLchar* label) {
     MGL_CTX();
-    if (!ctx->share->syncs.count((SyncObj*)ptr)) return ctx->setError(GL_INVALID_VALUE);
+    if (Ref<SyncObj> s = labeledSync(ctx, ptr)) setLabel(ctx, s->label, length, label);
 }
 API void APIENTRY glGetObjectPtrLabel(const void* ptr, GLsizei bufSize, GLsizei* length, GLchar* label) {
     MGL_CTX();
-    if (!ctx->share->syncs.count((SyncObj*)ptr)) return ctx->setError(GL_INVALID_VALUE);
-    if (length) *length = 0;
-    if (label && bufSize > 0) label[0] = 0;
+    if (Ref<SyncObj> s = labeledSync(ctx, ptr)) getLabel(ctx, s->label, bufSize, length, label);
 }
 
 // ---------------------------------------------------------------------------
@@ -340,8 +349,6 @@ API void APIENTRY glBeginTransformFeedback(GLenum primitiveMode) {
     x->primitiveMode = primitiveMode;
     x->program = p;
     for (auto& w : x->written) w = 0;
-    static bool warned = false;
-    warned = true;
 }
 
 API void APIENTRY glEndTransformFeedback(void) {
