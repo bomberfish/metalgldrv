@@ -110,6 +110,7 @@ struct Symbol {
     SymKind kind;
     std::string expr;                // GLSL lvalue / rvalue (vec4), or the array name
     int arraySize = 0;               // ParamArray
+    std::vector<std::string> items;  // ParamArray: the bindings of its elements
     std::string outputScalar;        // Output whose GLSL target is a float (fog coordinate, point size, depth): its name
     int outputScalarComp = 0;        // the component written to it (x, or z for depth)
 };
@@ -124,6 +125,7 @@ struct Translator {
     std::map<std::string, Symbol> syms;
     std::string decls;     // global declarations
     std::string prologue;  // start of main
+    std::set<std::string> materialized;  // parameter arrays that exist as GLSL arrays
     std::string body;
     std::string epilogue;
     std::set<std::string> globals;  // uniforms / attributes declared
@@ -497,7 +499,44 @@ struct Translator {
     }
 
     // ---------------- declarations ----------------
-    std::string newName(const char* prefix, const std::string& n) { return std::string(prefix) + n; }
+    std::string newName(const char* prefix, const std::string& n) {
+        std::string r = prefix + n;
+        if (r.find('$') == std::string::npos) return r;
+        for (char& c : r)  // valid in ARB names, not in GLSL's
+            if (c == '$') c = '_';
+        return r + "_d" + std::to_string(syms.size());
+    }
+
+    // Element `idx` (a GLSL expression) of a parameter array. Copying the array to index the copy would cost every
+    // invocation the whole array: skinning programs declare 96 and more environment parameters as one.
+    std::string dynamicElement(const Symbol& s, const std::string& idx) {
+        // `base[k]`, `base[k + 1]`, ...: consecutive environment or local parameters
+        std::string base;
+        int first = 0;
+        bool run = true, constants = true;
+        for (size_t i = 0; i < s.items.size(); i++) {
+            const std::string& it = s.items[i];
+            size_t b = it.find('[');
+            constants &= it.compare(0, 5, "vec4(") == 0 && it.find_first_not_of("0123456789.eE+-, ()", 5) == std::string::npos;
+            run &= b != std::string::npos && it.size() > b + 2 && it.find_first_not_of("0123456789", b + 1) == it.size() - 1 && it.back() == ']';
+            if (!run) continue;
+            int k = std::stoi(it.substr(b + 1));
+            if (!i) {
+                base = it.substr(0, b);
+                first = k;
+            }
+            run &= it.compare(0, b, base) == 0 && base.size() == b && k == first + (int)i;
+        }
+        if (run) return base + "[" + (first ? std::to_string(first) + " + " : "") + idx + "]";
+        if (materialized.insert(s.expr).second) {
+            const std::string n = std::to_string(s.items.size());
+            std::string decl = (constants ? "const vec4 " : "vec4 ") + s.expr + "[" + n + "] = vec4[" + n + "](";
+            for (size_t i = 0; i < s.items.size(); i++) decl += (i ? ", " : "") + s.items[i];
+            if (constants) global(decl + ");");
+            else prologue += "  " + decl + ");\n";
+        }
+        return s.expr + "[" + idx + "]";
+    }
 
     void declare(const std::string& name, Symbol s, int pos) {
         if (syms.count(name)) fail("'" + name + "' is already declared", pos);
@@ -526,12 +565,10 @@ struct Translator {
             }
             expectP("}");
             if (size >= 0 && size != (int)items.size()) fail("array size doesn't match its initializers", pos);
-            std::string g = newName("P_", name);
-            prologue += "  vec4 " + g + "[" + std::to_string(items.size()) + "];\n";
-            for (size_t i = 0; i < items.size(); i++) prologue += "  " + g + "[" + std::to_string(i) + "] = " + items[i] + ";\n";
             paramSlots += (int)items.size();
-            Symbol s{SymKind::ParamArray, g};
+            Symbol s{SymKind::ParamArray, newName("P_", name)};
             s.arraySize = (int)items.size();
+            s.items = std::move(items);
             declare(name, s, pos);
             return;
         }
@@ -560,6 +597,8 @@ struct Translator {
             } else if (!vp && opt == "ARB_fog_exp2") {
                 fogMode = 3;
             } else if (!vp && (opt == "ARB_precision_hint_fastest" || opt == "ARB_precision_hint_nicest")) {
+            } else if (!vp && (opt == "ARB_draw_buffers" || opt == "ATI_draw_buffers")) {
+                // result.color[n], accepted without the option too
             } else if (!vp && opt == "ARB_fragment_program_shadow") {
                 shadowOption = true;
             } else {
@@ -661,11 +700,11 @@ struct Translator {
         case SymKind::Temp: case SymKind::Attrib: case SymKind::Param: return s.expr;
         case SymKind::ParamArray: {
             expectP("[");
-            std::string idx;
+            std::string e;
             if (cur().kind == Token::Number) {
                 int i = integer();
                 if (i < 0 || i >= s.arraySize) fail("array index out of range", pos);
-                idx = std::to_string(i);
+                e = "(" + s.items[i] + ")";
             } else {  // relative: A0.x (+|- offset)
                 int apos = cur().pos;
                 std::string an = ident();
@@ -678,10 +717,10 @@ struct Translator {
                     std::string sign = toks[p++].text;
                     off = " " + sign + " " + std::to_string(integer());
                 }
-                idx = "clamp(" + a->second.expr + ".x" + off + ", 0, " + std::to_string(s.arraySize - 1) + ")";
+                e = dynamicElement(s, "clamp(" + a->second.expr + ".x" + off + ", 0, " + std::to_string(s.arraySize - 1) + ")");
             }
             expectP("]");
-            return s.expr + "[" + idx + "]";
+            return e;
         }
         default: fail("'" + name + "' can't be read", pos);
         }
@@ -922,11 +961,14 @@ struct Translator {
             else if (op == "SGE") v = "vec4(greaterThanEqual(" + a[0] + ", " + a[1] + "))";
             else if (op == "SLT") v = "vec4(lessThan(" + a[0] + ", " + a[1] + "))";
             else if (op == "XPD") v = "vec4(cross((" + a[0] + ").xyz, (" + a[1] + ").xyz), 1.0)";
-            else if (op == "CMP") v = "mix(" + a[2] + ", " + a[1] + ", vec4(lessThan(" + a[0] + ", vec4(0.0))))";
+            else if (op == "CMP") v = "mgl_cmp(" + a[0] + ", " + a[1] + ", " + a[2] + ")";
             else if (op == "COS") v = vec1("cos(" + a[0] + ")");
             else if (op == "SIN") v = vec1("sin(" + a[0] + ")");
             else if (op == "SCS") v = "vec4(cos(" + a[0] + "), sin(" + a[0] + "), 0.0, 0.0)";
             else if (op == "LRP") v = "mix(" + a[2] + ", " + a[1] + ", " + a[0] + ")";
+            // picks components: mix() with 0 and 1 would let an infinity or NaN in the other operand through
+            if (op == "CMP") global("vec4 mgl_cmp(vec4 c, vec4 a, vec4 b) { return vec4(c.x < 0.0 ? a.x : b.x, c.y < 0.0 ? a.y : b.y, "
+                                    "c.z < 0.0 ? a.z : b.z, c.w < 0.0 ? a.w : b.w); }");
             if (op == "LIT") global("vec4 mgl_lit(vec4 s) { float d = max(s.x, 0.0); float sp = s.x > 0.0 ? pow(max(s.y, 0.0), clamp(s.w, -128.0, 128.0)) : 0.0; return vec4(1.0, d, sp, 1.0); }");
             r.aluInstructions++;
         }

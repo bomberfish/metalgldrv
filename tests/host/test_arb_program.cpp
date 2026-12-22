@@ -284,3 +284,50 @@ TEST(sgix_shadow) {
     glDeleteTextures(1, &tex);
     CHECK_GL();
 }
+
+// Parameter arrays of every kind, read with constant and relative indices; names with $; the ARB_draw_buffers option.
+TEST(arb_parameter_arrays) {
+    ArbFns f = fns();
+    identity();
+    GLuint vp = load(f, GL_VERTEX_PROGRAM_ARB,
+                     "!!ARBvp1.0\n"
+                     "PARAM env[8] = { program.env[4..11] };\n"
+                     "PARAM k$t[3] = { {0.25, 0, 0, 1}, {0, 0.5, 0, 1}, {0, 0, 0.75, 1} };\n"
+                     "PARAM mixed[3] = { program.env[4], {0, 1, 0, 0}, program.local[2] };\n"
+                     "ADDRESS A0;\nTEMP c;\n"
+                     "ARL A0.x, program.local[0].x;\n"          // 1
+                     "MOV c, env[A0.x+2];\n"                    // env[7]: (0.25, 0, 0, 0)
+                     "ADD c, c, k$t[A0.x];\n"                   // + (0, 0.5, 0, 1)
+                     "MAD c, mixed[A0.x+1], env[1].x, c;\n"     // + (0, 0, 1, 0) * 0.75
+                     "MOV result.color, c;\n"
+                     "MOV result.position, vertex.position;\nEND\n");
+    glEnable(GL_VERTEX_PROGRAM_ARB);
+    f.env4f(GL_VERTEX_PROGRAM_ARB, 5, 0.75f, 0, 0, 0);
+    f.env4f(GL_VERTEX_PROGRAM_ARB, 7, 0.25f, 0, 0, 0);
+    f.local4f(GL_VERTEX_PROGRAM_ARB, 0, 1, 0, 0, 0);
+    f.local4f(GL_VERTEX_PROGRAM_ARB, 2, 0, 0, 1, 0);
+    quad();
+    CHECK_PIXEL(10, 10, 64, 128, 191, 255);
+    glDisable(GL_VERTEX_PROGRAM_ARB);
+    f.del(1, &vp);
+    CHECK_GL();
+}
+
+// CMP picks an operand: infinities and NaNs in the one not picked don't matter.
+TEST(arb_cmp_selects) {
+    ArbFns f = fns();
+    identity();
+    GLuint fp = load(f, GL_FRAGMENT_PROGRAM_ARB,
+                     "!!ARBfp1.0\nOPTION ARB_draw_buffers;\n"
+                     "TEMP inf;\nRCP inf, program.local[0].x;\n"
+                     "CMP result.color, program.local[1], program.local[2], inf;\nEND\n");
+    f.local4f(GL_FRAGMENT_PROGRAM_ARB, 0, 0, 0, 0, 0);
+    f.local4f(GL_FRAGMENT_PROGRAM_ARB, 1, -1, -1, -1, -1);
+    f.local4f(GL_FRAGMENT_PROGRAM_ARB, 2, 0.5f, 1, 0, 1);
+    glEnable(GL_FRAGMENT_PROGRAM_ARB);
+    quad();
+    CHECK_PIXEL(10, 10, 128, 255, 0, 255);
+    glDisable(GL_FRAGMENT_PROGRAM_ARB);
+    f.del(1, &fp);
+    CHECK_GL();
+}
