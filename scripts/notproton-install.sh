@@ -3,11 +3,11 @@
 # driver built from this checkout (--build).
 #
 # Two ways, picked automatically:
-#   plug-in  NotProton builds that read ~/.config/notproton/features.d add a "metalgldrv" switch to
-#            each game's Properties > Compatibility > Developer section, which loads the driver into
-#            that game only. Sub-switches under it turn on MetalFX upscaling and the accuracy
-#            profiles. The runner isn't modified, so NotProton runner updates don't undo it.
-#   patch    Older builds: the runner's winemac.so is patched (scripts/crossover-install.sh
+#   plug-in  NotProton 1.3 and later: installs the driver and the plug-in mods/notproton/50-metalgldrv.conf,
+#            which adds a "metalgldrv" section to each game's Properties > Compatibility page. Its switch
+#            loads the driver into that game only. The runner isn't modified, so NotProton runner updates
+#            don't undo it. Works with Rosetta, FEX and native games.
+#   patch    Older NotProtons: the runner's winemac.so is patched (scripts/crossover-install.sh
 #            --wine-root), so every NotProton game uses metalgldrv. A runner update undoes it; run
 #            this again then.
 # A game that is running keeps the driver it started with until it restarts.
@@ -20,18 +20,22 @@
 #   --release TAG  install that release instead of the latest (e.g. v0.1.1)
 #   --build        build the driver from this checkout (build-universal/) instead of downloading it
 #   --dylib PATH   install this driver file instead
-#   --uninstall    plug-in: remove the switches; patch: restore winemac.so (the dylib is kept)
+#   --uninstall    plug-in: remove it; patch: restore winemac.so (the dylib is kept)
 #   --dry-run      print what would be done, change nothing
 #   -h, --help
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SUPPORT="$HOME/Library/Application Support"
-FEATURES="$HOME/.config/notproton/features.d"
+CONF="$HERE/../mods/notproton/50-metalgldrv.conf"
+PLUGIN="$SUPPORT/notproton/plugins/50-metalgldrv.conf"
 MODE="" RUNNER="" UNINSTALL=0 DRY=0
 PASS=()
-# Marks the descriptors this script writes, so --uninstall removes only those.
-MARK="# Written by metalgldrv's scripts/notproton-install.sh"
+# The conf's first line starts with this; a file at $PLUGIN without it isn't ours to replace or remove.
+MARK="# metalgldrv plug-in for NotProton"
+# Versions of this script before NotProton 1.3 wrote switches here, in a format 1.3 doesn't read.
+OLD_FEATURES="$HOME/.config/notproton/features.d"
+OLD_MARK="# Written by metalgldrv's scripts/notproton-install.sh"
 
 usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; }
 die() { echo "error: $*" >&2; exit 1; }
@@ -51,103 +55,84 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# NotProton installs its compatibility tools into Steam; their run script reads features.d when the
-# installed build supports plug-ins.
+# NotProton installs its compatibility tools into Steam; their run script reads the plugins folder when
+# the installed version has the plug-in system.
 supports_plugins() {
     local run
-    for run in "$SUPPORT/Steam/compatibilitytools.d"/notproton*/run; do
-        [[ -f "$run" ]] && grep -q 'features\.d' "$run" && return 0
+    for run in "$SUPPORT/Steam/compatibilitytools.d"/*/run; do
+        [[ -f "$run" ]] && grep -q 'np_support/plugins"' "$run" && return 0
     done
     return 1
 }
 
-ours_installed() {
+ours() { [[ -f "$PLUGIN" ]] && head -n 1 "$PLUGIN" | grep -qF "$MARK"; }
+
+old_switches() {
     local f
-    for f in "$FEATURES"/*.conf; do
-        [[ -f "$f" ]] && grep -qxF "$MARK" "$f" && return 0
+    for f in "$OLD_FEATURES"/*.conf; do
+        if [[ -f "$f" ]] && grep -qxF "$OLD_MARK" "$f"; then printf '%s\n' "$f"; fi
     done
-    return 1
 }
 
 if [[ -z "$MODE" && $UNINSTALL == 1 ]]; then
     # Undo whichever this script did.
-    if ours_installed; then MODE=plugin; else MODE=patch; fi
+    if ours || [[ -n "$(old_switches)" ]]; then MODE=plugin; else MODE=patch; fi
 elif [[ -z "$MODE" ]]; then
     if supports_plugins; then
         MODE=plugin
     else
         MODE=patch
-        say "this NotProton has no plug-in support yet; patching the runner (--plugin to install the switches anyway)"
+        say "no NotProton with plug-ins (1.3 or later) found; patching the runner (--plugin to install the plug-in anyway)"
     fi
 fi
 
 # --- plug-in -----------------------------------------------------------------------------------
 
-# One descriptor per switch. The main key is the one bomberfish/NotProton's metalgldrv branch uses,
-# so a game's setting means the same in both.
-descriptor() {  # file key label description [field ...]
-    local file="$FEATURES/$1" key="$2" label="$3" desc="$4"
-    shift 4
-    if [[ $DRY == 1 ]]; then
-        say "would write $file ($key)"
-        return
-    fi
-    {
-        echo "$MARK"
-        echo "key = $key"
-        echo "label = $label"
-        echo "description = $desc"
-        local f
-        for f in "$@"; do echo "$f"; done
-    } > "$file.tmp"
-    mv -f "$file.tmp" "$file"
-    say "wrote $file"
+remove() {
+    if [[ $DRY == 1 ]]; then say "would remove $1"; else rm -f "$1"; say "removed $1"; fi
+}
+
+remove_old_switches() {
+    local f
+    while IFS= read -r f; do
+        if [[ -n "$f" ]]; then remove "$f"; fi
+    done <<< "$(old_switches)"
 }
 
 plugin_uninstall() {
-    local f n=0
-    for f in "$FEATURES"/*.conf; do
-        [[ -f "$f" ]] && grep -qxF "$MARK" "$f" || continue
-        if [[ $DRY == 1 ]]; then say "would remove $f"; else rm -f "$f"; say "removed $f"; fi
-        n=$((n + 1))
-    done
-    [[ $n -gt 0 ]] || say "no metalgldrv switches installed in $FEATURES"
+    if ours; then remove "$PLUGIN"; else say "the plug-in isn't installed in $(dirname "$PLUGIN")"; fi
+    remove_old_switches
     say "the driver in $SUPPORT/metalgldrv is left in place (delete it if nothing else uses it)"
 }
 
 plugin_install() {
+    [[ -f "$CONF" ]] || die "$CONF not found; run this script from a metalgldrv checkout"
+    if [[ -e "$PLUGIN" ]] && ! ours; then
+        die "$PLUGIN isn't metalgldrv's; move it away first"
+    fi
     # The driver only; NotProton loads it into each game that has the switch on.
     "$HERE/crossover-install.sh" --driver-only ${PASS[@]+"${PASS[@]}"}
 
-    [[ $DRY == 1 ]] || mkdir -p "$FEATURES"
-    local main=NOTPROTON_METALGLDRV
-    descriptor 50-metalgldrv.conf "$main" "metalgldrv (OpenGL 4.6 on Metal)" \
-        "OpenGL 4.6 on Metal for this game, instead of Apple's OpenGL 4.1. Tested with NotProton's Rosetta build." \
-        "inject = 1" \
-        "requires = Library/Application Support/metalgldrv/libmetalgldrv.dylib" \
-        "env = METALGLDRV_HOOK_NSOPENGL=1"
-    descriptor 51-metalgldrv-metalfx.conf NOTPROTON_METALGLDRV_METALFX "MetalFX upscaling" \
-        "Presents at the display's native resolution, upscaling the game's frames with MetalFX." \
-        "depends = $main" "env = METALGLDRV_USE_METALFX=1"
-    descriptor 52-metalgldrv-strict.conf NOTPROTON_METALGLDRV_STRICT "Strict accuracy" \
-        "Slower: bounds-checked fetches, precise math, the full tessellation emulation. Use one profile at a time." \
-        "depends = $main" "env = METALGLDRV_STRICT=1"
-    descriptor 53-metalgldrv-turbo.conf NOTPROTON_METALGLDRV_TURBO "Turbo" \
-        "Faster, not conformant: fast math, anisotropy capped at 4x. Use one profile at a time." \
-        "depends = $main" "env = METALGLDRV_TURBOHAX=1"
-    descriptor 54-metalgldrv-speeddemon.conf NOTPROTON_METALGLDRV_SPEEDDEMON "Speed demon" \
-        "Turbo, and queries and glFinish never wait for the GPU, no robust-access checks, anisotropy capped at 2x." \
-        "depends = $main" "env = METALGLDRV_SPEEDDEMON=1"
-
-    if [[ $DRY == 0 ]]; then
-        local v
-        v="$(strings "$SUPPORT/metalgldrv/libmetalgldrv.dylib" | grep -m1 'Core Profile metalgldrv' || true)"
-        say "installed: ${v:-unknown version}"
-        supports_plugins || say "note: this NotProton doesn't read plug-ins yet; the switches appear once it does"
-        echo
-        echo "Turn it on per game: Steam > the game's Properties > Compatibility > Developer > metalgldrv."
-        echo "Undo with: $0 --plugin --uninstall"
+    if [[ $DRY == 1 ]]; then
+        say "would write $PLUGIN"
+    else
+        mkdir -p "$(dirname "$PLUGIN")"
+        cp "$CONF" "$PLUGIN.tmp"
+        mv -f "$PLUGIN.tmp" "$PLUGIN"
+        say "wrote $PLUGIN"
     fi
+    remove_old_switches
+    [[ $DRY == 0 ]] || return 0
+
+    local dylib="$SUPPORT/metalgldrv/libmetalgldrv.dylib" v
+    v="$(strings "$dylib" | grep -m1 'Core Profile metalgldrv' || true)"
+    say "installed: ${v:-unknown version}"
+    [[ " $(lipo -archs "$dylib") " == *" arm64 "* ]] ||
+        say "note: this driver has no arm64 code, so NotProton's FEX tools can't load it"
+    supports_plugins || say "note: this NotProton has no plug-ins; the section appears after updating to 1.3 or later"
+    echo
+    echo "Turn it on per game: Steam > the game's Properties > Compatibility > metalgldrv."
+    echo "Undo with: $0 --plugin --uninstall"
 }
 
 # --- patch -------------------------------------------------------------------------------------
