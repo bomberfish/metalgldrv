@@ -776,3 +776,28 @@ TEST(scissor_box_overflow) {
     glDeleteProgram(p);
     CHECK_GL();
 }
+
+// GL 4.6 §17.3.3: the stencil reference value is clamped to [0, 2^s - 1], not masked.
+TEST(stencil_reference_clamped) {
+    GLuint p = compileProgram(kVS, kFS);
+    Vtx v[3] = {{-1, -1, 1, 0, 0, 1}, {3, -1, 1, 0, 0, 1}, {-1, 3, 1, 0, 0, 1}};
+    GLuint vbo, vao = makeVao(v, 3, &vbo);
+    glUseProgram(p);
+    glEnable(GL_STENCIL_TEST);
+    glClearColor(0, 0, 0, 1);
+    glClearStencil(255);
+    glClear(GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    glStencilFunc(GL_EQUAL, 300, ~0u);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    CHECK_PIXEL(30, 30, 255, 0, 0, 255);
+    glClearStencil(0);
+    glClear(GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    glStencilFunc(GL_EQUAL, -1, ~0u);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    CHECK_PIXEL(30, 30, 255, 0, 0, 255);
+    glDisable(GL_STENCIL_TEST);
+    glDeleteBuffers(1, &vbo);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(p);
+    CHECK_GL();
+}

@@ -165,7 +165,7 @@ static void applyDynamicState(Context* ctx, E e, GLenum mode, bool viewportArray
             es.lineWidth = w;
         }
     }
-    uint32_t refF = ctx->stencil[0].ref & 0xff, refB = ctx->stencil[1].ref & 0xff;
+    uint32_t refF = std::clamp(ctx->stencil[0].ref, 0, 0xff), refB = std::clamp(ctx->stencil[1].ref, 0, 0xff);
     if (es.stencilRef[0] != refF || es.stencilRef[1] != refB) {
         [e setStencilFrontReferenceValue:refF backReferenceValue:refB];
         es.stencilRef[0] = refF;
