@@ -406,7 +406,6 @@ static void msArraySlots(Context* ctx, ProgramObj* prog, glsl::VariantKey& vk) {
     }
 }
 
-// VariantKey::sparseImageSlots: image slots whose unit holds a sparse texture.
 // Whether a draw's fragments go through the sample mask / sample coverage operations: GL_SAMPLE_MASK with a mask
 // that drops samples, or GL_SAMPLE_COVERAGE, on a multisample draw framebuffer with GL_MULTISAMPLE enabled
 // (GL 4.6 14.9.3: they apply only when SAMPLE_BUFFERS is one). Single-sample targets need no mask variant.
@@ -419,6 +418,7 @@ static bool sampleMaskActive(Context* ctx) {
     return p.samples > 1;
 }
 
+// VariantKey::sparseImageSlots: image slots whose unit holds a sparse texture.
 static uint64_t sparseImageSlots(Context* ctx, ProgramObj* prog) {
     if (!ctx->dev->sparseTextures.load(std::memory_order_relaxed) || prog->composite) return 0;
     uint64_t m = 0;
@@ -3646,6 +3646,23 @@ static bool programHasSideEffects(const glsl::Reflection& r) {
 
 // batch: all sub-draws of a multi-draw that tessBatchable() accepted (`d` is the first), drawn
 // in one emulation pass.
+// The variant of a program pipeline's fragment program `f`, for draws whose other stages use `vk`.
+static glsl::VariantKey fragmentVariantKey(Context* ctx, const glsl::VariantKey& vk, ProgramObj* f) {
+    glsl::VariantKey k;
+    k.kind = glsl::PipelineKind::Classic;
+    if (vk.kind == glsl::PipelineKind::Classic) k.primitive = vk.primitive;
+    k.flatshadeLastVertex = vk.flatshadeLastVertex;
+    k.sampleShading = vk.sampleShading;
+    k.sampleMask = vk.sampleMask;
+    k.sparseImageSlots = sparseImageSlots(ctx, f);
+    msArraySlots(ctx, f, k);
+    k.advancedBlend = vk.advancedBlend;
+    k.source1FromLocation1 = vk.source1FromLocation1;
+    k.fsr = vk.fsr;
+    k.pdc = vk.pdc;
+    return k;
+}
+
 static void executeDrawImpl(Context* ctx, const DrawParams& d, const DrawParams* batch, int batchCount);
 static void executeDraw(Context* ctx, const DrawParams& d, const DrawParams* batch = nullptr, int batchCount = 0) {
     executeDrawImpl(ctx, d, batch, batchCount);
@@ -3945,15 +3962,7 @@ static void executeDrawImpl(Context* ctx, const DrawParams& d, const DrawParams*
             mixedFs = true;
             fsProg = f;
             if (f) {
-                glsl::VariantKey fk;
-                fk.kind = glsl::PipelineKind::Classic;
-                fk.primitive = vk.primitive;
-                fk.flatshadeLastVertex = vk.flatshadeLastVertex;
-                fk.advancedBlend = vk.advancedBlend;
-                fk.source1FromLocation1 = vk.source1FromLocation1;
-                fk.fsr = vk.fsr;
-                fk.pdc = vk.pdc;
-                fsVar = ctx->pipelines_->variant(f, fk);
+                fsVar = ctx->pipelines_->variant(f, fragmentVariantKey(ctx, vk, f));
                 if (!fsVar || !fsVar->ok) return;
             }
         }
@@ -4480,6 +4489,10 @@ static void executeMeshDraw(Context* ctx, ProgramObj* prog, ProgramObj* fsProg, 
     vk.rasterDiscard = ctx->rasterizerDiscard;
     vk.sampleShading = ctx->sampleShading && ctx->minSampleShading > 0;
     vk.sampleMask = sampleMaskActive(ctx);
+    vk.sparseImageSlots = sparseImageSlots(ctx, prog);
+    msArraySlots(ctx, prog, vk);
+    vk.advancedBlend = advancedBlendKey(ctx);
+    vk.source1FromLocation1 = fsProg && source1FromLocation1(ctx, fsProg->refl);
     vk.fsr = fsrWanted(ctx, true, fsProg ? &fsProg->refl : nullptr);  // the mesh shader may write the primitive's rate
     ProgramVariant* var = ctx->pipelines_->variant(prog, vk);
     if (!var || !var->ok) return;
@@ -4490,13 +4503,7 @@ static void executeMeshDraw(Context* ctx, ProgramObj* prog, ProgramObj* fsProg, 
     bool mixedFs = fsProg != prog;
     ProgramVariant* fsVar = nullptr;
     if (mixedFs && fsProg) {
-        glsl::VariantKey fk;
-        fk.kind = glsl::PipelineKind::Classic;
-        fk.flatshadeLastVertex = vk.flatshadeLastVertex;
-        fk.sampleShading = vk.sampleShading;
-        fk.sampleMask = vk.sampleMask;
-        fk.fsr = vk.fsr;
-        fsVar = ctx->pipelines_->variant(fsProg, fk);
+        fsVar = ctx->pipelines_->variant(fsProg, fragmentVariantKey(ctx, vk, fsProg));
         if (!fsVar || !fsVar->ok) return;
     }
     const glsl::Reflection& frefl = fsProg ? fsProg->refl : refl;

@@ -877,3 +877,61 @@ TEST(flat_shading_index_cache_key) {
     glDeleteProgram(p);
     CHECK_GL();
 }
+
+// A program pipeline with its fragment stage in another program honors the sample mask and sample shading too.
+TEST(pipeline_fragment_program_sample_state) {
+    const char* vs = "#version 430\nout gl_PerVertex { vec4 gl_Position; };"
+                     "void main() { gl_Position = vec4(gl_VertexID == 1 ? 3 : -1, gl_VertexID == 2 ? 3 : -1, 0, 1); }";
+    const char* fs = "#version 430\nlayout(location=0) out vec4 c; layout(binding=0) uniform atomic_uint n;"
+                     "void main() { atomicCounterIncrement(n); c = vec4(1); }";
+    GLuint sv = glCreateShaderProgramv(GL_VERTEX_SHADER, 1, &vs), sf = glCreateShaderProgramv(GL_FRAGMENT_SHADER, 1, &fs);
+    GLuint pp, vao, tex, fbo, cnt;
+    glGenProgramPipelines(1, &pp);
+    glUseProgramStages(pp, GL_VERTEX_SHADER_BIT, sv);
+    glUseProgramStages(pp, GL_FRAGMENT_SHADER_BIT, sf);
+    glUseProgram(0);
+    glBindProgramPipeline(pp);
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, tex);
+    glTexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 4, GL_RGBA8, 8, 8, GL_TRUE);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D_MULTISAMPLE, tex, 0);
+    glGenBuffers(1, &cnt);
+    GLuint zero = 0;
+    glBindBufferBase(GL_ATOMIC_COUNTER_BUFFER, 0, cnt);
+    glBufferData(GL_ATOMIC_COUNTER_BUFFER, 4, &zero, GL_DYNAMIC_DRAW);
+    glViewport(0, 0, 8, 8);
+    glClearColor(0, 0, 0, 0);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glEnable(GL_SAMPLE_MASK);
+    glSampleMaski(0, 0x3);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glDisable(GL_SAMPLE_MASK);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    glBlitFramebuffer(0, 0, 8, 8, 0, 0, 8, 8, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    CHECK_PIXEL(4, 4, 128, 128, 128, 128);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glBufferData(GL_ATOMIC_COUNTER_BUFFER, 4, &zero, GL_DYNAMIC_DRAW);
+    glEnable(GL_SAMPLE_SHADING);
+    glMinSampleShading(1);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glDisable(GL_SAMPLE_SHADING);
+    GLuint n = 0;
+    glMemoryBarrier(GL_ALL_BARRIER_BITS);
+    glGetBufferSubData(GL_ATOMIC_COUNTER_BUFFER, 0, 4, &n);
+    CHECK_EQ(n, 8u * 8 * 4);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glBindProgramPipeline(0);
+    glDeleteProgramPipelines(1, &pp);
+    glDeleteProgram(sv);
+    glDeleteProgram(sf);
+    glDeleteBuffers(1, &cnt);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteTextures(1, &tex);
+    glDeleteVertexArrays(1, &vao);
+    CHECK_GL();
+}
