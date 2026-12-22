@@ -1854,6 +1854,12 @@ bool Linker::tesAffineAnalysis() {
                 l = e->args[0];
             while (l && (l->kind == EK::Index || l->kind == EK::Field || l->kind == EK::Swizzle)) l = l->args[0];
             if (l && l->kind == EK::Var && l->var->global) fail = true;
+            if (e->kind == EK::Call || e->kind == EK::Builtin || e->kind == EK::SubroutineCall)
+                for (size_t i = 0; i < e->args.size(); i++) {
+                    const Expr* a = e->args[i];
+                    while (a->kind == EK::Index || a->kind == EK::Field || a->kind == EK::Swizzle) a = a->args[0];
+                    if (argOut(e, i) && a->kind == EK::Var && a->var->global) fail = true;
+                }
         };
         w.stmt(f->body);
     }
@@ -1985,11 +1991,8 @@ bool Linker::tesAffineAnalysis() {
                 std::vector<int> a;
                 for (auto* x : e->args) a.push_back(ex(x));
                 // out / inout arguments: written with an unknown value
-                if (e->fn)
-                    for (size_t i = 0; i < e->args.size() && i < e->fn->params.size(); i++) {
-                        Storage s = e->fn->params[i]->q.storage;
-                        if (s == Storage::Out || s == Storage::InOut) write(e->args[i], N);
-                    }
+                for (size_t i = 0; i < e->args.size(); i++)
+                    if (argOut(e, i)) write(e->args[i], N);
                 int all = C;
                 for (int c : a) all = std::max(all, c);
                 if (e->kind != EK::Builtin) {
@@ -2050,6 +2053,8 @@ bool Linker::tesAffineAnalysis() {
             default: return;
         }
     };
+    for (auto* v : te.globals)
+        if (v->init && !v->constVal && v->q.storage == Storage::Temp) cls[{v, -1}] = ex(v->init);
     const auto& body = te.main->body->body;
     for (size_t i = 0; i < body.size() && !fail; i++) {
         if (body[i]->kind == SK::Return && i + 1 == body.size()) break;
@@ -2134,10 +2139,8 @@ bool Linker::arrangementFree(Stage st, bool barriers) const {
             default: return;
         }
         if (!e->fn) return;
-        for (size_t i = 0; i < e->args.size() && i < e->fn->params.size(); i++) {  // buffer lvalues as out / inout arguments
-            Storage s = e->fn->params[i]->q.storage;
-            if ((s == Storage::Out || s == Storage::InOut) && bufferRoot(e->args[i])) bad = true;
-        }
+        for (size_t i = 0; i < e->args.size(); i++)  // buffer lvalues as out / inout arguments
+            if (argOut(e, i) && bufferRoot(e->args[i])) bad = true;
         if (e->kind != EK::Builtin) return;
         const std::string& n = e->fn->name;
         if ((n.compare(0, 6, "atomic") == 0 && n != "atomicCounter") || n.compare(0, 10, "imageStore") == 0 ||

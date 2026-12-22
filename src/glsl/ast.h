@@ -309,6 +309,15 @@ struct Builtin {
     const char* ext = nullptr;  // shader extension that must be enabled to call it
 };
 
+// Whether a call writes argument i: 0 = in, 1 = out, 2 = inout.
+inline int argOut(const Expr* call, size_t i) {
+    if (!call->fn) return 0;
+    if (const Builtin* b = call->fn->builtin) return i < b->paramOut.size() ? b->paramOut[i] : 0;
+    if (i >= call->fn->params.size()) return 0;
+    Storage s = call->fn->params[i]->q.storage;
+    return s == Storage::Out ? 1 : s == Storage::InOut ? 2 : 0;
+}
+
 // helpers (types.cpp)
 uint32_t glTypeEnum(const Type& t);
 std::string typeMangle(const Type& t);
