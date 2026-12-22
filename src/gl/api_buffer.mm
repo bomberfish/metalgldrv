@@ -240,7 +240,8 @@ static bool indexedTargetInfo(Context* ctx, GLenum target, GLuint index, Indexed
     }
 }
 
-static void bindRange(Context* ctx, GLenum target, GLuint index, GLuint buffer, GLintptr offset, GLsizeiptr size, bool whole) {
+static void bindRange(Context* ctx, GLenum target, GLuint index, GLuint buffer, GLintptr offset, GLsizeiptr size, bool whole,
+                      bool setGeneric = true) {
     IndexedBufferBinding* ib;
     Ref<Buffer>* generic;
     if (!indexedTargetInfo(ctx, target, index, &ib, &generic)) return;
@@ -254,7 +255,7 @@ static void bindRange(Context* ctx, GLenum target, GLuint index, GLuint buffer, 
         if (offset % align) return ctx->setError(GL_INVALID_VALUE, "unaligned buffer range offset");
         if (b && target == GL_TRANSFORM_FEEDBACK_BUFFER && (size % 4)) return ctx->setError(GL_INVALID_VALUE);
     }
-    *generic = b;
+    if (setGeneric) *generic = b;
     if (unbind) whole = true;  // unbinding resets start/size to 0
     if (target == GL_TRANSFORM_FEEDBACK_BUFFER) {
         auto& bb = ctx->xfb->buffers[index];
@@ -279,7 +280,7 @@ API void APIENTRY glBindBufferRange(GLenum target, GLuint index, GLuint buffer, 
 }
 
 // ARB_multi_bind (GL 4.6 §6.1.1): first+count beyond the binding points is INVALID_OPERATION;
-// a bad entry raises an error and is skipped while the others still bind.
+// a bad entry raises an error and is skipped while the others still bind. The general binding point is unmodified.
 static bool multiBindCheck(Context* ctx, GLenum target, GLuint first, GLsizei count) {
     int max;
     switch (target) {
@@ -303,7 +304,7 @@ API void APIENTRY glBindBuffersBase(GLenum target, GLuint first, GLsizei count, 
             ctx->setError(GL_INVALID_OPERATION, "BindBuffersBase: %u is not a buffer", b);
             continue;
         }
-        bindRange(ctx, target, first + i, b, 0, 0, true);
+        bindRange(ctx, target, first + i, b, 0, 0, true, false);
     }
 }
 
@@ -321,7 +322,7 @@ API void APIENTRY glBindBuffersRange(GLenum target, GLuint first, GLsizei count,
             ctx->setError(GL_INVALID_VALUE);
             continue;
         }
-        bindRange(ctx, target, first + i, b, b ? offsets[i] : 0, b ? sizes[i] : 0, b == 0);
+        bindRange(ctx, target, first + i, b, b ? offsets[i] : 0, b ? sizes[i] : 0, b == 0, false);
     }
 }
 
