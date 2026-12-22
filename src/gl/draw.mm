@@ -572,10 +572,7 @@ static uint64_t buildArguments(Context* ctx, ProgramObj* prog, bool forCompute, 
             if (t) {
                 bool complete = false;
                 Sampler* so = ctx->samplers[std::clamp(unit, 0, kMaxTextureUnits - 1)].get();
-                SamplerState saved = t->sampler;
-                if (so) t->sampler = so->state;  // completeness uses the effective sampler
-                textureSamplingViewInto(ctx, t, s.textureTarget, false, &complete, &view);
-                if (so) t->sampler = saved;
+                textureSamplingViewInto(ctx, t, so ? so->state : t->sampler, s.textureTarget, false, &complete, &view);
                 if (view && !forCompute) feedbackSnapshot(ctx, t, &view);
                 if (view) {
                     t->lastUse = serial;

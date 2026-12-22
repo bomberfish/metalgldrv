@@ -517,26 +517,26 @@ static bool sampleMemoUsable(const Texture* t) {
     return t->mtl && !t->storageDirty && !t->viewParent && !t->iosurface && t->target != GL_TEXTURE_BUFFER;
 }
 
-static bool sampleMemoHit(const Texture* t, GLenum samplerTarget) {
+static bool sampleMemoHit(const Texture* t, const SamplerState& ss, GLenum samplerTarget) {
     const Texture::SampleMemo& m = t->sampleMemo;
     return m.valid && m.specVersion == t->specVersion && m.samplerTarget == samplerTarget && m.mtl == t->mtl &&
            m.sparseRead == t->sparseRead && m.baseLevel == t->baseLevel && m.maxLevel == t->maxLevel &&
            m.depthStencilMode == t->depthStencilMode && m.srgbDecode == t->srgbDecode &&
-           !memcmp(m.swizzle, t->swizzle, sizeof m.swizzle) && m.sampler == t->sampler;
+           !memcmp(m.swizzle, t->swizzle, sizeof m.swizzle) && m.sampler == ss;
 }
 
-static void textureSamplingViewUncached(Context* ctx, Texture* t, GLenum samplerTarget, bool stencilSampling,
+static void textureSamplingViewUncached(Context* ctx, Texture* t, const SamplerState& ss, GLenum samplerTarget, bool stencilSampling,
                                         bool* complete, __unsafe_unretained id<MTLTexture>* out);
 
-void textureSamplingViewInto(Context* ctx, Texture* t, GLenum samplerTarget, bool stencilSampling, bool* complete,
+void textureSamplingViewInto(Context* ctx, Texture* t, const SamplerState& ss, GLenum samplerTarget, bool stencilSampling, bool* complete,
                              __unsafe_unretained id<MTLTexture>* out) {
     // Stencil sampling is rare (and keys a different view); it always takes the full path.
-    if (!stencilSampling && sampleMemoUsable(t) && sampleMemoHit(t, samplerTarget)) {
+    if (!stencilSampling && sampleMemoUsable(t) && sampleMemoHit(t, ss, samplerTarget)) {
         *complete = t->sampleMemo.complete;
         *out = t->sampleMemo.view;
         return;
     }
-    textureSamplingViewUncached(ctx, t, samplerTarget, stencilSampling, complete, out);
+    textureSamplingViewUncached(ctx, t, ss, samplerTarget, stencilSampling, complete, out);
     if (!stencilSampling && sampleMemoUsable(t)) {
         Texture::SampleMemo& m = t->sampleMemo;
         m.valid = true;
@@ -551,15 +551,14 @@ void textureSamplingViewInto(Context* ctx, Texture* t, GLenum samplerTarget, boo
         m.depthStencilMode = t->depthStencilMode;
         m.srgbDecode = t->srgbDecode;
         memcpy(m.swizzle, t->swizzle, sizeof m.swizzle);
-        m.sampler = t->sampler;
+        m.sampler = ss;
     }
 }
 
-static void textureSamplingViewUncached(Context* ctx, Texture* t, GLenum samplerTarget, bool stencilSampling,
+static void textureSamplingViewUncached(Context* ctx, Texture* t, const SamplerState& ss, GLenum samplerTarget, bool stencilSampling,
                                         bool* complete, __unsafe_unretained id<MTLTexture>* out) {
     *complete = false;
     *out = nil;
-    const SamplerState& ss = t->sampler;
     int first, last;
     if (!textureComplete(t, ss, &first, &last)) return;
     if (!ensureTextureStorage(ctx, t)) return;
@@ -629,12 +628,6 @@ static void textureSamplingViewUncached(Context* ctx, Texture* t, GLenum sampler
     }
     t->views[key] = v;
     *out = v;
-}
-
-id<MTLTexture> textureSamplingView(Context* ctx, Texture* t, GLenum samplerTarget, bool stencilSampling, bool* complete) {
-    __unsafe_unretained id<MTLTexture> v = nil;
-    textureSamplingViewInto(ctx, t, samplerTarget, stencilSampling, complete, &v);
-    return v;
 }
 
 // ---------------------------------------------------------------------------

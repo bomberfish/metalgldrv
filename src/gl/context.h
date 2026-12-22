@@ -570,8 +570,8 @@ bool ensureTextureStorage(Context* ctx, Texture* t);
 // Before data is uploaded or copied into t: storage that lossless compression would alter goes uncompressed
 // (Texture::bitExact).
 void requireBitExact(Context* ctx, Texture* t);
-id<MTLTexture> textureSamplingView(Context* ctx, Texture* t, GLenum samplerTarget, bool stencilSampling, bool* complete);
-void textureSamplingViewInto(Context* ctx, Texture* t, GLenum samplerTarget, bool stencilSampling, bool* complete,
+// ss: the effective sampler state (a bound sampler object's, else the texture's own); completeness depends on it.
+void textureSamplingViewInto(Context* ctx, Texture* t, const SamplerState& ss, GLenum samplerTarget, bool stencilSampling, bool* complete,
                              __unsafe_unretained id<MTLTexture>* out);
 id<MTLSamplerState> samplerStateFor(const SamplerState& s, bool isInteger);
 void samplerStateInto(const SamplerState& s, bool isInteger, __unsafe_unretained id<MTLSamplerState>* sampler, MTLResourceID* rid);

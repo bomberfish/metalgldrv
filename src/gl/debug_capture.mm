@@ -142,10 +142,8 @@ void debugCaptureBeforeDraw(Context* ctx, ProgramObj* prog) {
                  so ? " (sampler object)" : "");
         {
             bool complete = false;
-            SamplerState saved = t->sampler;
-            if (so) t->sampler = so->state;
-            id<MTLTexture> view = textureSamplingView(ctx, t, s.textureTarget, false, &complete);
-            t->sampler = saved;
+            __unsafe_unretained id<MTLTexture> view = nil;
+            textureSamplingViewInto(ctx, t, ss, s.textureTarget, false, &complete, &view);
             int defined = 0;
             while (defined < Texture::kMaxLevels && t->levels[0][defined].width > 0) defined++;
             MTLTextureSwizzleChannels sw = view ? view.swizzle : MTLTextureSwizzleChannels{};
