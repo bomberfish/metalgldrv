@@ -4263,11 +4263,12 @@ API void APIENTRY glDrawRangeElementsBaseVertex(GLenum mode, GLuint start, GLuin
 API void APIENTRY glMultiDrawArrays(GLenum mode, const GLint* first, const GLsizei* count, GLsizei drawcount) {
     MGL_CTX();
     if (drawcount < 0) return ctx->setError(GL_INVALID_VALUE);
+    for (int i = 0; i < drawcount; i++)
+        if (count[i] < 0) return ctx->setError(GL_INVALID_VALUE);
     if (!validateDraw(ctx, mode)) return;
     if (drawcount > 1 && tessBatchable(ctx)) {
         std::vector<DrawParams> ds(drawcount);
         for (int i = 0; i < drawcount; i++) {
-            if (count[i] < 0) return ctx->setError(GL_INVALID_VALUE);
             ds[i].mode = mode;
             ds[i].first = first[i];
             ds[i].count = count[i];
@@ -4277,7 +4278,6 @@ API void APIENTRY glMultiDrawArrays(GLenum mode, const GLint* first, const GLsiz
         return;
     }
     for (int i = 0; i < drawcount; i++) {
-        if (count[i] < 0) return ctx->setError(GL_INVALID_VALUE);
         DrawParams d;
         d.mode = mode;
         d.first = first[i];
@@ -4292,11 +4292,12 @@ API void APIENTRY glMultiDrawElementsBaseVertex(GLenum mode, const GLsizei* coun
     MGL_CTX();
     if (drawcount < 0) return ctx->setError(GL_INVALID_VALUE);
     if (!validIndexType(type)) return ctx->setError(GL_INVALID_ENUM);
+    for (int i = 0; i < drawcount; i++)
+        if (count[i] < 0) return ctx->setError(GL_INVALID_VALUE);
     if (!validateDraw(ctx, mode)) return;
     if (drawcount > 1 && tessBatchable(ctx)) {
         std::vector<DrawParams> ds(drawcount);
         for (int i = 0; i < drawcount; i++) {
-            if (count[i] < 0) return ctx->setError(GL_INVALID_VALUE);
             ds[i].mode = mode;
             ds[i].count = count[i];
             ds[i].indexed = true;
@@ -4309,7 +4310,6 @@ API void APIENTRY glMultiDrawElementsBaseVertex(GLenum mode, const GLsizei* coun
         return;
     }
     for (int i = 0; i < drawcount; i++) {
-        if (count[i] < 0) return ctx->setError(GL_INVALID_VALUE);
         DrawParams d;
         d.mode = mode;
         d.count = count[i];
@@ -4345,7 +4345,7 @@ static Buffer* indirectBuffer(Context* ctx, const void* offset, size_t size) {
 
 API void APIENTRY glMultiDrawArraysIndirect(GLenum mode, const void* indirect, GLsizei drawcount, GLsizei stride) {
     MGL_CTX();
-    if (drawcount < 0 || (stride % 4)) return ctx->setError(GL_INVALID_VALUE);
+    if (drawcount < 0 || stride < 0 || (stride % 4)) return ctx->setError(GL_INVALID_VALUE);
     if (!validateDraw(ctx, mode)) return;
     GLsizei s = stride ? stride : 16;
     Buffer* b = indirectBuffer(ctx, indirect, drawcount ? (size_t)s * (drawcount - 1) + 16 : 0);
@@ -4365,7 +4365,7 @@ API void APIENTRY glDrawArraysIndirect(GLenum mode, const void* indirect) { glMu
 
 API void APIENTRY glMultiDrawElementsIndirect(GLenum mode, GLenum type, const void* indirect, GLsizei drawcount, GLsizei stride) {
     MGL_CTX();
-    if (drawcount < 0 || (stride % 4)) return ctx->setError(GL_INVALID_VALUE);
+    if (drawcount < 0 || stride < 0 || (stride % 4)) return ctx->setError(GL_INVALID_VALUE);
     if (!validIndexType(type)) return ctx->setError(GL_INVALID_ENUM);
     if (!validateDraw(ctx, mode)) return;
     if (!ctx->vao->elementBuffer) return ctx->setError(GL_INVALID_OPERATION);
@@ -4393,13 +4393,13 @@ static GLsizei readDrawCount(Context* ctx, GLintptr drawcount, GLsizei maxdrawco
         ctx->setError(GL_INVALID_OPERATION);
         return -1;
     }
-    if (drawcount % 4 || (size_t)drawcount + 4 > (size_t)pb->size) {
+    if (maxdrawcount < 0 || drawcount < 0 || drawcount % 4 || (size_t)drawcount + 4 > (size_t)pb->size) {
         ctx->setError(GL_INVALID_VALUE);
         return -1;
     }
     uint32_t n = 0;
     readBuffer(ctx, pb, drawcount, 4, &n);
-    return std::min<GLsizei>((GLsizei)n, maxdrawcount);
+    return (GLsizei)std::min<uint32_t>(n, (uint32_t)maxdrawcount);
 }
 
 API void APIENTRY glMultiDrawArraysIndirectCount(GLenum mode, const void* indirect, GLintptr drawcount, GLsizei maxdrawcount, GLsizei stride) {
@@ -4571,7 +4571,7 @@ API void APIENTRY glDrawMeshTasksEXT(GLuint x, GLuint y, GLuint z) {
 
 API void APIENTRY glMultiDrawMeshTasksIndirectEXT(GLintptr indirect, GLsizei drawcount, GLsizei stride) {
     MGL_CTX();
-    if (drawcount <= 0 || (stride % 4)) return ctx->setError(GL_INVALID_VALUE);
+    if (drawcount <= 0 || stride < 0 || (stride % 4)) return ctx->setError(GL_INVALID_VALUE);
     ProgramObj* fsProg = nullptr;
     ProgramObj* prog = validateMeshDraw(ctx, &fsProg);
     if (!prog) return;
@@ -4595,7 +4595,7 @@ API void APIENTRY glDrawMeshTasksIndirectEXT(GLintptr indirect) {
 
 API void APIENTRY glMultiDrawMeshTasksIndirectCountEXT(GLintptr indirect, GLintptr drawcount, GLsizei maxdrawcount, GLsizei stride) {
     MGL_CTX();
-    if (maxdrawcount < 0 || (stride % 4)) return ctx->setError(GL_INVALID_VALUE);
+    if (maxdrawcount < 0 || stride < 0 || (stride % 4)) return ctx->setError(GL_INVALID_VALUE);
     GLsizei n = readDrawCount(ctx, drawcount, maxdrawcount);
     if (n < 0) return;
     ProgramObj* fsProg = nullptr;

@@ -935,3 +935,41 @@ TEST(pipeline_fragment_program_sample_state) {
     glDeleteVertexArrays(1, &vao);
     CHECK_GL();
 }
+
+// Errors of the multi-draw commands are found before anything is drawn.
+TEST(multi_draw_errors_draw_nothing) {
+    GLuint p = compileProgram(kVS, kFS);
+    Vtx v[3] = {{-1, -1, 1, 0, 0, 1}, {3, -1, 1, 0, 0, 1}, {-1, 3, 1, 0, 0, 1}};
+    GLuint vbo, vao = makeVao(v, 3, &vbo);
+    glUseProgram(p);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    const GLint first[2] = {0, 0};
+    const GLsizei count[2] = {3, -1};
+    glMultiDrawArrays(GL_TRIANGLES, first, count, 2);
+    CHECK_EQ(glGetError(), (GLenum)GL_INVALID_VALUE);
+    const uint16_t idx[3] = {0, 1, 2};
+    GLuint bo[2];
+    glGenBuffers(2, bo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, bo[0]);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof idx, idx, GL_STATIC_DRAW);
+    const void* off[2] = {};
+    glMultiDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_SHORT, off, 2);
+    CHECK_EQ(glGetError(), (GLenum)GL_INVALID_VALUE);
+    CHECK_PIXEL(30, 30, 0, 0, 0, 255);
+    const GLuint cmd[8] = {3, 1, 0, 0, 3, 1, 0, 0};
+    glBindBuffer(GL_DRAW_INDIRECT_BUFFER, bo[1]);
+    glBufferData(GL_DRAW_INDIRECT_BUFFER, sizeof cmd, cmd, GL_STATIC_DRAW);
+    glMultiDrawArraysIndirect(GL_TRIANGLES, (void*)16, 2, -16);
+    CHECK_EQ(glGetError(), (GLenum)GL_INVALID_VALUE);
+    glBindBuffer(GL_PARAMETER_BUFFER, bo[1]);
+    glMultiDrawArraysIndirectCount(GL_TRIANGLES, nullptr, 4, -1, 0);
+    CHECK_EQ(glGetError(), (GLenum)GL_INVALID_VALUE);
+    glMultiDrawArraysIndirectCount(GL_TRIANGLES, nullptr, -4, 1, 0);
+    CHECK_EQ(glGetError(), (GLenum)GL_INVALID_VALUE);
+    glDeleteBuffers(2, bo);
+    glDeleteBuffers(1, &vbo);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(p);
+    CHECK_GL();
+}
