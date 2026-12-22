@@ -125,7 +125,6 @@ static void attribFormat(Context* ctx, VertexArray* v, GLuint index, GLint size,
     a.integer = integer;
     a.isLong = isLong;
     a.relativeOffset = relativeOffset;
-    v->version++;
 }
 
 static void attribPointer(Context* ctx, GLuint index, GLint size, GLenum type, bool normalized, bool integer, bool isLong, GLsizei stride,
@@ -145,20 +144,7 @@ static void attribPointer(Context* ctx, GLuint index, GLint size, GLenum type, b
     b.buffer = ctx->arrayBuffer;
     b.offset = (GLintptr)pointer;
     a.clientPointer = ctx->arrayBuffer ? nullptr : pointer;
-    int compSize = 0;
-    switch (type) {
-    case GL_BYTE: case GL_UNSIGNED_BYTE: compSize = 1; break;
-    case GL_SHORT: case GL_UNSIGNED_SHORT: case GL_HALF_FLOAT: compSize = 2; break;
-    case GL_DOUBLE: compSize = 8; break;
-    default: compSize = 4; break;
-    }
-    int comps = size == GL_BGRA ? 4 : size;
-    if (type == GL_INT_2_10_10_10_REV || type == GL_UNSIGNED_INT_2_10_10_10_REV || type == GL_UNSIGNED_INT_10F_11F_11F_REV) {
-        compSize = 4;
-        comps = 1;
-    }
-    b.stride = stride ? stride : compSize * comps;
-    v->version++;
+    b.stride = stride ? stride : vertexElementBytes(type, size);
 }
 
 API void APIENTRY glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const void* pointer) {
@@ -182,7 +168,6 @@ API void APIENTRY glEnableVertexAttribArray(GLuint index) {
     if (!v) return;
     if (index >= kMaxVertexAttribs) return ctx->setError(GL_INVALID_VALUE);
     v->attribs[index].enabled = true;
-    v->version++;
 }
 
 API void APIENTRY glDisableVertexAttribArray(GLuint index) {
@@ -191,7 +176,6 @@ API void APIENTRY glDisableVertexAttribArray(GLuint index) {
     if (!v) return;
     if (index >= kMaxVertexAttribs) return ctx->setError(GL_INVALID_VALUE);
     v->attribs[index].enabled = false;
-    v->version++;
 }
 
 API void APIENTRY glEnableVertexArrayAttrib(GLuint vaobj, GLuint index) {
@@ -200,7 +184,6 @@ API void APIENTRY glEnableVertexArrayAttrib(GLuint vaobj, GLuint index) {
     if (!v) return;
     if (index >= kMaxVertexAttribs) return ctx->setError(GL_INVALID_VALUE);
     v->attribs[index].enabled = true;
-    v->version++;
 }
 
 API void APIENTRY glDisableVertexArrayAttrib(GLuint vaobj, GLuint index) {
@@ -209,7 +192,6 @@ API void APIENTRY glDisableVertexArrayAttrib(GLuint vaobj, GLuint index) {
     if (!v) return;
     if (index >= kMaxVertexAttribs) return ctx->setError(GL_INVALID_VALUE);
     v->attribs[index].enabled = false;
-    v->version++;
 }
 
 // --- vertex attrib binding (GL 4.3 / DSA) ---
@@ -228,7 +210,6 @@ static void bindVertexBuffer(Context* ctx, VertexArray* v, GLuint bindingindex, 
     vb.buffer = b;
     vb.offset = offset;
     vb.stride = stride;
-    v->version++;
 }
 
 API void APIENTRY glBindVertexBuffer(GLuint bindingindex, GLuint buffer, GLintptr offset, GLsizei stride) {
@@ -296,7 +277,6 @@ API void APIENTRY glVertexArrayAttribLFormat(GLuint vaobj, GLuint attribindex, G
 static void attribBinding(Context* ctx, VertexArray* v, GLuint attribindex, GLuint bindingindex) {
     if (attribindex >= kMaxVertexAttribs || bindingindex >= kMaxVertexBindings) return ctx->setError(GL_INVALID_VALUE);
     v->attribs[attribindex].binding = bindingindex;
-    v->version++;
 }
 
 API void APIENTRY glVertexAttribBinding(GLuint attribindex, GLuint bindingindex) {
@@ -313,7 +293,6 @@ API void APIENTRY glVertexArrayAttribBinding(GLuint vaobj, GLuint attribindex, G
 static void bindingDivisor(Context* ctx, VertexArray* v, GLuint bindingindex, GLuint divisor) {
     if (bindingindex >= kMaxVertexBindings) return ctx->setError(GL_INVALID_VALUE);
     v->bindings[bindingindex].divisor = divisor;
-    v->version++;
 }
 
 API void APIENTRY glVertexBindingDivisor(GLuint bindingindex, GLuint divisor) {
@@ -334,7 +313,6 @@ API void APIENTRY glVertexAttribDivisor(GLuint index, GLuint divisor) {
     if (index >= kMaxVertexAttribs) return ctx->setError(GL_INVALID_VALUE);
     v->attribs[index].binding = index;
     v->bindings[index].divisor = divisor;
-    v->version++;
 }
 API void APIENTRY glVertexAttribDivisorARB(GLuint index, GLuint divisor) { glVertexAttribDivisor(index, divisor); }
 
@@ -345,7 +323,6 @@ API void APIENTRY glVertexArrayElementBuffer(GLuint vaobj, GLuint buffer) {
     Buffer* b = buffer ? ctx->share->buffers.get(buffer) : nullptr;
     if (buffer && !b) return ctx->setError(GL_INVALID_OPERATION);
     v->elementBuffer = b;
-    v->version++;
 }
 
 // --- queries ---

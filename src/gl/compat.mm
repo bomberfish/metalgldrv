@@ -126,15 +126,6 @@ struct TexGen {
     float objPlane[4][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}};
 };
 
-struct ClientArray {
-    bool enabled = false;
-    GLint size = 4;
-    GLenum type = GL_FLOAT;
-    GLsizei stride = 0;
-    const void* pointer = nullptr;
-    Ref<Buffer> buffer;
-};
-
 // CA_POINTSIZE: GL_APPLE_vertex_point_size's per-vertex point size (an attribute of fixed-function programs).
 enum CompatAttr { CA_VERTEX, CA_NORMAL, CA_COLOR, CA_SECONDARY, CA_FOG, CA_TEX0, CA_POINTSIZE = CA_TEX0 + 8, CA_COUNT };
 const char* kAttrNames[CA_COUNT] = {"gl_Vertex", "gl_Normal", "gl_Color", "gl_SecondaryColor", "gl_FogCoord",
@@ -197,7 +188,6 @@ struct mgl::CompatState {
     float clipPlanes[8][4] = {};
     float pointSizeMin = 0, pointSizeMax = 511, pointAtt[3] = {1, 0, 0};
 
-    ClientArray arrays[CA_COUNT];
     GLuint clientActiveTexture = 0;
     // raster position (window coordinates) and the values it carries; pixel zoom; internal objects for
     // glBitmap / glDrawPixels / glCopyPixels (created on first use)
@@ -254,8 +244,15 @@ struct mgl::CompatState {
     std::unordered_map<std::string, Ref<ProgramObj>> ffPrograms;
     // ARB_vertex_program / ARB_fragment_program pairs (with fixed-function stages where only one is enabled)
     std::unordered_map<std::string, Ref<ProgramObj>> arbPrograms;
-    // cached uniform indices per program: name -> index
-    std::unordered_map<ProgramObj*, std::pair<uint32_t, std::unordered_map<std::string, int>>> uniformIdx;
+    // attributes of the bound vertex array object that hold a fixed-function array for the draw being executed
+    // (bindCompatAttribs), and what the application had there
+    struct OverriddenAttrib {
+        int location;
+        VertexAttrib attrib;
+        VertexBinding binding;
+    };
+    std::vector<OverriddenAttrib> overridden;
+    Ref<VertexArray> immVao;  // holds the arrays of immediate mode draws
 
     CompatState() {
         for (auto& t : texture) t.push_back(Mat4::identity());
@@ -290,6 +287,14 @@ static CompatState* compat(Context* ctx) {
     if (!ctx->compat) ctx->compat = new CompatState();
     ctx->compat->activeUnitForMatrix = ctx->activeTexture;
     return ctx->compat;
+}
+
+// The bound vertex array object's fixed-function arrays (CA_COUNT of them): they are vertex array object state, as in
+// GL_APPLE_vertex_array_object and GL 3.0's compatibility profile.
+static ClientArray* clientArrays(Context* ctx) {
+    auto& a = (ctx->vao ? ctx->vao : ctx->defaultVao)->clientArrays;
+    if (!a) a.reset(new ClientArray[CA_COUNT]);
+    return a.get();
 }
 
 void mglCompatDestroy(Context* ctx) {
@@ -391,19 +396,19 @@ bool mglCompatIsEnabled(Context* ctx, GLenum cap, bool* out) {
     case GL_ALPHA_TEST: *out = cs->alphaTest; return true;
     case GL_POINT_SPRITE: *out = cs->pointSprite; return true;
     case GL_COLOR_SUM: *out = cs->colorSum; return true;
-    case GL_VERTEX_ARRAY: *out = cs->arrays[CA_VERTEX].enabled; return true;
-    case GL_NORMAL_ARRAY: *out = cs->arrays[CA_NORMAL].enabled; return true;
-    case GL_COLOR_ARRAY: *out = cs->arrays[CA_COLOR].enabled; return true;
-    case GL_SECONDARY_COLOR_ARRAY: *out = cs->arrays[CA_SECONDARY].enabled; return true;
-    case GL_FOG_COORD_ARRAY: *out = cs->arrays[CA_FOG].enabled; return true;
-    case GL_TEXTURE_COORD_ARRAY: *out = cs->arrays[CA_TEX0 + std::min<int>(cs->clientActiveTexture, 7)].enabled; return true;
+    case GL_VERTEX_ARRAY: *out = clientArrays(ctx)[CA_VERTEX].enabled; return true;
+    case GL_NORMAL_ARRAY: *out = clientArrays(ctx)[CA_NORMAL].enabled; return true;
+    case GL_COLOR_ARRAY: *out = clientArrays(ctx)[CA_COLOR].enabled; return true;
+    case GL_SECONDARY_COLOR_ARRAY: *out = clientArrays(ctx)[CA_SECONDARY].enabled; return true;
+    case GL_FOG_COORD_ARRAY: *out = clientArrays(ctx)[CA_FOG].enabled; return true;
+    case GL_TEXTURE_COORD_ARRAY: *out = clientArrays(ctx)[CA_TEX0 + std::min<int>(cs->clientActiveTexture, 7)].enabled; return true;
     case GL_ELEMENT_ARRAY_APPLE: *out = cs->elementArrayEnabled; return true;
     case GL_VERTEX_ARRAY_RANGE_APPLE: *out = cs->varEnabled; return true;
     case GL_VERTEX_POINT_SIZE_APPLE: *out = cs->vertexPointSize; return true;
     case GL_VERTEX_PROGRAM_ARB: *out = ctx->arbVertexProgram; return true;
     case GL_FRAGMENT_PROGRAM_ARB: *out = ctx->arbFragmentProgram; return true;
     case GL_RASTER_POSITION_UNCLIPPED_IBM: *out = cs->rasterUnclippedIBM; return true;
-    case GL_POINT_SIZE_ARRAY_APPLE: *out = cs->arrays[CA_POINTSIZE].enabled; return true;
+    case GL_POINT_SIZE_ARRAY_APPLE: *out = clientArrays(ctx)[CA_POINTSIZE].enabled; return true;
     case GL_TEXTURE_GEN_S: case GL_TEXTURE_GEN_T: case GL_TEXTURE_GEN_R: case GL_TEXTURE_GEN_Q:
         *out = cs->texGen[std::min<int>(ctx->activeTexture, 7)].enabled[cap - GL_TEXTURE_GEN_S];
         return true;
@@ -492,9 +497,9 @@ bool mglCompatGet(Context* ctx, GLenum pname, double* out, int* n, bool* isFloat
     case GL_VERTEX_ARRAY_RANGE_LENGTH_APPLE: return one(cs->varLength, false);
     case GL_VERTEX_ARRAY_STORAGE_HINT_APPLE: return one(cs->varStorageHint, false);
     case GL_CURRENT_POINT_SIZE_APPLE: return one(cs->current[CA_POINTSIZE][0], true);
-    case GL_POINT_SIZE_ARRAY_TYPE_APPLE: return one(cs->arrays[CA_POINTSIZE].type, false);
-    case GL_POINT_SIZE_ARRAY_STRIDE_APPLE: return one(cs->arrays[CA_POINTSIZE].stride, false);
-    case GL_POINT_SIZE_ARRAY_BUFFER_BINDING_APPLE: return one(cs->arrays[CA_POINTSIZE].buffer ? cs->arrays[CA_POINTSIZE].buffer->name : 0, false);
+    case GL_POINT_SIZE_ARRAY_TYPE_APPLE: return one(clientArrays(ctx)[CA_POINTSIZE].type, false);
+    case GL_POINT_SIZE_ARRAY_STRIDE_APPLE: return one(clientArrays(ctx)[CA_POINTSIZE].stride, false);
+    case GL_POINT_SIZE_ARRAY_BUFFER_BINDING_APPLE: return one(clientArrays(ctx)[CA_POINTSIZE].buffer ? clientArrays(ctx)[CA_POINTSIZE].buffer->name : 0, false);
     case GL_ALPHA_TEST_FUNC: return one(cs->alphaFunc, false);
     case GL_ALPHA_TEST_REF: return one(cs->alphaRef, true);
     case GL_FOG_MODE: return one(cs->fogMode, false);
@@ -516,11 +521,11 @@ bool mglCompatGet(Context* ctx, GLenum pname, double* out, int* n, bool* isFloat
     case GL_LIST_INDEX: return one(cs->compilingList, false);
     case GL_LIST_MODE: return one(cs->listMode, false);
     case GL_ATTRIB_STACK_DEPTH: return one((double)cs->attribStack.size(), false);
-    case GL_VERTEX_ARRAY_SIZE: return one(cs->arrays[CA_VERTEX].size, false);
-    case GL_VERTEX_ARRAY_TYPE: return one(cs->arrays[CA_VERTEX].type, false);
-    case GL_VERTEX_ARRAY_STRIDE: return one(cs->arrays[CA_VERTEX].stride, false);
-    case GL_COLOR_ARRAY_SIZE: return one(cs->arrays[CA_COLOR].size, false);
-    case GL_TEXTURE_COORD_ARRAY_SIZE: return one(cs->arrays[CA_TEX0 + cs->clientActiveTexture].size, false);
+    case GL_VERTEX_ARRAY_SIZE: return one(clientArrays(ctx)[CA_VERTEX].size, false);
+    case GL_VERTEX_ARRAY_TYPE: return one(clientArrays(ctx)[CA_VERTEX].type, false);
+    case GL_VERTEX_ARRAY_STRIDE: return one(clientArrays(ctx)[CA_VERTEX].stride, false);
+    case GL_COLOR_ARRAY_SIZE: return one(clientArrays(ctx)[CA_COLOR].size, false);
+    case GL_TEXTURE_COORD_ARRAY_SIZE: return one(clientArrays(ctx)[CA_TEX0 + cs->clientActiveTexture].size, false);
     case GL_RED_BITS: case GL_GREEN_BITS: case GL_BLUE_BITS: case GL_ALPHA_BITS: return one(8, false);
     case GL_DEPTH_BITS: return one(24, false);
     case GL_STENCIL_BITS: return one(8, false);
@@ -1259,7 +1264,7 @@ API void APIENTRY glEnableClientState(GLenum cap) {
     }
     int a = arrayForCap(ctx, cap);
     if (a == -1) return ctx->setError(GL_INVALID_ENUM);
-    if (a >= 0) compat(ctx)->arrays[a].enabled = true;
+    if (a >= 0) clientArrays(ctx)[a].enabled = true;
 }
 
 API void APIENTRY glDisableClientState(GLenum cap) {
@@ -1274,7 +1279,7 @@ API void APIENTRY glDisableClientState(GLenum cap) {
     }
     int a = arrayForCap(ctx, cap);
     if (a == -1) return ctx->setError(GL_INVALID_ENUM);
-    if (a >= 0) compat(ctx)->arrays[a].enabled = false;
+    if (a >= 0) clientArrays(ctx)[a].enabled = false;
 }
 
 API void APIENTRY glClientActiveTexture(GLenum texture) {
@@ -1286,7 +1291,7 @@ API void APIENTRY glClientActiveTexture(GLenum texture) {
 
 static void setArray(Context* ctx, int a, GLint size, GLenum type, GLsizei stride, const void* ptr) {
     if (stride < 0) return ctx->setError(GL_INVALID_VALUE);
-    ClientArray& c = compat(ctx)->arrays[a];
+    ClientArray& c = clientArrays(ctx)[a];
     c.size = size;
     c.type = type;
     c.stride = stride;
@@ -1336,22 +1341,22 @@ API void APIENTRY glInterleavedArrays(GLenum format, GLsizei stride, const void*
     }
     GLsizei s = stride ? stride : f.size;
     CompatState* cs = compat(ctx);
-    cs->arrays[CA_COLOR].enabled = cs->arrays[CA_NORMAL].enabled = false;
-    cs->arrays[CA_TEX0 + cs->clientActiveTexture].enabled = false;
+    clientArrays(ctx)[CA_COLOR].enabled = clientArrays(ctx)[CA_NORMAL].enabled = false;
+    clientArrays(ctx)[CA_TEX0 + cs->clientActiveTexture].enabled = false;
     if (f.t) {
         setArray(ctx, CA_TEX0 + cs->clientActiveTexture, f.tsz, GL_FLOAT, s, p);
-        cs->arrays[CA_TEX0 + cs->clientActiveTexture].enabled = true;
+        clientArrays(ctx)[CA_TEX0 + cs->clientActiveTexture].enabled = true;
     }
     if (f.c) {
         setArray(ctx, CA_COLOR, f.csz, f.ctype, s, p + f.coff);
-        cs->arrays[CA_COLOR].enabled = true;
+        clientArrays(ctx)[CA_COLOR].enabled = true;
     }
     if (f.n) {
         setArray(ctx, CA_NORMAL, 3, GL_FLOAT, s, p + f.noff);
-        cs->arrays[CA_NORMAL].enabled = true;
+        clientArrays(ctx)[CA_NORMAL].enabled = true;
     }
     setArray(ctx, CA_VERTEX, f.vsz, GL_FLOAT, s, p + f.voff);
-    cs->arrays[CA_VERTEX].enabled = true;
+    clientArrays(ctx)[CA_VERTEX].enabled = true;
 }
 
 // ---------------------------------------------------------------------------
@@ -1970,27 +1975,43 @@ static Ref<ProgramObj> buildFFProgram(Context* ctx, CompatState* cs, const bool*
 // ---------------------------------------------------------------------------
 // gl_* uniforms
 // ---------------------------------------------------------------------------
-static int findUniform(CompatState* cs, ProgramObj* p, const std::string& name) {
-    auto& entry = cs->uniformIdx[p];
-    if (entry.first != p->linkGeneration + 1 || entry.second.empty()) {
-        entry.first = p->linkGeneration + 1;
-        entry.second.clear();
-        for (size_t i = 0; i < p->refl.uniforms.size(); i++) {
-            const auto& u = p->refl.uniforms[i];
-            if (u.blockIndex >= 0 || (u.name.compare(0, 3, "gl_") != 0 && u.name.compare(0, 4, "mgl_") != 0)) continue;
-            entry.second[u.name] = (int)i;
-            // "gl_TextureMatrix[0]" also reachable as "gl_TextureMatrix"
-            if (u.name.size() > 3 && u.name.compare(u.name.size() - 3, 3, "[0]") == 0) entry.second[u.name.substr(0, u.name.size() - 3)] = (int)i;
-        }
-        entry.second["__init"] = -1;
+// Kinds of gl_* uniforms (ProgramObj::CompatUniforms::kinds), by name prefix.
+enum : uint32_t { GU_MATRIX = 1, GU_TEXTURE_MATRIX = 2, GU_TEXENV = 4, GU_TEXGEN = 8, GU_CLIP = 16, GU_POINT = 32, GU_MATERIAL = 64, GU_LIGHT = 128, GU_FOG = 256 };
+static const struct { const char* prefix; uint32_t kind; } kUniformKinds[] = {
+    {"gl_ModelView", GU_MATRIX}, {"gl_Projection", GU_MATRIX}, {"gl_Normal", GU_MATRIX}, {"gl_TextureMatrix", GU_TEXTURE_MATRIX},
+    {"gl_TextureEnvColor", GU_TEXENV}, {"gl_EyePlane", GU_TEXGEN}, {"gl_ObjectPlane", GU_TEXGEN}, {"gl_ClipPlane", GU_CLIP},
+    {"gl_Point.", GU_POINT}, {"gl_Front", GU_MATERIAL}, {"gl_Back", GU_MATERIAL}, {"gl_Light", GU_LIGHT}, {"gl_Fog.", GU_FOG},
+};
+
+static ProgramObj::CompatUniforms& compatUniforms(ProgramObj* p) {
+    ProgramObj::CompatUniforms& cu = p->compatUniforms;
+    if (cu.of == p->linkGeneration) return cu;
+    cu = ProgramObj::CompatUniforms();
+    cu.of = p->linkGeneration;
+    for (size_t i = 0; i < p->refl.uniforms.size(); i++) {
+        const auto& u = p->refl.uniforms[i];
+        if (u.blockIndex >= 0 || (u.name.compare(0, 3, "gl_") != 0 && u.name.compare(0, 4, "mgl_") != 0)) continue;
+        cu.index[u.name] = (int)i;
+        // "gl_TextureMatrix[0]" also reachable as "gl_TextureMatrix"
+        if (u.name.size() > 3 && u.name.compare(u.name.size() - 3, 3, "[0]") == 0) cu.index[u.name.substr(0, u.name.size() - 3)] = (int)i;
+        for (auto& k : kUniformKinds)
+            if (u.name.compare(0, strlen(k.prefix), k.prefix) == 0) cu.kinds |= k.kind;
+        // gl_LightSource[n].x, gl_FrontLightProduct[n].x, gl_BackLightProduct[n].x
+        size_t br = u.name.find('[');
+        if (br != std::string::npos && u.name.find("].", br) != std::string::npos) cu.lights |= (uint8_t)(1u << (atoi(u.name.c_str() + br + 1) & 7));
     }
-    auto it = entry.second.find(name);
-    return it == entry.second.end() ? -1 : it->second;
+    return cu;
+}
+
+static int findUniform(ProgramObj* p, const std::string& name) {
+    const auto& index = compatUniforms(p).index;
+    auto it = index.find(name);
+    return it == index.end() ? -1 : it->second;
 }
 
 // Writes `count` floats (vec/mat columns of `rows`) into a uniform, optionally an array element.
-static void writeU(CompatState* cs, ProgramObj* p, const std::string& name, const float* data, int count, int element = 0) {
-    int idx = findUniform(cs, p, name);
+static void writeU(ProgramObj* p, const std::string& name, const float* data, int count, int element = 0) {
+    int idx = findUniform(p, name);
     if (idx < 0) return;
     const glsl::Uniform& u = p->refl.uniforms[idx];
     if (u.offset < 0) return;
@@ -2012,134 +2033,144 @@ static void writeU(CompatState* cs, ProgramObj* p, const std::string& name, cons
     }
 }
 
-static void writeMat(CompatState* cs, ProgramObj* p, const std::string& name, const Mat4& m, int element = 0) {
-    writeU(cs, p, name, m.m, 16, element);
+static void writeMat(ProgramObj* p, const std::string& name, const Mat4& m, int element = 0) {
+    writeU(p, name, m.m, 16, element);
 }
 
 static void feedUniforms(Context* ctx, CompatState* cs, ProgramObj* p) {
-    if (findUniform(cs, p, "__init") == -2) return;
-    const Mat4& mv = cs->modelview.back();
-    const Mat4& pr = cs->projection.back();
-    Mat4 mvp = mul(pr, mv);
-    bool any = false;
-    for (auto& [n, i] : cs->uniformIdx[p].second)
-        if (i >= 0) any = true;
-    if (!any) return;
-    writeMat(cs, p, "gl_ModelViewMatrix", mv);
-    writeMat(cs, p, "gl_ProjectionMatrix", pr);
-    writeMat(cs, p, "gl_ModelViewProjectionMatrix", mvp);
-    if (findUniform(cs, p, "gl_NormalMatrix") >= 0 || findUniform(cs, p, "gl_ModelViewMatrixInverse") >= 0 ||
-        findUniform(cs, p, "gl_ModelViewMatrixInverseTranspose") >= 0) {
-        Mat4 inv = inverse(mv);
-        Mat4 it = transpose(inv);
-        float nm[9];
-        for (int c = 0; c < 3; c++)
-            for (int r = 0; r < 3; r++) nm[c * 3 + r] = it.at(r, c);
-        writeU(cs, p, "gl_NormalMatrix", nm, 9);
-        writeMat(cs, p, "gl_ModelViewMatrixInverse", inv);
-        writeMat(cs, p, "gl_ModelViewMatrixInverseTranspose", it);
-    }
-    writeMat(cs, p, "gl_ModelViewMatrixTranspose", transpose(mv));
-    writeMat(cs, p, "gl_ProjectionMatrixTranspose", transpose(pr));
-    writeMat(cs, p, "gl_ModelViewProjectionMatrixTranspose", transpose(mvp));
-    if (findUniform(cs, p, "gl_ProjectionMatrixInverse") >= 0) writeMat(cs, p, "gl_ProjectionMatrixInverse", inverse(pr));
-    if (findUniform(cs, p, "gl_ModelViewProjectionMatrixInverse") >= 0) writeMat(cs, p, "gl_ModelViewProjectionMatrixInverse", inverse(mvp));
-    for (int u = 0; u < 8; u++) {
-        const Mat4& tm = cs->texture[u].back();
-        writeMat(cs, p, "gl_TextureMatrix", tm, u);
-        if (findUniform(cs, p, "gl_TextureMatrixInverse") >= 0) writeMat(cs, p, "gl_TextureMatrixInverse", inverse(tm), u);
-        writeMat(cs, p, "gl_TextureMatrixTranspose", transpose(tm), u);
-        writeU(cs, p, "gl_TextureEnvColor", cs->texEnv[u].color, 4, u);
-        const TexGen& g = cs->texGen[u];
-        const char* C = "STRQ";
-        for (int c = 0; c < 4; c++) {
-            writeU(cs, p, std::string("gl_EyePlane") + C[c], g.eyePlane[c], 4, u);
-            writeU(cs, p, std::string("gl_ObjectPlane") + C[c], g.objPlane[c], 4, u);
+    const ProgramObj::CompatUniforms& cu = compatUniforms(p);
+    if (cu.kinds & GU_MATRIX) {
+        const Mat4& mv = cs->modelview.back();
+        const Mat4& pr = cs->projection.back();
+        Mat4 mvp = mul(pr, mv);
+        writeMat(p, "gl_ModelViewMatrix", mv);
+        writeMat(p, "gl_ProjectionMatrix", pr);
+        writeMat(p, "gl_ModelViewProjectionMatrix", mvp);
+        if (findUniform(p, "gl_NormalMatrix") >= 0 || findUniform(p, "gl_ModelViewMatrixInverse") >= 0 ||
+            findUniform(p, "gl_ModelViewMatrixInverseTranspose") >= 0) {
+            Mat4 inv = inverse(mv);
+            Mat4 it = transpose(inv);
+            float nm[9];
+            for (int c = 0; c < 3; c++)
+                for (int r = 0; r < 3; r++) nm[c * 3 + r] = it.at(r, c);
+            writeU(p, "gl_NormalMatrix", nm, 9);
+            writeMat(p, "gl_ModelViewMatrixInverse", inv);
+            writeMat(p, "gl_ModelViewMatrixInverseTranspose", it);
         }
-    }
-    float scale = 1;
-    {
+        writeMat(p, "gl_ModelViewMatrixTranspose", transpose(mv));
+        writeMat(p, "gl_ProjectionMatrixTranspose", transpose(pr));
+        writeMat(p, "gl_ModelViewProjectionMatrixTranspose", transpose(mvp));
+        if (findUniform(p, "gl_ProjectionMatrixInverse") >= 0) writeMat(p, "gl_ProjectionMatrixInverse", inverse(pr));
+        if (findUniform(p, "gl_ModelViewProjectionMatrixInverse") >= 0) writeMat(p, "gl_ModelViewProjectionMatrixInverse", inverse(mvp));
         float x = mv.at(0, 2), y = mv.at(1, 2), z = mv.at(2, 2);
         float l = sqrtf(x * x + y * y + z * z);
-        if (l > 0) scale = 1 / l;
+        float scale = l > 0 ? 1 / l : 1;
+        writeU(p, "gl_NormalScale", &scale, 1);
     }
-    writeU(cs, p, "gl_NormalScale", &scale, 1);
-    for (int i = 0; i < 8; i++) writeU(cs, p, "gl_ClipPlane", cs->clipPlanes[i], 4, i);
-    float pt[7] = {ctx->pointSize, cs->pointSizeMin, cs->pointSizeMax, ctx->pointFadeThreshold, cs->pointAtt[0], cs->pointAtt[1], cs->pointAtt[2]};
-    const char* ptn[7] = {"size", "sizeMin", "sizeMax", "fadeThresholdSize", "distanceConstantAttenuation", "distanceLinearAttenuation",
-                          "distanceQuadraticAttenuation"};
-    for (int k = 0; k < 7; k++) writeU(cs, p, std::string("gl_Point.") + ptn[k], &pt[k], 1);
-    for (int f = 0; f < 2; f++) {
-        std::string m = f ? "gl_BackMaterial." : "gl_FrontMaterial.";
-        const MaterialState& ms = cs->material[f];
-        writeU(cs, p, m + "emission", ms.emission, 4);
-        writeU(cs, p, m + "ambient", ms.ambient, 4);
-        writeU(cs, p, m + "diffuse", ms.diffuse, 4);
-        writeU(cs, p, m + "specular", ms.specular, 4);
-        writeU(cs, p, m + "shininess", &ms.shininess, 1);
-        std::string lmp = f ? "gl_BackLightModelProduct.sceneColor" : "gl_FrontLightModelProduct.sceneColor";
-        float sc[4];
-        for (int k = 0; k < 3; k++) sc[k] = ms.emission[k] + ms.ambient[k] * cs->lightModelAmbient[k];
-        sc[3] = ms.diffuse[3];
-        writeU(cs, p, lmp, sc, 4);
+    for (int u = 0; u < 8; u++) {
+        if (cu.kinds & GU_TEXTURE_MATRIX) {
+            const Mat4& tm = cs->texture[u].back();
+            writeMat(p, "gl_TextureMatrix", tm, u);
+            if (findUniform(p, "gl_TextureMatrixInverse") >= 0) writeMat(p, "gl_TextureMatrixInverse", inverse(tm), u);
+            writeMat(p, "gl_TextureMatrixTranspose", transpose(tm), u);
+        }
+        if (cu.kinds & GU_TEXENV) writeU(p, "gl_TextureEnvColor", cs->texEnv[u].color, 4, u);
+        if (cu.kinds & GU_TEXGEN) {
+            const TexGen& g = cs->texGen[u];
+            const char* C = "STRQ";
+            for (int c = 0; c < 4; c++) {
+                writeU(p, std::string("gl_EyePlane") + C[c], g.eyePlane[c], 4, u);
+                writeU(p, std::string("gl_ObjectPlane") + C[c], g.objPlane[c], 4, u);
+            }
+        }
+        if (cu.kinds & GU_CLIP) writeU(p, "gl_ClipPlane", cs->clipPlanes[u], 4, u);
+    }
+    if (cu.kinds & GU_POINT) {
+        float pt[7] = {ctx->pointSize, cs->pointSizeMin, cs->pointSizeMax, ctx->pointFadeThreshold, cs->pointAtt[0], cs->pointAtt[1], cs->pointAtt[2]};
+        const char* ptn[7] = {"size", "sizeMin", "sizeMax", "fadeThresholdSize", "distanceConstantAttenuation", "distanceLinearAttenuation",
+                              "distanceQuadraticAttenuation"};
+        for (int k = 0; k < 7; k++) writeU(p, std::string("gl_Point.") + ptn[k], &pt[k], 1);
+    }
+    if (cu.kinds & GU_MATERIAL) {
+        for (int f = 0; f < 2; f++) {
+            std::string m = f ? "gl_BackMaterial." : "gl_FrontMaterial.";
+            const MaterialState& ms = cs->material[f];
+            writeU(p, m + "emission", ms.emission, 4);
+            writeU(p, m + "ambient", ms.ambient, 4);
+            writeU(p, m + "diffuse", ms.diffuse, 4);
+            writeU(p, m + "specular", ms.specular, 4);
+            writeU(p, m + "shininess", &ms.shininess, 1);
+            std::string lmp = f ? "gl_BackLightModelProduct.sceneColor" : "gl_FrontLightModelProduct.sceneColor";
+            float sc[4];
+            for (int k = 0; k < 3; k++) sc[k] = ms.emission[k] + ms.ambient[k] * cs->lightModelAmbient[k];
+            sc[3] = ms.diffuse[3];
+            writeU(p, lmp, sc, 4);
+            for (int i = 0; i < 8; i++) {
+                if (!(cu.lights & (1u << i))) continue;
+                const LightState& L = cs->lights[i];
+                std::string lp = (f ? "gl_BackLightProduct[" : "gl_FrontLightProduct[") + std::to_string(i) + "].";
+                float a[4], d[4], s[4];
+                for (int k = 0; k < 4; k++) {
+                    a[k] = ms.ambient[k] * L.ambient[k];
+                    d[k] = ms.diffuse[k] * L.diffuse[k];
+                    s[k] = ms.specular[k] * L.specular[k];
+                }
+                writeU(p, lp + "ambient", a, 4);
+                writeU(p, lp + "diffuse", d, 4);
+                writeU(p, lp + "specular", s, 4);
+            }
+        }
+    }
+    if (cu.kinds & GU_LIGHT) {
+        writeU(p, "gl_LightModel.ambient", cs->lightModelAmbient, 4);
         for (int i = 0; i < 8; i++) {
+            if (!(cu.lights & (1u << i))) continue;
             const LightState& L = cs->lights[i];
-            std::string lp = (f ? "gl_BackLightProduct[" : "gl_FrontLightProduct[") + std::to_string(i) + "].";
-            float a[4], d[4], s[4];
-            for (int k = 0; k < 4; k++) {
-                a[k] = ms.ambient[k] * L.ambient[k];
-                d[k] = ms.diffuse[k] * L.diffuse[k];
-                s[k] = ms.specular[k] * L.specular[k];
+            std::string ls = "gl_LightSource[" + std::to_string(i) + "].";
+            writeU(p, ls + "ambient", L.ambient, 4);
+            writeU(p, ls + "diffuse", L.diffuse, 4);
+            writeU(p, ls + "specular", L.specular, 4);
+            writeU(p, ls + "position", L.position, 4);
+            float hv[4] = {0, 0, 1, 1};
+            {
+                float lx = L.position[0], ly = L.position[1], lz = L.position[2];
+                float l = sqrtf(lx * lx + ly * ly + lz * lz);
+                if (l > 0) {
+                    hv[0] = lx / l;
+                    hv[1] = ly / l;
+                    hv[2] = lz / l + 1;
+                    float h = sqrtf(hv[0] * hv[0] + hv[1] * hv[1] + hv[2] * hv[2]);
+                    if (h > 0)
+                        for (int k = 0; k < 3; k++) hv[k] /= h;
+                }
             }
-            writeU(cs, p, lp + "ambient", a, 4);
-            writeU(cs, p, lp + "diffuse", d, 4);
-            writeU(cs, p, lp + "specular", s, 4);
+            writeU(p, ls + "halfVector", hv, 4);
+            writeU(p, ls + "spotDirection", L.spotDirection, 3);
+            writeU(p, ls + "spotExponent", &L.spotExponent, 1);
+            writeU(p, ls + "spotCutoff", &L.spotCutoff, 1);
+            float cosc = cosf(L.spotCutoff * (float)M_PI / 180.0f);
+            writeU(p, ls + "spotCosCutoff", &cosc, 1);
+            writeU(p, ls + "constantAttenuation", &L.constantAtt, 1);
+            writeU(p, ls + "linearAttenuation", &L.linearAtt, 1);
+            writeU(p, ls + "quadraticAttenuation", &L.quadraticAtt, 1);
         }
     }
-    writeU(cs, p, "gl_LightModel.ambient", cs->lightModelAmbient, 4);
-    for (int i = 0; i < 8; i++) {
-        const LightState& L = cs->lights[i];
-        std::string ls = "gl_LightSource[" + std::to_string(i) + "].";
-        writeU(cs, p, ls + "ambient", L.ambient, 4);
-        writeU(cs, p, ls + "diffuse", L.diffuse, 4);
-        writeU(cs, p, ls + "specular", L.specular, 4);
-        writeU(cs, p, ls + "position", L.position, 4);
-        float hv[4] = {0, 0, 1, 1};
-        {
-            float lx = L.position[0], ly = L.position[1], lz = L.position[2];
-            float l = sqrtf(lx * lx + ly * ly + lz * lz);
-            if (l > 0) {
-                hv[0] = lx / l;
-                hv[1] = ly / l;
-                hv[2] = lz / l + 1;
-                float h = sqrtf(hv[0] * hv[0] + hv[1] * hv[1] + hv[2] * hv[2]);
-                if (h > 0)
-                    for (int k = 0; k < 3; k++) hv[k] /= h;
-            }
-        }
-        writeU(cs, p, ls + "halfVector", hv, 4);
-        writeU(cs, p, ls + "spotDirection", L.spotDirection, 3);
-        writeU(cs, p, ls + "spotExponent", &L.spotExponent, 1);
-        writeU(cs, p, ls + "spotCutoff", &L.spotCutoff, 1);
-        float cosc = cosf(L.spotCutoff * (float)M_PI / 180.0f);
-        writeU(cs, p, ls + "spotCosCutoff", &cosc, 1);
-        writeU(cs, p, ls + "constantAttenuation", &L.constantAtt, 1);
-        writeU(cs, p, ls + "linearAttenuation", &L.linearAtt, 1);
-        writeU(cs, p, ls + "quadraticAttenuation", &L.quadraticAtt, 1);
+    if (cu.kinds & GU_FOG) {
+        float fogScale = cs->fogEnd != cs->fogStart ? 1.0f / (cs->fogEnd - cs->fogStart) : 0.0f;
+        writeU(p, "gl_Fog.color", cs->fogColor, 4);
+        writeU(p, "gl_Fog.density", &cs->fogDensity, 1);
+        writeU(p, "gl_Fog.start", &cs->fogStart, 1);
+        writeU(p, "gl_Fog.end", &cs->fogEnd, 1);
+        writeU(p, "gl_Fog.scale", &fogScale, 1);
     }
-    float fogScale = cs->fogEnd != cs->fogStart ? 1.0f / (cs->fogEnd - cs->fogStart) : 0.0f;
-    writeU(cs, p, "gl_Fog.color", cs->fogColor, 4);
-    writeU(cs, p, "gl_Fog.density", &cs->fogDensity, 1);
-    writeU(cs, p, "gl_Fog.start", &cs->fogStart, 1);
-    writeU(cs, p, "gl_Fog.end", &cs->fogEnd, 1);
-    writeU(cs, p, "gl_Fog.scale", &fogScale, 1);
-    p->uniformVersion++;
 }
 
-// Points compatibility attributes (gl_Vertex, gl_Color, ...) of `p` at client arrays or current values.
+// Points compatibility attributes (gl_Vertex, gl_Color, ...) of `p` at client arrays or current values, until
+// mglCompatFinishDraw.
 static void bindCompatAttribs(Context* ctx, CompatState* cs, ProgramObj* p) {
     VertexArray* vao = ctx->vao.get();
-    bool isDefault = vao == ctx->defaultVao.get();
+    if (!vao) return;
+    ClientArray* arrays = clientArrays(ctx);
     for (const auto& a : p->refl.attributes) {
         if ((a.name.compare(0, 3, "gl_") != 0 && a.name != kAttrNames[CA_POINTSIZE]) || a.location < 0 || a.location >= kMaxVertexAttribs)
             continue;
@@ -2148,47 +2179,46 @@ static void bindCompatAttribs(Context* ctx, CompatState* cs, ProgramObj* p) {
             if (a.name == kAttrNames[k]) idx = k;
         if (idx < 0) continue;
         int loc = a.location;
-        const ClientArray& arr = cs->arrays[idx];
-        if (isDefault) {
-            VertexAttrib& va = vao->attribs[loc];
-            VertexBinding& vb = vao->bindings[loc];
-            if (arr.enabled) {
-                va.enabled = true;
-                va.size = arr.size;
-                va.type = arr.type;
-                va.normalized = idx == CA_COLOR || idx == CA_SECONDARY || (idx == CA_NORMAL && arr.type != GL_FLOAT);
-                va.integer = false;
-                va.relativeOffset = 0;
-                va.binding = loc;
-                int compSize = (arr.type == GL_UNSIGNED_BYTE || arr.type == GL_BYTE) ? 1 : (arr.type == GL_SHORT || arr.type == GL_UNSIGNED_SHORT || arr.type == GL_HALF_FLOAT) ? 2 : arr.type == GL_DOUBLE ? 8 : 4;
-                vb.stride = arr.stride ? arr.stride : compSize * (arr.size == GL_BGRA ? 4 : arr.size);
-                vb.divisor = 0;
-                if (arr.buffer) {
-                    vb.buffer = arr.buffer;
-                    vb.offset = (GLintptr)arr.pointer;
-                    va.clientPointer = nullptr;
-                } else {
-                    vb.buffer = nullptr;
-                    vb.offset = 0;
-                    va.clientPointer = arr.pointer;
-                }
-                vao->version++;
-                continue;
-            }
-            if (va.enabled) {
-                va.enabled = false;
-                vao->version++;
-            }
+        const ClientArray& arr = arrays[idx];
+        VertexAttrib& va = vao->attribs[loc];
+        VertexBinding& vb = vao->bindings[loc];
+        // The application's own array there applies only to gl_Vertex, which generic attribute 0 aliases.
+        if (arr.enabled || (va.enabled && idx != CA_VERTEX)) cs->overridden.push_back({loc, va, vb});
+        if (arr.enabled) {
+            va = VertexAttrib();
+            va.enabled = true;
+            va.size = arr.size;
+            va.type = arr.type;
+            va.normalized = idx == CA_COLOR || idx == CA_SECONDARY || (idx == CA_NORMAL && arr.type != GL_FLOAT);
+            va.binding = loc;
+            vb.stride = arr.stride ? arr.stride : vertexElementBytes(arr.type, arr.size);
+            vb.divisor = 0;
+            vb.buffer = arr.buffer;
+            vb.offset = arr.buffer ? (GLintptr)arr.pointer : 0;
+            if (!arr.buffer) va.clientPointer = arr.pointer;
+            continue;
         }
+        if (idx != CA_VERTEX) va.enabled = false;
         memcpy(ctx->currentAttrib[loc], cs->current[idx], 16);
     }
+}
+
+// After a draw: gives the application its attributes back.
+void mglCompatFinishDraw(Context* ctx) {
+    CompatState* cs = ctx->compat;
+    if (!cs || cs->overridden.empty()) return;
+    for (auto o = cs->overridden.rbegin(); o != cs->overridden.rend(); ++o) {  // an indirect draw resolved on the CPU prepares twice
+        ctx->vao->attribs[o->location] = o->attrib;
+        ctx->vao->bindings[o->location] = o->binding;
+    }
+    cs->overridden.clear();
 }
 
 ArbProgram* mglArbProgram(Context* ctx, bool vertex);  // api_arb_program.mm
 
 // Copies `count` vec4s into uniform array `name` of p (when the program has it).
-static void writeArray(CompatState* cs, ProgramObj* p, const char* name, const float (*v)[4], int count) {
-    int idx = findUniform(cs, p, name);
+static void writeArray(ProgramObj* p, const char* name, const float (*v)[4], int count) {
+    int idx = findUniform(p, name);
     if (idx < 0 || count <= 0) return;
     const glsl::Uniform& u = p->refl.uniforms[idx];
     if (u.offset < 0) return;
@@ -2230,14 +2260,13 @@ static ProgramObj* arbDrawProgram(Context* ctx, CompatState* cs, ArbProgram* avp
     }
     feedUniforms(ctx, cs, p);
     if (avp) {
-        writeArray(cs, p, "mgl_vpEnv", ctx->arbVPEnv, avp->tr.envUsed);
-        writeArray(cs, p, "mgl_vpLocal", avp->local, avp->tr.localUsed);
+        writeArray(p, "mgl_vpEnv", ctx->arbVPEnv, avp->tr.envUsed);
+        writeArray(p, "mgl_vpLocal", avp->local, avp->tr.localUsed);
     }
     if (afp) {
-        writeArray(cs, p, "mgl_fpEnv", ctx->arbFPEnv, afp->tr.envUsed);
-        writeArray(cs, p, "mgl_fpLocal", afp->local, afp->tr.localUsed);
+        writeArray(p, "mgl_fpEnv", ctx->arbFPEnv, afp->tr.envUsed);
+        writeArray(p, "mgl_fpLocal", afp->local, afp->tr.localUsed);
     }
-    p->uniformVersion++;
     return p;
 }
 
@@ -2279,51 +2308,30 @@ ProgramObj* mglCompatPrepareDraw(Context* ctx, ProgramObj* prog) {
 // ---------------------------------------------------------------------------
 static void drawImmediate(Context* ctx, GLenum mode, const std::vector<ImmVertex>& verts) {
     CompatState* cs = compat(ctx);
-    // Temporarily route all compat arrays to the immediate buffer.
-    ClientArray saved[CA_COUNT];
-    for (int i = 0; i < CA_COUNT; i++) saved[i] = cs->arrays[i];
-    Ref<Buffer> savedArrayBuffer = ctx->arrayBuffer;
+    if (!cs->immVao) cs->immVao = new VertexArray();
+    VertexArray* vao = cs->immVao.get();
     Ref<VertexArray> savedVao = ctx->vao;
-    ctx->vao = ctx->defaultVao;
-    ctx->arrayBuffer = nullptr;
+    ctx->vao = vao;
+    ClientArray* arrays = clientArrays(ctx);
     for (int i = 0; i < CA_COUNT; i++) {
-        ClientArray& a = cs->arrays[i];
+        ClientArray& a = arrays[i];
         a.enabled = true;
         a.size = i == CA_NORMAL ? 3 : i == CA_FOG || i == CA_POINTSIZE ? 1 : 4;
-        a.type = GL_FLOAT;
         a.stride = sizeof(ImmVertex);
         a.pointer = verts[0].v[i];
-        a.buffer = nullptr;
     }
-    // Generic attributes given per vertex: arrays of the default vertex array object for this draw.
-    VertexArray* vao = ctx->defaultVao.get();
-    VertexAttrib savedAttr[kMaxVertexAttribs];
-    VertexBinding savedBind[kMaxVertexAttribs];
+    // generic attributes given per vertex
     for (int i = 0; i < kMaxVertexAttribs; i++) {
-        if (!(cs->immGeneric & (1u << i))) continue;
-        savedAttr[i] = vao->attribs[i];
-        savedBind[i] = vao->bindings[i];
         VertexAttrib& va = vao->attribs[i];
         va = VertexAttrib();
-        va.enabled = true;
+        va.enabled = cs->immGeneric & (1u << i);
         va.binding = i;
         va.clientPointer = i == 0 ? verts[0].v[CA_VERTEX] : verts[0].g[i];
         vao->bindings[i] = VertexBinding();
         vao->bindings[i].stride = sizeof(ImmVertex);
     }
-    if (cs->immGeneric) vao->version++;
     extern void mglDrawArraysInternal(Context*, GLenum, GLint, GLsizei);
     mglDrawArraysInternal(ctx, mode, 0, (GLsizei)verts.size());
-    if (cs->immGeneric) {
-        for (int i = 0; i < kMaxVertexAttribs; i++)
-            if (cs->immGeneric & (1u << i)) {
-                vao->attribs[i] = savedAttr[i];
-                vao->bindings[i] = savedBind[i];
-            }
-        vao->version++;
-    }
-    for (int i = 0; i < CA_COUNT; i++) cs->arrays[i] = saved[i];
-    ctx->arrayBuffer = savedArrayBuffer;
     ctx->vao = savedVao;
 }
 
@@ -2331,15 +2339,15 @@ static void drawImmediate(Context* ctx, GLenum mode, const std::vector<ImmVertex
 bool mglCompatGetPointer(Context* ctx, GLenum pname, void** out) {
     CompatState* cs = compat(ctx);
     switch (pname) {
-    case GL_VERTEX_ARRAY_POINTER: *out = (void*)cs->arrays[CA_VERTEX].pointer; return true;
-    case GL_NORMAL_ARRAY_POINTER: *out = (void*)cs->arrays[CA_NORMAL].pointer; return true;
-    case GL_COLOR_ARRAY_POINTER: *out = (void*)cs->arrays[CA_COLOR].pointer; return true;
-    case GL_SECONDARY_COLOR_ARRAY_POINTER: *out = (void*)cs->arrays[CA_SECONDARY].pointer; return true;
-    case GL_FOG_COORD_ARRAY_POINTER: *out = (void*)cs->arrays[CA_FOG].pointer; return true;
-    case GL_TEXTURE_COORD_ARRAY_POINTER: *out = (void*)cs->arrays[CA_TEX0 + std::min<int>(cs->clientActiveTexture, 7)].pointer; return true;
+    case GL_VERTEX_ARRAY_POINTER: *out = (void*)clientArrays(ctx)[CA_VERTEX].pointer; return true;
+    case GL_NORMAL_ARRAY_POINTER: *out = (void*)clientArrays(ctx)[CA_NORMAL].pointer; return true;
+    case GL_COLOR_ARRAY_POINTER: *out = (void*)clientArrays(ctx)[CA_COLOR].pointer; return true;
+    case GL_SECONDARY_COLOR_ARRAY_POINTER: *out = (void*)clientArrays(ctx)[CA_SECONDARY].pointer; return true;
+    case GL_FOG_COORD_ARRAY_POINTER: *out = (void*)clientArrays(ctx)[CA_FOG].pointer; return true;
+    case GL_TEXTURE_COORD_ARRAY_POINTER: *out = (void*)clientArrays(ctx)[CA_TEX0 + std::min<int>(cs->clientActiveTexture, 7)].pointer; return true;
     case GL_ELEMENT_ARRAY_POINTER_APPLE: *out = (void*)cs->elementArrayPointer; return true;
     case GL_VERTEX_ARRAY_RANGE_POINTER_APPLE: *out = (void*)cs->varPointer; return true;
-    case GL_POINT_SIZE_ARRAY_POINTER_APPLE: *out = (void*)cs->arrays[CA_POINTSIZE].pointer; return true;
+    case GL_POINT_SIZE_ARRAY_POINTER_APPLE: *out = (void*)clientArrays(ctx)[CA_POINTSIZE].pointer; return true;
     default: return false;
     }
 }
@@ -3095,10 +3103,25 @@ static float halfBits(uint16_t h) {
 }
 
 // Reads `size` components of `type` at p (GL_BGRA size: four, blue first); normalized integers map to [0,1] / [-1,1].
-static void readElement(const uint8_t* p, GLint size, GLenum type, bool normalized, float* out) {
+void mgl::readVertexElement(const uint8_t* p, GLint size, GLenum type, bool normalized, float out[4]) {
     int n = size == GL_BGRA ? 4 : size;
     out[0] = out[1] = out[2] = 0;
     out[3] = 1;
+    if (type == GL_INT_2_10_10_10_REV || type == GL_UNSIGNED_INT_2_10_10_10_REV) {
+        uint32_t w;
+        memcpy(&w, p, 4);
+        for (int k = 0; k < 4; k++) {
+            int bits = k < 3 ? 10 : 2, shift = 10 * k;
+            if (type == GL_UNSIGNED_INT_2_10_10_10_REV) {
+                uint32_t v = (w >> shift) & ((1u << bits) - 1);
+                out[k] = normalized ? v / (float)((1u << bits) - 1) : (float)v;
+            } else {
+                int32_t v = (int32_t)(w << (32 - bits - shift)) >> (32 - bits);
+                out[k] = normalized ? std::max(-1.0f, v / (float)((1 << (bits - 1)) - 1)) : (float)v;
+            }
+        }
+        n = 0;
+    }
     for (int k = 0; k < n; k++) {
         float v = 0;
         switch (type) {
@@ -3111,6 +3134,7 @@ static void readElement(const uint8_t* p, GLint size, GLenum type, bool normaliz
         case GL_FLOAT: memcpy(&v, p + 4 * k, 4); break;
         case GL_DOUBLE: { double x; memcpy(&x, p + 8 * k, 8); v = (float)x; break; }
         case GL_HALF_FLOAT: { uint16_t x; memcpy(&x, p + 2 * k, 2); v = halfBits(x); break; }
+        case GL_FIXED: { int32_t x; memcpy(&x, p + 4 * k, 4); v = x / 65536.0f; break; }
         default: break;
         }
         out[k] = v;
@@ -3118,20 +3142,10 @@ static void readElement(const uint8_t* p, GLint size, GLenum type, bool normaliz
     if (size == GL_BGRA) std::swap(out[0], out[2]);
 }
 
-static int typeBytes(GLenum type) {
-    switch (type) {
-    case GL_BYTE: case GL_UNSIGNED_BYTE: return 1;
-    case GL_SHORT: case GL_UNSIGNED_SHORT: case GL_HALF_FLOAT: return 2;
-    case GL_DOUBLE: return 8;
-    default: return 4;
-    }
-}
-
 static const uint8_t* clientElement(const ClientArray& a, GLint i) {
     const uint8_t* base = a.buffer ? (a.buffer->cpu ? a.buffer->cpu + (uintptr_t)a.pointer : nullptr) : (const uint8_t*)a.pointer;
     if (!base) return nullptr;
-    int comps = a.size == GL_BGRA ? 4 : a.size;
-    size_t stride = a.stride ? (size_t)a.stride : (size_t)comps * typeBytes(a.type);
+    size_t stride = a.stride ? (size_t)a.stride : (size_t)vertexElementBytes(a.type, a.size);
     return base + (size_t)i * stride;
 }
 
@@ -3139,13 +3153,13 @@ static void arrayElement(Context* ctx, GLint i) {
     CompatState* cs = compat(ctx);
     for (int a = CA_COUNT - 1; a >= 0; a--) {  // the vertex last: it emits
         if (a == CA_VERTEX) continue;
-        const ClientArray& arr = cs->arrays[a];
+        const ClientArray& arr = clientArrays(ctx)[a];
         if (!arr.enabled) continue;
         const uint8_t* p = clientElement(arr, i);
         if (!p) continue;
         bool norm = a == CA_COLOR || a == CA_SECONDARY || (a == CA_NORMAL && arr.type != GL_FLOAT && arr.type != GL_DOUBLE);
         float v[4];
-        readElement(p, arr.size, arr.type, norm, v);
+        readVertexElement(p, arr.size, arr.type, norm, v);
         if (a == CA_NORMAL) v[3] = 1;
         memcpy(cs->current[a], v, 16);
     }
@@ -3159,16 +3173,15 @@ static void arrayElement(Context* ctx, GLint i) {
                               : vb.buffer && vb.buffer->cpu ? vb.buffer->cpu + vb.offset + va.relativeOffset
                                                             : nullptr;
         if (!base) continue;
-        int comps = va.size == GL_BGRA ? 4 : va.size;
-        size_t stride = vb.stride ? (size_t)vb.stride : (size_t)comps * typeBytes(va.type);
+        size_t stride = vb.stride ? (size_t)vb.stride : (size_t)vertexElementBytes(va.type, va.size);
         float v[4];
-        readElement(base + (size_t)i * stride, va.size, va.type, va.normalized, v);
+        readVertexElement(base + (size_t)i * stride, va.size, va.type, va.normalized, v);
         glVertexAttrib4f((GLuint)g, v[0], v[1], v[2], v[3]);
     }
-    if (cs->arrays[CA_VERTEX].enabled) {
-        if (const uint8_t* p = clientElement(cs->arrays[CA_VERTEX], i)) {
+    if (clientArrays(ctx)[CA_VERTEX].enabled) {
+        if (const uint8_t* p = clientElement(clientArrays(ctx)[CA_VERTEX], i)) {
             float v[4];
-            readElement(p, cs->arrays[CA_VERTEX].size, cs->arrays[CA_VERTEX].type, false, v);
+            readVertexElement(p, clientArrays(ctx)[CA_VERTEX].size, clientArrays(ctx)[CA_VERTEX].type, false, v);
             emitVertex(ctx, v[0], v[1], v[2], v[3]);
         }
     }
@@ -3186,12 +3199,12 @@ API void APIENTRY glArrayElement(GLint i) {
         };
         std::vector<Value> vals;
         for (int a = 0; a < CA_COUNT; a++) {
-            const ClientArray& arr = cs->arrays[a];
+            const ClientArray& arr = clientArrays(ctx)[a];
             const uint8_t* p = arr.enabled ? clientElement(arr, i) : nullptr;
             if (!p) continue;
             Value val{a, {}};
             bool norm = a == CA_COLOR || a == CA_SECONDARY || (a == CA_NORMAL && arr.type != GL_FLOAT && arr.type != GL_DOUBLE);
-            readElement(p, arr.size, arr.type, norm, val.v);
+            readVertexElement(p, arr.size, arr.type, norm, val.v);
             vals.push_back(val);
         }
         cs->listBuf.push_back([vals]() {

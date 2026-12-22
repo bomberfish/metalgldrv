@@ -1273,3 +1273,105 @@ TEST(compat_ext_texture_env_combine) {
     glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
     CHECK_GL();
 }
+
+// Fixed-function arrays are vertex array object state (GL_APPLE_vertex_array_object, compatibility profile).
+TEST(fixed_function_arrays_in_vertex_array_object) {
+    if (getenv("MGLTEST_CORE")) return;
+    const float pos[6] = {-1, -1, 3, -1, -1, 3};
+    const double posd[6] = {-1, -1, 3, -1, -1, 3};
+    GLuint vao, vbo;
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof pos, pos, GL_STATIC_DRAW);
+    glVertexPointer(2, GL_FLOAT, 0, nullptr);
+    glEnableClientState(GL_VERTEX_ARRAY);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glBindVertexArray(0);
+    CHECK(!glIsEnabled(GL_VERTEX_ARRAY));
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glColor3f(0, 1, 0);
+    glBindVertexArray(vao);
+    CHECK(glIsEnabled(GL_VERTEX_ARRAY));
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    CHECK_PIXEL(30, 30, 0, 255, 0, 255);
+    GLint on = 1;
+    glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &on);
+    CHECK_EQ(on, 0);  // the draw's use of attribute 0 doesn't show
+    glBindVertexArray(0);
+    // GL_DOUBLE coordinates
+    glClear(GL_COLOR_BUFFER_BIT);
+    glVertexPointer(2, GL_DOUBLE, 0, posd);
+    glEnableClientState(GL_VERTEX_ARRAY);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    CHECK_PIXEL(30, 30, 0, 255, 0, 255);
+    glDisableClientState(GL_VERTEX_ARRAY);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    CHECK_GL();
+}
+
+// Fixed-function draws leave the application's generic attribute arrays alone.
+TEST(fixed_function_keeps_generic_attributes) {
+    if (getenv("MGLTEST_CORE")) return;
+    const float pos[6] = {-1, -1, 3, -1, -1, 3};
+    const float col[12] = {0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1};
+    GLuint p = compileProgram("#version 330\nlayout(location=0) in vec2 a; layout(location=2) in vec4 c; out vec4 v;"
+                              "void main() { v = c; gl_Position = vec4(a, 0, 1); }",
+                              "#version 330\nin vec4 v; out vec4 c; void main() { c = v; }");
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, pos);
+    glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, 0, col);
+    glEnableVertexAttribArray(0);
+    glEnableVertexAttribArray(2);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glColor3f(1, 0, 0);
+    glBegin(GL_TRIANGLES);
+    glVertex2f(-1, -1);
+    glVertex2f(3, -1);
+    glVertex2f(-1, 3);
+    glEnd();
+    CHECK_PIXEL(30, 30, 255, 0, 0, 255);
+    glUseProgram(p);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    CHECK_PIXEL(30, 30, 0, 255, 0, 255);
+    void* ptr = nullptr;
+    glGetVertexAttribPointerv(2, GL_VERTEX_ATTRIB_ARRAY_POINTER, &ptr);
+    CHECK(ptr == (void*)col);
+    glDisableVertexAttribArray(0);
+    glDisableVertexAttribArray(2);
+    glUseProgram(0);
+    glDeleteProgram(p);
+    CHECK_GL();
+}
+
+// gl_* uniforms of a program created where a deleted one was.
+TEST(builtin_uniforms_of_recreated_programs) {
+    if (getenv("MGLTEST_CORE")) return;
+    const char* fs = "#version 120\nvarying vec4 v; void main() { gl_FragColor = v; }";
+    glFogf(GL_FOG_DENSITY, 0.5f);
+    glLoadIdentity();
+    int bad = 0;
+    for (int i = 0; i < 40; i++) {
+        GLuint p = compileProgram(i & 1 ? "#version 120\nvarying vec4 v; void main() { v = vec4(0, gl_Fog.density * 2.0, 0, 1); gl_Position = gl_Vertex; }"
+                                        : "#version 120\nvarying vec4 v; void main() { v = vec4(0, 1, 0, 1); gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex; }",
+                                  fs);
+        glClearColor(0, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glUseProgram(p);
+        glBegin(GL_TRIANGLES);
+        glVertex2f(-1, -1);
+        glVertex2f(3, -1);
+        glVertex2f(-1, 3);
+        glEnd();
+        uint8_t px[4];
+        readPixel(30, 30, px);
+        if (px[0] || px[1] != 255) bad++;
+        glUseProgram(0);
+        glDeleteProgram(p);
+    }
+    CHECK_EQ(bad, 0);
+    CHECK_GL();
+}

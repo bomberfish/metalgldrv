@@ -254,7 +254,6 @@ void Context::unbindDeletedBuffer(Buffer* b) {
         if (vao->elementBuffer.get() == b) vao->elementBuffer = nullptr;
         for (auto& bd : vao->bindings)
             if (bd.buffer.get() == b) bd.buffer = nullptr;
-        vao->version++;
     }
     if (xfb && !xfb->active)
         for (auto& bb : xfb->buffers)

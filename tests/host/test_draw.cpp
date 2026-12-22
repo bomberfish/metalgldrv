@@ -802,6 +802,89 @@ TEST(stencil_reference_clamped) {
     CHECK_GL();
 }
 
+// The last vertex of a client-side array may end right at the end of the application's memory.
+TEST(client_array_end_of_memory) {
+    if (getenv("MGLTEST_CORE")) return;  // client arrays: compatibility profile
+    size_t page = (size_t)getpagesize();
+    uint8_t* mem = (uint8_t*)mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    mprotect(mem + page, page, PROT_NONE);
+    GLuint p = compileProgram("#version 330\nlayout(location=0) in vec2 p; void main() { gl_Position = vec4(p, 0, 1); }",
+                              "#version 330\nout vec4 c; void main() { c = vec4(0, 1, 0, 1); }");
+    glUseProgram(p);
+    glEnableVertexAttribArray(0);
+    const float pos[3][2] = {{-1, -1}, {3, -1}, {-1, 3}};
+    for (int stride : {32, 30}) {  // 30: repacked (Metal needs aligned strides)
+        uint8_t* base = mem + page - (2 * stride + 8);
+        for (int i = 0; i < 3; i++) memcpy(base + i * stride, pos[i], 8);
+        glClearColor(0, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, stride, base);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        CHECK_PIXEL(30, 30, 0, 255, 0, 255);
+    }
+    glDisableVertexAttribArray(0);
+    glDeleteProgram(p);
+    munmap(mem, 2 * page);
+    CHECK_GL();
+}
+
+// GL_DOUBLE and GL_FIXED arrays of float attributes (glVertexAttribPointer, not the L variant).
+TEST(vertex_formats_double_fixed) {
+    GLuint p = compileProgram(kVS, kFS);
+    glUseProgram(p);
+    GLuint vao, vbo[2];
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(2, vbo);
+    const double pos[6] = {-1, -1, 3, -1, -1, 3};
+    const GLfixed col[12] = {0x8000, 0x10000, 0, 0x10000, 0x8000, 0x10000, 0, 0x10000, 0x8000, 0x10000, 0, 0x10000};
+    glBindBuffer(GL_ARRAY_BUFFER, vbo[0]);
+    glBufferData(GL_ARRAY_BUFFER, sizeof pos, pos, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_DOUBLE, GL_FALSE, 0, nullptr);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo[1]);
+    glBufferData(GL_ARRAY_BUFFER, sizeof col, col, GL_STATIC_DRAW);
+    glVertexAttribPointer(1, 4, GL_FIXED, GL_FALSE, 0, nullptr);
+    glEnableVertexAttribArray(0);
+    glEnableVertexAttribArray(1);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    CHECK_PIXEL(30, 30, 128, 255, 0, 255);
+    glDeleteBuffers(2, vbo);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(p);
+    CHECK_GL();
+}
+
+// GL_BGRA with the packed 2_10_10_10 types swaps red and blue as well.
+TEST(vertex_format_packed_bgra) {
+    GLuint p = compileProgram(kVS, kFS);
+    glUseProgram(p);
+    GLuint vao, vbo[2];
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(2, vbo);
+    const float pos[6] = {-1, -1, 3, -1, -1, 3};
+    const uint32_t v = 3u << 30 | 1023u;  // x = 1, w = 1: blue
+    const uint32_t col[3] = {v, v, v};
+    glBindBuffer(GL_ARRAY_BUFFER, vbo[0]);
+    glBufferData(GL_ARRAY_BUFFER, sizeof pos, pos, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo[1]);
+    glBufferData(GL_ARRAY_BUFFER, sizeof col, col, GL_STATIC_DRAW);
+    glVertexAttribPointer(1, GL_BGRA, GL_UNSIGNED_INT_2_10_10_10_REV, GL_TRUE, 0, nullptr);
+    glEnableVertexAttribArray(0);
+    glEnableVertexAttribArray(1);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    CHECK_PIXEL(30, 30, 0, 0, 255, 255);
+    glDeleteBuffers(2, vbo);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(p);
+    CHECK_GL();
+}
+
 // Flat shading reorders indices (GL's provoking vertex is the last one) and caches the result: draws that differ
 // only in base vertex, in the kind of primitive restart or in the buffer object must not share an entry.
 TEST(flat_shading_index_cache_key) {

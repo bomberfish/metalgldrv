@@ -398,6 +398,30 @@ struct VertexBinding {
     GLuint divisor = 0;
 };
 
+// Bytes one element of a vertex array takes.
+inline int vertexElementBytes(GLenum type, GLint size) {
+    int n = size == GL_BGRA ? 4 : size;
+    switch (type) {
+    case GL_BYTE: case GL_UNSIGNED_BYTE: return n;
+    case GL_SHORT: case GL_UNSIGNED_SHORT: case GL_HALF_FLOAT: return 2 * n;
+    case GL_DOUBLE: return 8 * n;
+    case GL_INT_2_10_10_10_REV: case GL_UNSIGNED_INT_2_10_10_10_REV: case GL_UNSIGNED_INT_10F_11F_11F_REV: return 4;
+    default: return 4 * n;
+    }
+}
+// Reads an element as floats, normalized as GL does (compat.mm). Missing components are 0, 0, 0, 1.
+void readVertexElement(const uint8_t* p, GLint size, GLenum type, bool normalized, float out[4]);
+
+// A fixed-function array (glVertexPointer, glEnableClientState, ...).
+struct ClientArray {
+    bool enabled = false;
+    GLint size = 4;
+    GLenum type = GL_FLOAT;
+    GLsizei stride = 0;
+    const void* pointer = nullptr;
+    Ref<Buffer> buffer;
+};
+
 enum { kMaxVertexAttribs = 16, kMaxVertexBindings = 16 };
 
 class VertexArray : public Object {
@@ -405,7 +429,7 @@ public:
     VertexAttrib attribs[kMaxVertexAttribs];
     VertexBinding bindings[kMaxVertexBindings];
     Ref<Buffer> elementBuffer;
-    uint32_t version = 1;
+    std::unique_ptr<ClientArray[]> clientArrays;  // the fixed-function arrays (compat.mm), allocated on first use
 };
 
 // ---------------------------------------------------------------------------
@@ -460,7 +484,13 @@ public:
 
     // default uniform block storage (MSL layout as reported by reflection)
     std::vector<uint8_t> uniformData;
-    uint32_t uniformVersion = 1;
+    // The gl_* uniforms (compat.mm): index by name, and which kinds there are, for linkGeneration `of`.
+    struct CompatUniforms {
+        uint32_t of = ~0u;
+        std::unordered_map<std::string, int> index;
+        uint32_t kinds = 0;
+        uint8_t lights = 0;  // gl_LightSource / gl_*LightProduct elements used
+    } compatUniforms;
     // location -> (uniform index, array element)
     struct Loc { int uniform; int element; };
     std::vector<Loc> locations;

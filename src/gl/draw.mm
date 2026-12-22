@@ -19,6 +19,7 @@ GLenum framebufferStatus(Context* ctx, Framebuffer* fb);
 const char* framebufferIncompleteReason(Context* ctx, Framebuffer* fb);
 bool mglCheckDrawConditional(Context* ctx);
 ProgramObj* mglCompatPrepareDraw(Context* ctx, ProgramObj* prog);  // compat.mm (fixed-function emulation + gl_* uniforms)
+void mglCompatFinishDraw(Context* ctx);
 bool mglXfbPrepareDraw(Context* ctx, GLenum mode, uint64_t vertices);  // api_xfb.mm
 void mglQueryNotifyDraw(Context* ctx, GLenum mode, uint64_t vertices, uint64_t instances);  // api_query.mm
 void mglQueryAddPrimitives(Context* ctx, int stream, uint64_t generated, uint64_t written, bool xfbActive, bool overflow);  // api_query.mm
@@ -793,18 +794,30 @@ namespace mgl { void debugCaptureBeforeDraw(Context* ctx, ProgramObj* prog); }  
 // Buffer-backed vertex layouts Metal's fetch can't express (attribute offsets or strides
 // not 4-byte aligned) are pulled by the vertex shader itself (VariantKey::manualFetch).
 // Client arrays still go through the CPU repack path.
+// Whether Metal's vertex fetch can't read a float attribute's format: doubles, fixed point, normalized 32-bit integers,
+// and the packed types unless normalized RGBA.
+static bool needsConversion(const VertexAttrib& va) {
+    if (va.integer || va.isLong) return false;
+    switch (va.type) {
+    case GL_DOUBLE: case GL_FIXED: return true;
+    case GL_INT: case GL_UNSIGNED_INT: return va.normalized;
+    case GL_INT_2_10_10_10_REV: case GL_UNSIGNED_INT_2_10_10_10_REV: return !va.normalized || va.size == GL_BGRA;
+    default: return false;
+    }
+}
+
 static bool wantManualFetch(Context* ctx) {
     VertexArray* vao = ctx->vao.get();
     if (!vao) return false;
-    bool unaligned = false;
+    bool manual = false;
     for (int l = 0; l < kMaxVertexAttribs; l++) {
         const VertexAttrib& va = vao->attribs[l];
         if (!va.enabled) continue;
         if (va.clientPointer) return false;
         const VertexBinding& vb = vao->bindings[va.binding];
-        if ((vb.stride & 3) || (vb.offset & 3) || (va.relativeOffset & 3)) unaligned = true;
+        if ((vb.stride & 3) || (vb.offset & 3) || (va.relativeOffset & 3) || needsConversion(va)) manual = true;
     }
-    return unaligned;
+    return manual;
 }
 
 // refl.attributes' shapes and the locations holding a dvec3 / dvec4 (computed once per linked program)
@@ -908,7 +921,9 @@ static bool setupVertexInput(Context* ctx, ProgramObj* prog, RenderPipelineKey& 
     }
     bool needCurrent = false;
     uint32_t bindingUsed = 0;
-    uint32_t clientBindings = 0, unalignedBindings = 0;  // bindings with a client-side array / an attribute offset not 4-aligned
+    uint32_t clientBindings = 0;    // bindings with a client-side array
+    uint32_t repackBindings = 0;    // bindings with an attribute offset that isn't 4-aligned, or an attribute in convertAttribs
+    uint32_t convertAttribs = 0;    // converted to floats on the CPU (client-side arrays; buffers use manual fetch)
     const ProgramObj::AttribShapes& as = attribShapes(prog);
     const uint32_t wideMask = as.wideMask;
     for (size_t ai = 0; ai < prog->refl.attributes.size(); ai++) {
@@ -949,12 +964,12 @@ static bool setupVertexInput(Context* ctx, ProgramObj* prog, RenderPipelineKey& 
                         ak2.offset = va->relativeOffset + 16;
                     }
                 }
-                if (va->type == GL_FIXED || (va->type == GL_DOUBLE && !va->isLong)) {
-                    static bool warned = false;
-                    if (!warned) MGL_WARN("GL_FIXED / non-L GL_DOUBLE vertex attributes not supported yet");
-                    warned = true;
-                    enabled = false;
-                } else if (f == MTLVertexFormatInvalid) {
+                if (needsConversion(*va) && ts.base == BaseType::Float) {
+                    f = vertexFormatFor(GL_FLOAT, va->size == GL_BGRA ? 4 : va->size, false, false);
+                    convertAttribs |= 1u << loc;
+                    repackBindings |= 1u << va->binding;
+                }
+                if (f == MTLVertexFormatInvalid || (va->type == GL_DOUBLE && !va->isLong && ts.base != BaseType::Float)) {
                     enabled = false;
                 } else {
                     ak.format = (uint8_t)f;
@@ -962,7 +977,7 @@ static bool setupVertexInput(Context* ctx, ProgramObj* prog, RenderPipelineKey& 
                     ak.offset = va->relativeOffset;
                     bindingUsed |= 1u << va->binding;
                     if (va->clientPointer) clientBindings |= 1u << va->binding;
-                    if (ak.offset & 3) unalignedBindings |= 1u << va->binding;
+                    if (ak.offset & 3) repackBindings |= 1u << va->binding;
                 }
             }
             if (!enabled) {
@@ -1000,44 +1015,50 @@ static bool setupVertexInput(Context* ctx, ProgramObj* prog, RenderPipelineKey& 
         if (clientBindings & (1u << b))
             for (int l = 0; l < kMaxVertexAttribs; l++)
                 if (vao->attribs[l].enabled && vao->attribs[l].binding == (GLuint)b && vao->attribs[l].clientPointer) clientAttr = &vao->attribs[l];
-        if (clientAttr && !(vb.buffer && vb.buffer->mtl)) {
-            uint32_t lo = vb.divisor ? 0 : minIndex;
-            uint32_t hi = vb.divisor ? (uint32_t)((d.instances + vb.divisor - 1) / vb.divisor + d.baseInstance) : maxIndex + 1;
-            size_t bytes = (size_t)(hi - lo) * stride + 64;
-            UploadAlloc u = ctx->upload(bytes, 16);
-            memcpy(u.cpu, (const uint8_t*)clientAttr->clientPointer + (size_t)lo * stride, (size_t)(hi - lo) * stride);
-            addr = u.gpu - (uint64_t)lo * stride;  // vertex index lo maps to the start of the upload
-            if (lo) vin.classicOk = false;
-            // relative offsets were computed against pointer==binding offset, which is 0 for client arrays
+        const bool client = clientAttr && !(vb.buffer && vb.buffer->mtl);
+        const uint32_t lo = vb.divisor ? 0 : minIndex;
+        const uint32_t hi = vb.divisor ? (uint32_t)((d.instances + vb.divisor - 1) / vb.divisor + d.baseInstance) : maxIndex + 1;
+        bool repack = (stride & 3) || (repackBindings & (1u << b));
+        if (client) {
+            if (!repack && hi > lo) {
+                // The last vertex ends with its attributes, not a stride later: the application's memory may end there.
+                size_t end = 0;
+                for (int l = 0; l < kMaxVertexAttribs; l++) {
+                    const VertexAttrib& va = vao->attribs[l];
+                    if (va.enabled && va.binding == (GLuint)b) end = std::max<size_t>(end, va.relativeOffset + vertexElementBytes(va.type, va.size));
+                }
+                size_t bytes = (size_t)(hi - lo - 1) * stride + end;
+                UploadAlloc u = ctx->upload(bytes + 64, 16);
+                memcpy(u.cpu, (const uint8_t*)clientAttr->clientPointer + (size_t)lo * stride, bytes);
+                addr = u.gpu - (uint64_t)lo * stride;  // vertex index lo maps to the start of the upload
+                if (lo) vin.classicOk = false;
+            }
         } else if (vb.buffer && vb.buffer->mtl) {
             addr = vb.buffer->gpuAddress() + vb.offset;
             buffer = vb.buffer->mtl;
             bufferOffset = (NSUInteger)vb.offset;
             vb.buffer->lastUse = serial;
+            repack |= (addr & 3) != 0;
         }
-        bool unaligned = (stride & 3) || (addr & 3) || (unalignedBindings & (1u << b));
-        if (unaligned) {
-            // Metal needs 4-byte aligned strides/offsets: repack the used vertex range into
-            // an aligned interleaved layout (each attribute at a 4-byte aligned offset).
+        if (repack) {
+            // Metal needs 4-byte aligned strides/offsets, and reads fewer formats than GL (needsConversion): repack the
+            // used vertex range into an aligned interleaved layout (each attribute at a 4-byte aligned offset).
             const uint8_t* src = nullptr;
-            if (clientAttr && !(vb.buffer && vb.buffer->mtl)) src = (const uint8_t*)clientAttr->clientPointer;
+            if (client) src = (const uint8_t*)clientAttr->clientPointer;
             else if (vb.buffer && vb.buffer->cpu) {
                 if (vb.buffer->lastGpuWrite && !ctx->dev->isComplete(vb.buffer->lastGpuWrite)) ctx->waitForResource(vb.buffer->lastGpuWrite);
                 src = vb.buffer->cpu + vb.offset;
             }
-            uint32_t lo = vb.divisor ? 0 : minIndex;
-            uint32_t hi = vb.divisor ? (uint32_t)((d.instances + vb.divisor - 1) / vb.divisor + d.baseInstance) : maxIndex + 1;
-            struct Rep { int loc; uint32_t srcOff, size, dstOff; };
+            struct Rep { const VertexAttrib* convert; uint32_t srcOff, size, dstOff; };
             std::vector<Rep> reps;
             uint32_t newStride = 0;
             for (int l = 0; l < kMaxVertexAttribs; l++) {
                 VertexAttribKey& ak = key.attribs[l];
                 if (!ak.format || ak.bufferIndex != glsl::kBufVertex0 + b) continue;
                 const VertexAttrib& va = vao->attribs[l];
-                int comps = va.size == GL_BGRA ? 4 : va.size;
-                int cs = (va.type == GL_BYTE || va.type == GL_UNSIGNED_BYTE) ? 1 : (va.type == GL_SHORT || va.type == GL_UNSIGNED_SHORT || va.type == GL_HALF_FLOAT) ? 2 : va.type == GL_DOUBLE ? 8 : 4;
-                uint32_t size = (va.type == GL_INT_2_10_10_10_REV || va.type == GL_UNSIGNED_INT_2_10_10_10_REV || va.type == GL_UNSIGNED_INT_10F_11F_11F_REV) ? 4 : (uint32_t)(cs * comps);
-                reps.push_back({l, ak.offset, size, newStride});
+                const bool convert = convertAttribs & (1u << l);
+                uint32_t size = convert ? 4 * (va.size == GL_BGRA ? 4 : va.size) : (uint32_t)vertexElementBytes(va.type, va.size);
+                reps.push_back({convert ? &va : nullptr, ak.offset, size, newStride});
                 ak.offset = newStride;
                 newStride += (size + 3) & ~3u;
             }
@@ -1047,7 +1068,11 @@ static bool setupVertexInput(Context* ctx, ProgramObj* prog, RenderPipelineKey& 
                 for (size_t v = 0; v < n; v++) {
                     const uint8_t* sv = src + (size_t)(lo + v) * stride;
                     uint8_t* dv = u.cpu + v * newStride;
-                    for (auto& r : reps) memcpy(dv + r.dstOff, sv + r.srcOff, r.size);
+                    for (auto& r : reps) {
+                        float f[4];
+                        if (r.convert) readVertexElement(sv + r.srcOff, r.convert->size, r.convert->type, r.convert->normalized, f);
+                        memcpy(dv + r.dstOff, r.convert ? (const uint8_t*)f : sv + r.srcOff, r.size);
+                    }
                 }
                 addr = u.gpu - (uint64_t)lo * newStride;
                 buffer = nil;
@@ -3803,6 +3828,10 @@ static void executeDrawImpl(Context* ctx, const DrawParams& d, const DrawParams*
     MGL_STAT("draw");
     ProgramObj* prog = mglPipelineDrawProgram(ctx);
     // Compatibility profile: fixed-function emulation (prog == null) and gl_* state uniforms.
+    struct CompatDraw {
+        Context* c;
+        ~CompatDraw() { if (c) mglCompatFinishDraw(c); }
+    } compatDraw{ctx->coreProfile ? nullptr : ctx};
     if (!ctx->coreProfile && !(prog && prog->composite)) prog = mglCompatPrepareDraw(ctx, prog);
     if (!prog) return;
     if (!prog->program) return;  // last successfully linked executable

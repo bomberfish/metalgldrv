@@ -64,7 +64,6 @@ void setupLinkedProgram(ProgramObj* p) {
     p->storageBindings.clear();
     for (auto& b : r.storageBlocks) p->storageBindings.push_back(b.binding);
     p->variants.clear();
-    p->uniformVersion++;
 }
 }  // namespace mgl
 
@@ -1184,7 +1183,6 @@ static void setUniform(Context* ctx, ProgramObj* p, GLint location, GLsizei coun
             memcpy(dst, (const uint8_t*)data + (size_t)i * comps * elemSize, comps * elemSize);
         }
     }
-    p->uniformVersion++;
 }
 
 static ProgramObj* activeUniformProgram(Context* ctx) {
