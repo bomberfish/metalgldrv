@@ -518,7 +518,9 @@ static uint64_t buildArguments(Context* ctx, ProgramObj* prog, bool forCompute, 
             int binding = s.index < prog->storageBindings.size() ? prog->storageBindings[s.index] : 0;
             const IndexedBufferBinding& b = ctx->storageBuffers[binding];
             if (s.kind == glsl::SlotKind::BufferSize) {
-                v = b.buffer ? (b.size ? b.size : b.buffer->size - b.offset) : 0;
+                // the buffer may be smaller than the bound range by now (glBufferData)
+                GLsizeiptr left = b.buffer ? std::max<GLsizeiptr>(0, b.buffer->size - b.offset) : 0;
+                v = b.size ? std::min(b.size, left) : left;
             } else if (inert && b.buffer && b.buffer->mtl && s.index < r.storageBlocks.size() && (r.storageBlocks[s.index].stageMask & preRaster)) {
                 v = inertBufferCopy(ctx, b.buffer.get(), b.offset, b.size ? b.size : b.buffer->size - b.offset);
             } else if (b.buffer && b.buffer->mtl) {
@@ -555,7 +557,6 @@ static uint64_t buildArguments(Context* ctx, ProgramObj* prog, bool forCompute, 
             int unit = prog->samplerUnits[i];
             int ti = texTargetIndex(s.textureTarget);
             const glsl::Uniform& u = r.uniforms[s.index];
-            BaseType bt = BaseType::Float;
             GLenum ut = u.type;
             bool isInt = (ut >= GL_INT_SAMPLER_1D && ut <= GL_INT_SAMPLER_BUFFER) || ut == GL_INT_SAMPLER_2D_RECT ||
                          ut == GL_INT_SAMPLER_CUBE_MAP_ARRAY || ut == GL_INT_SAMPLER_2D_MULTISAMPLE || ut == GL_INT_SAMPLER_2D_MULTISAMPLE_ARRAY;
@@ -565,7 +566,6 @@ static uint64_t buildArguments(Context* ctx, ProgramObj* prog, bool forCompute, 
             bool isShadow = ut == GL_SAMPLER_1D_SHADOW || ut == GL_SAMPLER_2D_SHADOW || ut == GL_SAMPLER_1D_ARRAY_SHADOW ||
                             ut == GL_SAMPLER_2D_ARRAY_SHADOW || ut == GL_SAMPLER_CUBE_SHADOW || ut == GL_SAMPLER_2D_RECT_SHADOW ||
                             ut == GL_SAMPLER_CUBE_MAP_ARRAY_SHADOW;
-            (void)bt;
             // owned by the texture (its storage and views, its feedback snapshot) or the context (dummies)
             __unsafe_unretained id<MTLTexture> view = nil;
             Texture* t = (unit >= 0 && unit < kMaxTextureUnits && ti >= 0) ? ctx->textures[unit][ti].get() : nullptr;
@@ -621,9 +621,6 @@ static uint64_t buildArguments(Context* ctx, ProgramObj* prog, bool forCompute, 
             int unit = std::clamp(prog->samplerUnits[i], 0, kMaxTextureUnits - 1);
             int ti = texTargetIndex(s.textureTarget);
             Texture* t = ti >= 0 ? ctx->textures[unit][ti].get() : nullptr;
-            const glsl::Uniform& u = r.uniforms[s.index];
-            TypeShape ts = typeShape(u.type);
-            (void)ts;
             SamplerState st = t ? t->sampler : SamplerState();
             if (Sampler* so = ctx->samplers[unit].get()) st = so->state;
             bool isInt = t && t->storageFmt && (t->storageFmt->kind == FmtKind::UInt || t->storageFmt->kind == FmtKind::SInt);
