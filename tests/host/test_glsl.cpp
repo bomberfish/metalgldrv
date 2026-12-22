@@ -337,3 +337,52 @@ TEST(glsl_preprocessor_expressions) {
     r[0] = foo; r[1] = bar; r[2] = float(line);)");
     CHECK(r[0] == 1 && r[1] == 2 && r[2] == 15);
 }
+
+// Name and resource queries answer for the last link and the current bindings; so do the subroutines of the current program.
+TEST(program_queries_follow_relinks) {
+    auto source = [](const char* uniform, const char* functions) {
+        return "#version 430\nout vec4 c; uniform vec4 " + std::string(uniform) + "[3]; layout(std140) uniform B { vec4 b; };\n"
+               "subroutine vec4 S(); subroutine uniform S s;\n" + functions + "void main() { c = s() + 0.0 * (" + uniform + "[0] + " + uniform + "[2] + b); }";
+    };
+    std::string f1 = source("first", "subroutine(S) vec4 red() { return vec4(1, 0, 0, 1); }\n");
+    std::string f2 = source("second", "vec4 unused() { return vec4(0); }\nsubroutine(S) vec4 green() { return vec4(0, 1, 0, 1); }\n");
+    GLuint p = glCreateProgram(), vs = shader(GL_VERTEX_SHADER, kFullscreen), a = shader(GL_FRAGMENT_SHADER, f1.c_str()), b = shader(GL_FRAGMENT_SHADER, f2.c_str());
+    glAttachShader(p, vs);
+    glAttachShader(p, a);
+    glLinkProgram(p);
+    glUseProgram(p);
+    GLint l = glGetUniformLocation(p, "first");
+    CHECK(l >= 0);
+    CHECK_EQ(glGetUniformLocation(p, "first[0]"), l);
+    CHECK_EQ(glGetUniformLocation(p, "first[2]"), l + 2);
+    CHECK_EQ(glGetUniformLocation(p, "first[3]"), -1);
+    CHECK_EQ(glGetUniformLocation(p, "first["), -1);
+    CHECK_EQ(glGetUniformLocation(p, "b"), -1);
+    CHECK(glGetProgramResourceIndex(p, GL_UNIFORM, "first") != GL_INVALID_INDEX);
+    const GLenum prop = GL_BUFFER_BINDING;
+    GLint binding = -1;
+    for (GLuint want : {3u, 5u}) {
+        glUniformBlockBinding(p, 0, want);
+        glGetProgramResourceiv(p, GL_UNIFORM_BLOCK, 0, 1, &prop, 1, nullptr, &binding);
+        CHECK_EQ(binding, want);
+    }
+    glDetachShader(p, a);
+    glAttachShader(p, b);
+    glLinkProgram(p);
+    CHECK_EQ(glGetUniformLocation(p, "first"), -1);
+    CHECK(glGetUniformLocation(p, "second[1]") >= 0);
+    CHECK_EQ(glGetProgramResourceIndex(p, GL_UNIFORM, "first"), GL_INVALID_INDEX);
+    CHECK(glGetProgramResourceIndex(p, GL_UNIFORM, "second") != GL_INVALID_INDEX);
+    GLuint ub;
+    glGenBuffers(1, &ub);
+    glBindBufferBase(GL_UNIFORM_BUFFER, 0, ub);
+    glBufferData(GL_UNIFORM_BUFFER, 16, nullptr, GL_STATIC_DRAW);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    CHECK_PIXEL(10, 10, 0, 255, 0, 255);
+    glDeleteBuffers(1, &ub);
+    for (GLuint s : {vs, a, b}) glDeleteShader(s);
+    glUseProgram(0);
+    glDeleteProgram(p);
+    CHECK_GL();
+}

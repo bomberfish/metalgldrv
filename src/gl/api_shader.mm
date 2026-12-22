@@ -49,6 +49,14 @@ void setupLinkedProgram(ProgramObj* p) {
         if (u.blockIndex >= 0 || u.location < 0) continue;
         for (int e = 0; e < std::max(1, u.arraySize); e++) p->locations[u.location + e] = {(int)i, e};
     }
+    p->uniformNames.clear();
+    for (size_t i = 0; i < r.uniforms.size(); i++) {
+        const auto& u = r.uniforms[i];
+        if (u.blockIndex >= 0 || u.location < 0 || u.name.empty()) continue;
+        p->uniformNames.emplace(u.name, (int)i);
+        if (u.name.ends_with("[0]")) p->uniformNames.emplace(u.name.substr(0, u.name.size() - 3), (int)i);
+    }
+    p->resources.reset();
     p->samplerUnits.assign(r.slots.size(), 0);
     // Initial opaque bindings from layout(binding=)
     for (size_t s = 0; s < r.slots.size(); s++) {
@@ -164,6 +172,8 @@ API void APIENTRY glShaderSource(GLuint shader, GLsizei count, const GLchar* con
         }
     }
 }
+
+static void resetSubroutineSelection(Context* ctx, int st, ProgramObj* p);
 
 static glsl::CompileOptions compileOptions(Context* ctx) {
     glsl::CompileOptions opts;
@@ -383,7 +393,8 @@ API void APIENTRY glGetShaderPrecisionFormat(GLenum shadertype, GLenum precision
         *precision = 23;
         break;
     case GL_LOW_INT: case GL_MEDIUM_INT: case GL_HIGH_INT:
-        range[0] = range[1] = 31;
+        range[0] = 31;  // log2 of the magnitudes: -2^31 .. 2^31 - 1
+        range[1] = 30;
         *precision = 0;
         break;
     default: ctx->setError(GL_INVALID_ENUM);
@@ -447,7 +458,6 @@ API void APIENTRY glAttachShader(GLuint program, GLuint shader) {
     if (!p || !s) return;
     for (auto& a : p->attached) {
         if (a.get() == s) return ctx->setError(GL_INVALID_OPERATION, "already attached");
-        if (a->type == s->type && s->type != GL_NONE && false) return ctx->setError(GL_INVALID_OPERATION);
     }
     p->attached.push_back(s);
     s->attachCount++;
@@ -666,6 +676,8 @@ API void APIENTRY glLinkProgram(GLuint program) {
     p->program = r.program;
     p->refl = std::move(r.reflection);
     setupLinkedProgram(p);
+    if (ctx->program.get() == p)
+        for (int st = 0; st < (int)glsl::Stage::Count; st++) resetSubroutineSelection(ctx, st, p);
     // Compile the common variant now so the MSL compile cost lands at link time, not mid-frame.
     uint32_t sm = p->refl.stageMask;
     bool multiPass = sm & ((1u << (int)glsl::Stage::Geometry) | (1u << (int)glsl::Stage::TessEval));
@@ -913,23 +925,16 @@ static bool parseArrayName(const std::string& n, std::string& base, int& elem, b
 }
 
 static GLint uniformLocation(ProgramObj* p, const char* name) {
-    std::string n = name;
+    auto it = p->uniformNames.find(name);
+    if (it != p->uniformNames.end()) return p->refl.uniforms[it->second].location;
     std::string base;
     int elem;
     bool hadIndex;
-    if (!parseArrayName(n, base, elem, hadIndex)) return -1;
-    for (auto& u : p->refl.uniforms) {
-        if (u.blockIndex >= 0 || u.location < 0) continue;
-        bool isArray = u.name.size() > 3 && u.name.compare(u.name.size() - 3, 3, "[0]") == 0;
-        std::string ubase = isArray ? u.name.substr(0, u.name.size() - 3) : u.name;
-        if (n == u.name || (isArray && n == ubase)) return u.location;
-        if (isArray && base == ubase) {
-            if (elem >= std::max(1, u.arraySize)) return -1;
-            return u.location + elem;
-        }
-        if (!isArray && !hadIndex && n == ubase) return u.location;
-    }
-    return -1;
+    if (!parseArrayName(name, base, elem, hadIndex) || !hadIndex) return -1;
+    it = p->uniformNames.find(base);
+    if (it == p->uniformNames.end()) return -1;
+    const auto& u = p->refl.uniforms[it->second];
+    return u.name == base + "[0]" && elem < u.arraySize ? u.location + elem : -1;
 }
 
 API GLint APIENTRY glGetUniformLocation(GLuint program, const GLchar* name) {
@@ -1497,10 +1502,24 @@ Resource fromInterfaceVar(const glsl::InterfaceVar& v) {
 }
 }  // namespace
 
-// The active resources of `iface` (an empty list when the program has no successful link).
-static std::vector<Resource> resourcesFor(ProgramObj* p, GLenum iface) {
+static std::vector<Resource> buildResources(ProgramObj* p, GLenum iface);
+
+// The active resources of `iface` (an empty list when the program has no successful link). Listed once per link:
+// applications ask for one property of one resource at a time.
+static const std::vector<Resource>& resourcesFor(Context* ctx, ProgramObj* p, GLenum iface) {
+    static const std::vector<Resource> none;
+    if (!p->linked) return none;
+    using Lists = std::map<GLenum, std::vector<Resource>>;
+    std::lock_guard<std::recursive_mutex> g(ctx->share->mutex);
+    if (!p->resources) p->resources = std::make_shared<Lists>();
+    Lists& lists = *static_cast<Lists*>(p->resources.get());
+    auto it = lists.find(iface);
+    if (it == lists.end()) it = lists.emplace(iface, buildResources(p, iface)).first;
+    return it->second;
+}
+
+static std::vector<Resource> buildResources(ProgramObj* p, GLenum iface) {
     std::vector<Resource> out;
-    if (!p->linked) return out;
     const glsl::Reflection& r = p->refl;
     switch (iface) {
     case GL_UNIFORM:
@@ -1524,11 +1543,9 @@ static std::vector<Resource> resourcesFor(ProgramObj* p, GLenum iface) {
     case GL_UNIFORM_BLOCK:
     case GL_SHADER_STORAGE_BLOCK: {
         auto& blocks = iface == GL_UNIFORM_BLOCK ? r.uniformBlocks : r.storageBlocks;
-        auto& bindings = iface == GL_UNIFORM_BLOCK ? p->blockBindings : p->storageBindings;
         for (size_t i = 0; i < blocks.size(); i++) {
             Resource x;
             x.name = blocks[i].name;
-            x.bufferBinding = i < bindings.size() ? bindings[i] : blocks[i].binding;
             x.bufferDataSize = blocks[i].dataSize;
             x.activeVariables = blocks[i].activeUniforms;
             x.stageMask = blocks[i].stageMask;
@@ -1671,7 +1688,7 @@ API void APIENTRY glGetProgramInterfaceiv(GLuint program, GLenum iface, GLenum p
         iface != GL_ATOMIC_COUNTER_BUFFER && iface != GL_TRANSFORM_FEEDBACK_BUFFER)
         return ctx->setError(GL_INVALID_OPERATION);
     if (pname == GL_MAX_NUM_COMPATIBLE_SUBROUTINES && !(isSub && isSubUniform)) return ctx->setError(GL_INVALID_OPERATION);
-    auto res = resourcesFor(p, iface);
+    const auto& res = resourcesFor(ctx, p, iface);
     GLint m = 0;
     for (auto& x : res) {
         switch (pname) {
@@ -1693,7 +1710,7 @@ API GLuint APIENTRY glGetProgramResourceIndex(GLuint program, GLenum iface, cons
         return GL_INVALID_INDEX;
     }
     if (!name) return GL_INVALID_INDEX;
-    auto res = resourcesFor(p, iface);
+    const auto& res = resourcesFor(ctx, p, iface);
     int i = findResource(res, name);
     // gl_NextBuffer / gl_SkipComponentsN are listed but are not names of active resources
     if (i >= 0 && iface == GL_TRANSFORM_FEEDBACK_VARYING && !res[i].type) return GL_INVALID_INDEX;
@@ -1706,7 +1723,7 @@ API void APIENTRY glGetProgramResourceName(GLuint program, GLenum iface, GLuint 
     if (!p) return;
     if (!validInterface(iface) || iface == GL_ATOMIC_COUNTER_BUFFER || iface == GL_TRANSFORM_FEEDBACK_BUFFER)
         return ctx->setError(GL_INVALID_ENUM);
-    auto res = resourcesFor(p, iface);
+    const auto& res = resourcesFor(ctx, p, iface);
     if (index >= res.size()) return ctx->setError(GL_INVALID_VALUE, "resource index %u out of range", index);
     if (bufSize < 0) return ctx->setError(GL_INVALID_VALUE);
     copyLog(res[index].name, bufSize, length, name);
@@ -1719,7 +1736,7 @@ API void APIENTRY glGetProgramResourceiv(GLuint program, GLenum iface, GLuint in
     if (!p) return;
     if (!validInterface(iface)) return ctx->setError(GL_INVALID_ENUM);
     if (propCount <= 0 || bufSize < 0) return ctx->setError(GL_INVALID_VALUE);
-    auto res = resourcesFor(p, iface);
+    const auto& res = resourcesFor(ctx, p, iface);
     if (index >= res.size()) return ctx->setError(GL_INVALID_VALUE, "resource index %u out of range", index);
     for (int i = 0; i < propCount; i++) {
         int s = propertySupported(iface, props[i]);
@@ -1740,7 +1757,9 @@ API void APIENTRY glGetProgramResourceiv(GLuint program, GLenum iface, GLuint in
         case GL_MATRIX_STRIDE: vals.push_back(x.matrixStride); break;
         case GL_IS_ROW_MAJOR: vals.push_back(x.isRowMajor); break;
         case GL_ATOMIC_COUNTER_BUFFER_INDEX: vals.push_back(x.atomicIndex); break;
-        case GL_BUFFER_BINDING: vals.push_back(x.bufferBinding); break;
+        case GL_BUFFER_BINDING:
+            vals.push_back(iface == GL_UNIFORM_BLOCK ? p->blockBindings[index] : iface == GL_SHADER_STORAGE_BLOCK ? p->storageBindings[index] : x.bufferBinding);
+            break;
         case GL_BUFFER_DATA_SIZE: vals.push_back(x.bufferDataSize); break;
         case GL_NUM_ACTIVE_VARIABLES:
         case GL_NUM_COMPATIBLE_SUBROUTINES: vals.push_back((GLint)x.activeVariables.size()); break;
@@ -1811,7 +1830,7 @@ API GLint APIENTRY glGetProgramResourceLocation(GLuint program, GLenum iface, co
         return glGetSubroutineUniformLocation(program, kShaderTypes[subroutineStage(iface, &isSubUniform)], name);
     }
     const Resource* m;
-    return resourceLocation(resourcesFor(p, iface), name, !isSub, &m);
+    return resourceLocation(resourcesFor(ctx, p, iface), name, !isSub, &m);
 }
 
 API GLint APIENTRY glGetProgramResourceLocationIndex(GLuint program, GLenum iface, const GLchar* name) {
@@ -1828,7 +1847,7 @@ API GLint APIENTRY glGetProgramResourceLocationIndex(GLuint program, GLenum ifac
     }
     if (!name) return -1;
     const Resource* m;
-    auto res = resourcesFor(p, iface);
+    const auto& res = resourcesFor(ctx, p, iface);
     resourceLocation(res, name, true, &m);
     return m && m->location >= 0 ? m->locationIndex : -1;
 }

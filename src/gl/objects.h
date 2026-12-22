@@ -464,6 +464,8 @@ public:
     std::vector<Ref<ShaderObj>> attached;
     std::map<std::string, int> attribBindings, fragDataBindings, fragDataIndices;
     std::vector<std::string> xfbVaryings;
+    std::unordered_map<std::string, int> uniformNames;  // of the last link's uniforms with a location; arrays also without their "[0]"
+    std::shared_ptr<void> resources;  // glGetProgramResource*: the last link's lists (api_shader.mm)
     GLenum xfbBufferMode = GL_INTERLEAVED_ATTRIBS;
     bool separable = false, retrievableHint = false;
     // ARB/EXT_geometry_shader4 program parameters for legacy geometry shaders (ShaderObj::gs4Legacy)
