@@ -156,8 +156,8 @@ struct Value {
     VT type = VT::Int;
     int n = 1;
     union {
-        int64_t i[16];
-        double d[16];
+        int64_t i[18];
+        double d[18];
     };
     Value() { memset(i, 0, sizeof i); }
 };
@@ -377,8 +377,8 @@ static bool getState(Context* ctx, GLenum pname, int index, Value& v) {
     case GL_MAX_GEOMETRY_TOTAL_OUTPUT_COMPONENTS: v = I(1024); return true;
     case GL_MAX_GEOMETRY_SHADER_INVOCATIONS: v = I(32); return true;
     case GL_MAX_VERTEX_STREAMS: v = I(4); return true;
-    case GL_MAX_COMPUTE_WORK_GROUP_COUNT: v = I(index < 0 ? 65535 : 65535); return true;
-    case GL_MAX_COMPUTE_WORK_GROUP_SIZE: { int64_t s[3] = {1024, 1024, 64}; v = I(s[std::min(idx, 2)]); return true; }
+    case GL_MAX_COMPUTE_WORK_GROUP_COUNT: if (idx > 2) return false; v = I(65535); return true;
+    case GL_MAX_COMPUTE_WORK_GROUP_SIZE: if (idx > 2) return false; v = I(idx == 2 ? 64 : 1024); return true;
     case GL_MAX_COMPUTE_WORK_GROUP_INVOCATIONS: v = I(1024); return true;
     // KHR_shader_subgroup: SIMD-groups (32 threads on every Apple GPU)
     case GL_SUBGROUP_SIZE_KHR: v = I(32); return true;
@@ -456,8 +456,21 @@ static bool getState(Context* ctx, GLenum pname, int index, Value& v) {
     case GL_POINT_SIZE_RANGE: v = F2(1, 511); return true;
     case GL_ALIASED_POINT_SIZE_RANGE: v = F2(1, 511); return true;
     case GL_POINT_SIZE_GRANULARITY: v = F(0.125); return true;
-    case GL_NUM_COMPRESSED_TEXTURE_FORMATS: v = I(0); return true;
-    case GL_COMPRESSED_TEXTURE_FORMATS: v = I(0); v.n = 0; return true;
+    case GL_NUM_COMPRESSED_TEXTURE_FORMATS: case GL_COMPRESSED_TEXTURE_FORMATS: {
+        // Formats without restrictions on their use; 18 is the minimum (table 23.55).
+        static const GLenum formats[] = {
+            GL_COMPRESSED_RGB_S3TC_DXT1_EXT, GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, GL_COMPRESSED_RGBA_S3TC_DXT3_EXT, GL_COMPRESSED_RGBA_S3TC_DXT5_EXT,
+            GL_COMPRESSED_RGBA_BPTC_UNORM, GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM, GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT, GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT,
+            GL_COMPRESSED_RGB8_ETC2, GL_COMPRESSED_SRGB8_ETC2, GL_COMPRESSED_RGB8_PUNCHTHROUGH_ALPHA1_ETC2, GL_COMPRESSED_SRGB8_PUNCHTHROUGH_ALPHA1_ETC2,
+            GL_COMPRESSED_RGBA8_ETC2_EAC, GL_COMPRESSED_SRGB8_ALPHA8_ETC2_EAC, GL_COMPRESSED_R11_EAC, GL_COMPRESSED_SIGNED_R11_EAC,
+            GL_COMPRESSED_RG11_EAC, GL_COMPRESSED_SIGNED_RG11_EAC};
+        static_assert(std::size(formats) * 8 <= sizeof(Value::i));
+        v = pname == GL_NUM_COMPRESSED_TEXTURE_FORMATS ? I(std::size(formats)) : E(0);
+        if (pname == GL_NUM_COMPRESSED_TEXTURE_FORMATS) return true;
+        v.n = (int)std::size(formats);
+        std::copy(std::begin(formats), std::end(formats), v.i);
+        return true;
+    }
     case GL_NUM_PROGRAM_BINARY_FORMATS: v = I(0); return true;
     case GL_PROGRAM_BINARY_FORMATS: v = I(0); v.n = 0; return true;
     case GL_NUM_SHADER_BINARY_FORMATS: v = I(1); return true;
@@ -621,15 +634,15 @@ static bool getState(Context* ctx, GLenum pname, int index, Value& v) {
     case GL_COLOR_CLEAR_VALUE: v = F4(ctx->clearColor); return true;
     case GL_DEPTH_CLEAR_VALUE: { Value r; r.type = VT::Double; r.d[0] = ctx->clearDepth; v = r; return true; }
     case GL_STENCIL_CLEAR_VALUE: v = I(ctx->clearStencil); return true;
-    case GL_COLOR_WRITEMASK: { uint8_t m = ctx->blend[idx].colorMask; v = B4(m & 1, m & 2, m & 4, m & 8); return true; }
+    case GL_COLOR_WRITEMASK: { if (idx >= kMaxDrawBuffers) return false; uint8_t m = ctx->blend[idx].colorMask; v = B4(m & 1, m & 2, m & 4, m & 8); return true; }
     case GL_DEPTH_WRITEMASK: v = B(ctx->depthWrite); return true;
     case GL_DEPTH_FUNC: v = E(ctx->depthFunc); return true;
-    case GL_BLEND_SRC_RGB: case GL_BLEND_SRC: v = E(ctx->blend[idx].srcRGB); return true;
-    case GL_BLEND_DST_RGB: case GL_BLEND_DST: v = E(ctx->blend[idx].dstRGB); return true;
-    case GL_BLEND_SRC_ALPHA: v = E(ctx->blend[idx].srcA); return true;
-    case GL_BLEND_DST_ALPHA: v = E(ctx->blend[idx].dstA); return true;
-    case GL_BLEND_EQUATION_RGB: v = E(ctx->blend[idx].eqRGB); return true;
-    case GL_BLEND_EQUATION_ALPHA: v = E(ctx->blend[idx].eqA); return true;
+    case GL_BLEND_SRC_RGB: case GL_BLEND_SRC: if (idx >= kMaxDrawBuffers) return false; v = E(ctx->blend[idx].srcRGB); return true;
+    case GL_BLEND_DST_RGB: case GL_BLEND_DST: if (idx >= kMaxDrawBuffers) return false; v = E(ctx->blend[idx].dstRGB); return true;
+    case GL_BLEND_SRC_ALPHA: if (idx >= kMaxDrawBuffers) return false; v = E(ctx->blend[idx].srcA); return true;
+    case GL_BLEND_DST_ALPHA: if (idx >= kMaxDrawBuffers) return false; v = E(ctx->blend[idx].dstA); return true;
+    case GL_BLEND_EQUATION_RGB: if (idx >= kMaxDrawBuffers) return false; v = E(ctx->blend[idx].eqRGB); return true;
+    case GL_BLEND_EQUATION_ALPHA: if (idx >= kMaxDrawBuffers) return false; v = E(ctx->blend[idx].eqA); return true;
     case GL_BLEND_COLOR: v = F4(ctx->blendColor); return true;
     case GL_STENCIL_FUNC: v = E(ctx->stencil[0].func); return true;
     case GL_STENCIL_REF: v = I(ctx->stencil[0].ref); return true;
@@ -659,7 +672,7 @@ static bool getState(Context* ctx, GLenum pname, int index, Value& v) {
     case GL_PROVOKING_VERTEX: v = E(ctx->provokingVertex); return true;
     case GL_SAMPLE_COVERAGE_VALUE: v = F(ctx->sampleCoverageValue); return true;
     case GL_SAMPLE_COVERAGE_INVERT: v = B(ctx->sampleCoverageInvert); return true;
-    case GL_SAMPLE_MASK_VALUE: v = I(ctx->sampleMaskValue); return true;
+    case GL_SAMPLE_MASK_VALUE: if (idx > 0) return false; v = I(ctx->sampleMaskValue); return true;
     case GL_MIN_SAMPLE_SHADING_VALUE: v = F(ctx->minSampleShading); return true;
     case GL_LOGIC_OP_MODE: v = E(ctx->logicOp); return true;
     case GL_CLIP_ORIGIN: v = E(ctx->clipOrigin); return true;
@@ -777,20 +790,22 @@ static void getv(GLenum pname, int index, T* data) {
     convertOut(v, data);
 }
 
+static int indexArg(GLuint index) { return (int)std::min<GLuint>(index, INT_MAX); }
+
 API void APIENTRY glGetBooleanv(GLenum pname, GLboolean* data) { getv(pname, -1, data); }
 API void APIENTRY glGetIntegerv(GLenum pname, GLint* data) { getv(pname, -1, data); }
 API void APIENTRY glGetInteger64v(GLenum pname, GLint64* data) { getv(pname, -1, data); }
 API void APIENTRY glGetFloatv(GLenum pname, GLfloat* data) { getv(pname, -1, data); }
 API void APIENTRY glGetDoublev(GLenum pname, GLdouble* data) { getv(pname, -1, data); }
-API void APIENTRY glGetBooleani_v(GLenum pname, GLuint index, GLboolean* data) { getv(pname, (int)index, data); }
-API void APIENTRY glGetIntegeri_v(GLenum pname, GLuint index, GLint* data) { getv(pname, (int)index, data); }
-API void APIENTRY glGetInteger64i_v(GLenum pname, GLuint index, GLint64* data) { getv(pname, (int)index, data); }
-API void APIENTRY glGetFloati_v(GLenum pname, GLuint index, GLfloat* data) { getv(pname, (int)index, data); }
-API void APIENTRY glGetDoublei_v(GLenum pname, GLuint index, GLdouble* data) { getv(pname, (int)index, data); }
-API void APIENTRY glGetFloatIndexedvEXT(GLenum pname, GLuint index, GLfloat* data) { getv(pname, (int)index, data); }
-API void APIENTRY glGetDoubleIndexedvEXT(GLenum pname, GLuint index, GLdouble* data) { getv(pname, (int)index, data); }
-API void APIENTRY glGetIntegerIndexedvEXT(GLenum pname, GLuint index, GLint* data) { getv(pname, (int)index, data); }
-API void APIENTRY glGetBooleanIndexedvEXT(GLenum pname, GLuint index, GLboolean* data) { getv(pname, (int)index, data); }
+API void APIENTRY glGetBooleani_v(GLenum pname, GLuint index, GLboolean* data) { getv(pname, indexArg(index), data); }
+API void APIENTRY glGetIntegeri_v(GLenum pname, GLuint index, GLint* data) { getv(pname, indexArg(index), data); }
+API void APIENTRY glGetInteger64i_v(GLenum pname, GLuint index, GLint64* data) { getv(pname, indexArg(index), data); }
+API void APIENTRY glGetFloati_v(GLenum pname, GLuint index, GLfloat* data) { getv(pname, indexArg(index), data); }
+API void APIENTRY glGetDoublei_v(GLenum pname, GLuint index, GLdouble* data) { getv(pname, indexArg(index), data); }
+API void APIENTRY glGetFloatIndexedvEXT(GLenum pname, GLuint index, GLfloat* data) { getv(pname, indexArg(index), data); }
+API void APIENTRY glGetDoubleIndexedvEXT(GLenum pname, GLuint index, GLdouble* data) { getv(pname, indexArg(index), data); }
+API void APIENTRY glGetIntegerIndexedvEXT(GLenum pname, GLuint index, GLint* data) { getv(pname, indexArg(index), data); }
+API void APIENTRY glGetBooleanIndexedvEXT(GLenum pname, GLuint index, GLboolean* data) { getv(pname, indexArg(index), data); }
 
 static const char* rendererString() {
     static std::string s = [] {

@@ -378,6 +378,12 @@ static bool resolveQuery(Context* ctx, Query* q, bool wait) {
     return true;
 }
 
+// A result as T: the largest value if it doesn't fit (§4.2.3).
+template <typename T>
+static T queryResultAs(uint64_t r) {
+    return (T)std::min<uint64_t>(r, (uint64_t)std::numeric_limits<T>::max());
+}
+
 template <typename T>
 static void getQueryObject(Context* ctx, GLuint id, GLenum pname, T* params) {
     if (pname != GL_QUERY_RESULT && pname != GL_QUERY_RESULT_NO_WAIT && pname != GL_QUERY_RESULT_AVAILABLE && pname != GL_QUERY_TARGET)
@@ -396,15 +402,15 @@ static void getQueryObject(Context* ctx, GLuint id, GLenum pname, T* params) {
         if (ctx->dev->caps.speedDemon() && !resolveQuery(ctx, q, false)) {
             bool occlusion = q->target == GL_SAMPLES_PASSED || q->target == GL_ANY_SAMPLES_PASSED ||
                              q->target == GL_ANY_SAMPLES_PASSED_CONSERVATIVE;
-            value = (T)(occlusion ? std::max<uint64_t>(q->result, 1) : q->result);
+            value = queryResultAs<T>(occlusion ? std::max<uint64_t>(q->result, 1) : q->result);
             break;
         }
         resolveQuery(ctx, q, true);
-        value = (T)q->result;
+        value = queryResultAs<T>(q->result);
         break;
     case GL_QUERY_RESULT_NO_WAIT:
         if (!resolveQuery(ctx, q, false)) return;
-        value = (T)q->result;
+        value = queryResultAs<T>(q->result);
         break;
     case GL_QUERY_RESULT_AVAILABLE: value = resolveQuery(ctx, q, false) ? 1 : 0; break;
     case GL_QUERY_TARGET: value = (T)q->target; break;
@@ -412,7 +418,7 @@ static void getQueryObject(Context* ctx, GLuint id, GLenum pname, T* params) {
     }
     if (qb) {
         size_t off = (size_t)params;
-        if (off + sizeof(T) > (size_t)qb->size) return ctx->setError(GL_INVALID_OPERATION);
+        if ((GLintptr)params < 0 || off + sizeof(T) > (size_t)qb->size) return ctx->setError(GL_INVALID_OPERATION);
         mgl::writeBuffer(ctx, qb, off, sizeof(T), &value);
         return;
     }
@@ -510,15 +516,16 @@ API GLsync APIENTRY glFenceSync(GLenum condition, GLbitfield flags) {
     return (GLsync)s.get();
 }
 
-static SyncObj* lookupSync(Context* ctx, GLsync sync) {
+// The caller's reference keeps the object if another thread deletes the sync meanwhile.
+static Ref<SyncObj> lookupSync(Context* ctx, GLsync sync) {
     std::lock_guard<std::recursive_mutex> g(ctx->share->mutex);
     auto it = ctx->share->syncs.find((SyncObj*)sync);
-    return it == ctx->share->syncs.end() ? nullptr : it->second.get();
+    return it == ctx->share->syncs.end() ? Ref<SyncObj>() : it->second;
 }
 
 API GLboolean APIENTRY glIsSync(GLsync sync) {
     MGL_CTX_RET(GL_FALSE);
-    return lookupSync(ctx, sync) != nullptr;
+    return lookupSync(ctx, sync).get() != nullptr;
 }
 
 API void APIENTRY glDeleteSync(GLsync sync) {
@@ -532,7 +539,7 @@ API void APIENTRY glDeleteSync(GLsync sync) {
 
 API GLenum APIENTRY glClientWaitSync(GLsync sync, GLbitfield flags, GLuint64 timeout) {
     MGL_CTX_RET(GL_WAIT_FAILED);
-    SyncObj* s = lookupSync(ctx, sync);
+    Ref<SyncObj> s = lookupSync(ctx, sync);
     if (!s) {
         ctx->setError(GL_INVALID_VALUE);
         return GL_WAIT_FAILED;
@@ -557,7 +564,7 @@ API void APIENTRY glWaitSync(GLsync sync, GLbitfield flags, GLuint64 timeout) {
 
 API void APIENTRY glGetSynciv(GLsync sync, GLenum pname, GLsizei count, GLsizei* length, GLint* values) {
     MGL_CTX();
-    SyncObj* s = lookupSync(ctx, sync);
+    Ref<SyncObj> s = lookupSync(ctx, sync);
     if (!s) return ctx->setError(GL_INVALID_VALUE);
     if (count < 1) {
         if (length) *length = 0;

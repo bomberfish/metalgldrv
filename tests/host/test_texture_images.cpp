@@ -514,3 +514,80 @@ TEST(framebuffer_texture_targets) {
     glFramebufferTexture3D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_3D, vol, 0, -1);
     CHECK_ERROR(GL_INVALID_VALUE);
 }
+
+TEST(indexed_queries_out_of_range) {
+    GLint v[4], n = 0;
+    GLboolean b[4];
+    for (GLuint i : {8u, 1000000u, 0x7fffffffu, 0xffffffffu}) {
+        glGetIntegeri_v(GL_BLEND_SRC_RGB, i, v);
+        CHECK_ERROR(GL_INVALID_VALUE);
+        glGetBooleani_v(GL_COLOR_WRITEMASK, i, b);
+        CHECK_ERROR(GL_INVALID_VALUE);
+        glGetIntegeri_v(GL_MAX_COMPUTE_WORK_GROUP_COUNT, i, v);
+        CHECK_ERROR(GL_INVALID_VALUE);
+    }
+    glGetIntegerv(GL_NUM_COMPRESSED_TEXTURE_FORMATS, &n);
+    CHECK(n >= 18);
+    std::vector<GLint> formats(n);
+    glGetIntegerv(GL_COMPRESSED_TEXTURE_FORMATS, formats.data());
+    for (GLint f : formats) {
+        nearestTexture(GL_TEXTURE_2D);
+        glCompressedTexImage2D(GL_TEXTURE_2D, 0, f, 0, 0, 0, 0, nullptr);
+    }
+    CHECK_GL();
+}
+
+// Timestamps exceed 32 bits after a few seconds of uptime: the result is clamped, not cut off.
+TEST(query_result_clamped) {
+    GLuint q, u = 0;
+    GLuint64 v = 0;
+    GLint i = 0;
+    glGenQueries(1, &q);
+    glQueryCounter(q, GL_TIMESTAMP);
+    glGetQueryObjectui64v(q, GL_QUERY_RESULT, &v);
+    glGetQueryObjectuiv(q, GL_QUERY_RESULT, &u);
+    glGetQueryObjectiv(q, GL_QUERY_RESULT, &i);
+    CHECK(v <= 0xffffffffull || u == 0xffffffffu);
+    CHECK(v <= 0x7fffffffull || i == 0x7fffffff);
+}
+
+// A fence deleted by one context while another waits for it.
+TEST(fence_deleted_while_waited_for) {
+    EGLDisplay dpy = eglGetCurrentDisplay();
+    EGLContext ctx = eglGetCurrentContext();
+    EGLint id = 0, n = 0;
+    eglQueryContext(dpy, ctx, EGL_CONFIG_ID, &id);
+    EGLint cfgAttr[] = {EGL_CONFIG_ID, id, EGL_NONE}, ctxAttr[] = {EGL_CONTEXT_MAJOR_VERSION, 4, EGL_CONTEXT_MINOR_VERSION, 6, EGL_NONE};
+    EGLConfig cfg;
+    eglChooseConfig(dpy, cfgAttr, &cfg, 1, &n);
+    EGLContext other = eglCreateContext(dpy, cfg, ctx, ctxAttr);
+    const char* src = "#version 430\nlayout(local_size_x=64) in;\nlayout(std430, binding=0) buffer B { float f[]; };\n"
+                      "void main() { float a = f[gl_LocalInvocationIndex]; for (int i = 0; i < 5000000; i++) a = sin(a + 1.0); f[gl_LocalInvocationIndex] = a; }";
+    GLuint sh = glCreateShader(GL_COMPUTE_SHADER), p = glCreateProgram(), b;
+    glShaderSource(sh, 1, &src, nullptr);
+    glCompileShader(sh);
+    glAttachShader(p, sh);
+    glLinkProgram(p);
+    glUseProgram(p);
+    glGenBuffers(1, &b);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, b);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, 256, nullptr, GL_DYNAMIC_COPY);
+    glDispatchCompute(1, 1, 1);
+    GLsync s = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    glFlush();
+    std::atomic<bool> waiting{false};
+    GLenum result = 0;
+    std::thread th([&] {
+        eglBindAPI(EGL_OPENGL_API);
+        eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, other);
+        waiting = true;
+        result = glClientWaitSync(s, 0, 10000000000ull);
+        eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    });
+    while (!waiting) usleep(100);
+    usleep(10000);
+    glDeleteSync(s);
+    th.join();
+    CHECK(result == GL_CONDITION_SATISFIED || result == GL_ALREADY_SIGNALED);
+    eglDestroyContext(dpy, other);
+}

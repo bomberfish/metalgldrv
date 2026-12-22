@@ -85,11 +85,10 @@ void colorEndpoints(const Block& b, const bool* use, int lo[3], int hi[3]) {
 // alphaMode: true for BC1 with 1-bit alpha (texels with alpha < 0.5 become transparent).
 // fourColor: BC2/BC3 color blocks always decode in four-color mode.
 void encodeBC1Color(const Block& b, uint8_t* out, bool alphaMode, bool fourColor) {
-    bool use[16], anyTransparent = false, anyOpaque = false;
+    bool use[16], anyTransparent = false;
     for (int i = 0; i < 16; i++) {
         use[i] = !alphaMode || b.p[i][3] >= 0.5f;
         anyTransparent |= !use[i];
-        anyOpaque |= use[i];
     }
     int lo[3], hi[3];
     colorEndpoints(b, use, lo, hi);
@@ -134,7 +133,6 @@ void encodeBC1Color(const Block& b, uint8_t* out, bool alphaMode, bool fourColor
         }
         idx |= (uint32_t)sel << (2 * i);
     }
-    (void)anyOpaque;
     out[0] = c0 & 0xff;
     out[1] = c0 >> 8;
     out[2] = c1 & 0xff;
@@ -454,7 +452,6 @@ void encodeETC2(const Block& b, bool punchthrough, uint8_t* out) {
             (uint64_t)b5[2] << 43 | (uint64_t)(d[2] & 7) << 40;
         if (!anyTransparent) v |= 1ull << 33;  // opaque bit
     }
-    if (!punchthrough) v |= 0ull << 33;  // individual mode
     v |= (uint64_t)t1 << 37 | (uint64_t)t2 << 34;
     // Selector m: 0 = +a, 1 = +b, 2 = -a, 3 = -b -> (msb, lsb) = (m >> 1, m & 1).
     for (int y = 0; y < 4; y++)

@@ -135,14 +135,14 @@ API void APIENTRY glDisable(GLenum cap) {
 
 API void APIENTRY glEnablei(GLenum cap, GLuint index) {
     MGL_CTX();
-    int max = cap == GL_SCISSOR_TEST ? kMaxViewports : kMaxDrawBuffers;
+    int max = cap == GL_SCISSOR_TEST ? (int)kMaxViewports : (int)kMaxDrawBuffers;
     if (index >= (GLuint)max) return ctx->setError(GL_INVALID_VALUE);
     if (!setCap(ctx, cap, true, index)) ctx->setError(GL_INVALID_ENUM, "glEnablei(0x%x)", cap);
 }
 
 API void APIENTRY glDisablei(GLenum cap, GLuint index) {
     MGL_CTX();
-    int max = cap == GL_SCISSOR_TEST ? kMaxViewports : kMaxDrawBuffers;
+    int max = cap == GL_SCISSOR_TEST ? (int)kMaxViewports : (int)kMaxDrawBuffers;
     if (index >= (GLuint)max) return ctx->setError(GL_INVALID_VALUE);
     if (!setCap(ctx, cap, false, index)) ctx->setError(GL_INVALID_ENUM, "glDisablei(0x%x)", cap);
 }
