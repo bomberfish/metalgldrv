@@ -32,6 +32,7 @@ struct Acc {
     uint32_t compStride = 0;  // vector whose components are strided (row-major matrix column)
     bool blockArray = false;  // Var of an array of blocks, needs indexing
     const BlockBinding* bb = nullptr;
+    std::string blockIdx;     // blockArray: index so far (arrays of arrays of blocks)
     std::string sizeExpr;     // SSBO bound size expression
 };
 
@@ -149,8 +150,26 @@ private:
         return scalarName(b) + std::to_string(n);
     }
     // in and out blocks of one stage may share a block name (separate interfaces)
+    // MSL name of a struct. Different structs may have the same GLSL name in different scopes.
+    std::map<const StructDef*, std::string> structNames_;
+    std::map<std::string, std::vector<std::string>> structBodies_;  // name -> members of each struct called that
+    std::string plainStructName(const StructDef* sd) {
+        auto it = structNames_.find(sd);
+        if (it != structNames_.end()) return it->second;
+        std::string body;
+        for (auto& m : sd->members) {
+            const Type b = m.type.stripArrays();
+            body += (b.base == BT::Struct && b.sdef && !b.sdef->isBlock ? plainStructName(b.sdef) : b.str()) + " " + m.name;
+            for (int d : m.type.dims) body += "[" + std::to_string(d) + "]";
+            body += ";";
+        }
+        auto& bodies = structBodies_[sd->name];
+        size_t i = std::find(bodies.begin(), bodies.end(), body) - bodies.begin();
+        if (i == bodies.size()) bodies.push_back(body);
+        return structNames_[sd] = "S_" + sd->name + (i ? "_mgl" + std::to_string(i) : "");
+    }
     std::string structName(const StructDef* sd) {
-        if (!sd->isBlock) return "S_" + sd->name;
+        if (!sd->isBlock) return plainStructName(sd);
         return std::string(sd->blockQ.storage == Storage::In ? "Bi_" : sd->blockQ.storage == Storage::Out ? "Bo_" : "B_") + sd->name;
     }
     std::string texType(const Type& t, uint8_t memory) {
@@ -403,6 +422,17 @@ private:
     std::pair<std::string, std::string> texRef(const Expr* e);
     std::string opaqueIndex(const Expr* e, const Expr*& base);
     bool bufAccessOnce(const Expr* l, Acc& a, std::string& pre);
+    bool sharedSwizzle(const Expr* l);
+    static const Expr* unswizzle(const Expr* b, std::string& idx);
+    std::unordered_map<const Expr*, std::string> hoisted_;  // index expressions held in a temporary, see hoistIndices()
+    struct Hoisted {
+        Emitter* em;
+        std::vector<const Expr*> exprs;
+        Hoisted(Emitter* e, std::vector<const Expr*> x) : em(e), exprs(std::move(x)) {}
+        Hoisted(Hoisted&&) = default;
+        ~Hoisted() { for (auto* e : exprs) em->hoisted_.erase(e); }
+    };
+    Hoisted hoistIndices(const Expr* l, std::string& pre, bool all = false);
     int texSlot_ = -1;     // argument slot of the opaque uniform resolved by the last texRef(), -1 if unknown
     // Samples of the emulated (2D array) multisample storage behind the last texRef(), 0 if none.
     int msArraySamples() const {
@@ -634,17 +664,19 @@ bool Emitter::bufAccess(const Expr* e, Acc& a) {
             return true;
         }
         case EK::Index: {
-            if (!bufAccess(e->args[0], a)) return false;
             std::string idx;
             const Expr* ie = e->args[1];
             if (ie->cv) idx = std::to_string((uint32_t)ie->cv->c[0].u) + "u";
             else idx = "uint(" + ex(ie) + ")";
+            if (!bufAccess(unswizzle(e->args[0], idx), a)) return false;
             if (a.blockArray) {
+                a.blockIdx = a.blockIdx.empty() ? idx : "(" + a.blockIdx + " * " + std::to_string(a.type.dims[0]) + "u + " + idx + ")";
+                a.type = e->type;
+                if (e->type.isArray()) return true;
                 a.blockArray = false;
-                std::string sub = "[" + idx + "]";
+                std::string sub = "[" + a.blockIdx + "]";
                 a.ptr = "A->s" + std::to_string(a.bb->slot) + sub;
                 a.off = "0u";
-                a.type = e->type;
                 a.layout = a.bb->layout;
                 if (a.bb->storage) a.sizeExpr = "A->s" + std::to_string(a.bb->sizeSlot) + sub;
                 return true;
@@ -680,6 +712,17 @@ bool Emitter::bufAccess(const Expr* e, Acc& a) {
         default:
             return false;
     }
+}
+
+// The vector behind the swizzles of v.zyx[i], with `idx` turned into an index of that vector.
+const Expr* Emitter::unswizzle(const Expr* b, std::string& idx) {
+    while (b->kind == EK::Swizzle && b->nswz > 1 && b->args[0]->type.isVector()) {
+        std::string m = "uint" + std::to_string(b->nswz) + "(";
+        for (int i = 0; i < b->nswz; i++) m += (i ? ", " : "") + std::to_string(b->swz[i]) + "u";
+        idx = m + ")[" + idx + "]";
+        b = b->args[0];
+    }
+    return b;
 }
 
 std::string Emitter::layoutSig(const TL& L) {
@@ -924,15 +967,37 @@ bool Emitter::bufAccessOnce(const Expr* l, Acc& a, std::string& pre) {
 std::string Emitter::storeTo(const Expr* l, const std::string& v) {
     Acc a;
     if (bufAccess(l, a)) return storeAcc(a, v);
-    if (l->kind == EK::Swizzle && isBufferRooted(l->args[0])) {
+    if (l->kind == EK::Swizzle && sharedSwizzle(l)) {
+        // One store per component: storing the whole vector back would undo what other invocations write to the rest of it.
+        std::vector<uint8_t> comps(l->swz, l->swz + l->nswz);
         const Expr* base = l->args[0];
+        for (; base->kind == EK::Swizzle && base->args[0]->type.isVector(); base = base->args[0])
+            for (auto& c : comps) c = base->swz[c];
         if (base->type.isScalar()) return storeTo(base, v);  // scalar.x = v
-        std::string t = newTemp(base->type);
-        std::string sw;
-        for (int i = 0; i < l->nswz; i++) sw += kSwz[l->swz[i]];
-        std::string pre;
-        if (bufAccessOnce(base, a, pre)) return "(" + pre + t + " = " + loadAcc(a) + ", " + t + "." + sw + " = " + v + ", " + storeAcc(a, t) + ")";
-        return "(" + t + " = " + ex(base) + ", " + t + "." + sw + " = " + v + ", " + storeTo(base, t) + ")";
+        std::string pre, t = v;
+        if (comps.size() > 1) {
+            t = newTemp(l->type);
+            pre = t + " = " + v + ", ";
+        }
+        auto part = [&](size_t i) { return comps.size() > 1 ? t + "." + kSwz[i] : t; };
+        std::string out;
+        if (isBufferRooted(base)) {
+            Acc a;
+            if (!bufAccessOnce(base, a, pre)) fail("internal: buffer vector without an address");
+            Acc c = a;
+            c.type = base->type.scalarType();
+            c.layout = std::make_shared<TypeLayout>();
+            c.compStride = 0;
+            uint32_t step = a.compStride ? a.compStride : scalarSize(base->type.base);
+            for (size_t i = 0; i < comps.size(); i++) {
+                c.off = "(" + a.off + " + " + std::to_string(comps[i] * step) + "u)";
+                out += (i ? ", " : "") + storeAcc(c, part(i));
+            }
+        } else {
+            std::string p = "((" + sharedSpace_ + " " + scalarName(base->type.base) + "*)&(" + ex(base) + "))[";
+            for (size_t i = 0; i < comps.size(); i++) out += (i ? ", " : "") + p + std::to_string(comps[i]) + "] = " + part(i);
+        }
+        return "(" + pre + out + ")";
     }
     if (l->kind == EK::Index && l->args[0]->type.isVector() && isBufferRooted(l->args[0])) {
         // vector element of a buffer vector reached through a swizzle chain is handled by bufAccess; this is a fallback
@@ -941,14 +1006,60 @@ std::string Emitter::storeTo(const Expr* l, const std::string& v) {
     return "(" + ex(l) + " = " + v + ")";
 }
 
+// Whether l is a swizzle of a vector in memory that other invocations may write too (storage buffers, shared variables,
+// tessellation control and mesh outputs).
+bool Emitter::sharedSwizzle(const Expr* l) {
+    return l->kind == EK::Swizzle && (isBufferRooted(l) || rootInThreadgroup(l));
+}
+
+// Whether evaluating e twice differs from evaluating it once.
+static bool hasSideEffects(const Expr* e) {
+    if (!e || e->cv) return false;
+    switch (e->kind) {
+        case EK::Assign: case EK::Call: case EK::SubroutineCall: return true;
+        case EK::Unary:
+            if (e->op == Op::PreInc || e->op == Op::PreDec || e->op == Op::PostInc || e->op == Op::PostDec) return true;
+            break;
+        case EK::Builtin: {
+            const std::string& n = e->fn->name;
+            if (n.compare(0, 6, "atomic") == 0 || n.compare(0, 11, "imageAtomic") == 0) return true;
+            for (size_t i = 0; i < e->args.size(); i++)
+                if (argOut(e, i)) return true;
+            break;
+        }
+        default: break;
+    }
+    for (auto* a : e->args)
+        if (hasSideEffects(a)) return true;
+    return hasSideEffects(e->aux);
+}
+
+// Evaluates the indices in lvalue l that have side effects (v[i++]) once, ahead of an expression that uses l more than
+// once; with `all`, every index that isn't constant (the expression changes what they are made of). `pre` gets the
+// assignments, and ex() gives the temporaries for the indices until the result is destroyed.
+Emitter::Hoisted Emitter::hoistIndices(const Expr* l, std::string& pre, bool all) {
+    Hoisted done{this, {}};
+    std::vector<const Expr*> indices;
+    for (; l->kind == EK::Index || l->kind == EK::Field || l->kind == EK::Swizzle; l = l->args[0])
+        if (l->kind == EK::Index && (hasSideEffects(l->args[1]) || (all && !l->args[1]->cv))) indices.push_back(l->args[1]);
+    for (size_t i = indices.size(); i-- > 0;) {  // left to right
+        std::string t = newTemp(indices[i]->type);
+        pre += t + " = " + ex(indices[i]) + ", ";
+        hoisted_[indices[i]] = t;
+        done.exprs.push_back(indices[i]);
+    }
+    return done;
+}
+
 std::string Emitter::assign(const Expr* e) {
     const Expr* l = e->args[0];
     const Expr* r = e->args[1];
-    bool buf = isBufferRooted(l);
+    bool buf = isBufferRooted(l) || sharedSwizzle(l);
     if (e->op == Op::Assign) {
         if (!buf) return "(" + ex(l) + " = " + ex(r) + ")";
-        std::string t = newTemp(l->type);
-        return "(" + t + " = " + ex(r) + ", " + storeTo(l, t) + ", " + t + ")";
+        std::string t = newTemp(l->type), pre;
+        Hoisted h = hoistIndices(l, pre);
+        return "(" + pre + t + " = " + ex(r) + ", " + storeTo(l, t) + ", " + t + ")";
     }
     Op bop = compoundBase(e->op);
     if (!buf) {
@@ -960,27 +1071,32 @@ std::string Emitter::assign(const Expr* e) {
                                                         {Op::BitOr, "|="}, {Op::BitXor, "^="}};
             return "(" + ex(l) + " " + s.at(bop) + " " + ex(r) + ")";
         }
+        std::string pre;
+        Hoisted h = hoistIndices(l, pre);
         std::string L = ex(l);
-        return "(" + L + " = " + binary(bop, L, l->type, ex(r), r->type, l->type) + ")";
+        return "(" + pre + L + " = " + binary(bop, L, l->type, ex(r), r->type, l->type) + ")";
     }
     std::string t = newTemp(l->type);
     Acc a;
     std::string pre;
+    Hoisted h = hoistIndices(l, pre);
     if (bufAccessOnce(l, a, pre))
         return "(" + pre + t + " = " + binary(bop, loadAcc(a), l->type, ex(r), r->type, l->type) + ", " + storeAcc(a, t) + ", " + t + ")";
-    return "(" + t + " = " + binary(bop, ex(l), l->type, ex(r), r->type, l->type) + ", " + storeTo(l, t) + ", " + t + ")";
+    return "(" + pre + t + " = " + binary(bop, ex(l), l->type, ex(r), r->type, l->type) + ", " + storeTo(l, t) + ", " + t + ")";
 }
 
 std::string Emitter::incdec(const Expr* e) {
     const Expr* a = e->args[0];
     bool inc = e->op == Op::PreInc || e->op == Op::PostInc;
     bool pre = e->op == Op::PreInc || e->op == Op::PreDec;
-    if (a->type.base == BT::Double) {
-        std::string fn = inc ? "mgl_f64_add(" : "mgl_f64_sub(";
-        std::string t = newTemp(a->type);
-        std::string cur = ex(a);
-        if (pre) return "(" + t + " = " + fn + cur + ", " + f64one(a->type) + "), " + storeTo(a, t) + ", " + t + ")";
-        return "(" + t + " = " + cur + ", " + storeTo(a, fn + t + ", " + f64one(a->type) + ")") + ", " + t + ")";
+    if (a->type.isMatrix() || a->type.base == BT::Double || sharedSwizzle(a)) {
+        std::string t = newTemp(a->type), hoist;
+        Hoisted h = hoistIndices(a, hoist);
+        const Type one = a->type.isMatrix() || a->type.base == BT::Double ? a->type.scalarType() : a->type;
+        std::string oneS = a->type.base == BT::Double ? f64one(one) : mt(one) + "(1)";
+        auto step = [&](const std::string& v) { return binary(inc ? Op::Add : Op::Sub, v, a->type, oneS, one, a->type); };
+        if (pre) return "(" + hoist + t + " = " + step(ex(a)) + ", " + storeTo(a, t) + ", " + t + ")";
+        return "(" + hoist + t + " = " + ex(a) + ", " + storeTo(a, step(t)) + ", " + t + ")";
     }
     if (!isBufferRooted(a)) return pre ? "(" + std::string(inc ? "++" : "--") + ex(a) + ")" : "(" + ex(a) + (inc ? "++" : "--") + ")";
     std::string t = newTemp(a->type);
@@ -988,15 +1104,14 @@ std::string Emitter::incdec(const Expr* e) {
     std::string opS = inc ? " + " : " - ";
     Acc acc;
     std::string hoist;
-    if (bufAccessOnce(a, acc, hoist)) {
-        if (pre) return "(" + hoist + t + " = " + loadAcc(acc) + opS + one + ", " + storeAcc(acc, t) + ", " + t + ")";
-        return "(" + hoist + t + " = " + loadAcc(acc) + ", " + storeAcc(acc, t + opS + one) + ", " + t + ")";
-    }
-    if (pre) return "(" + t + " = " + ex(a) + opS + one + ", " + storeTo(a, t) + ", " + t + ")";
-    return "(" + t + " = " + ex(a) + ", " + storeTo(a, t + opS + one) + ", " + t + ")";
+    if (!bufAccessOnce(a, acc, hoist)) fail("internal: buffer variable without an address");
+    if (pre) return "(" + hoist + t + " = " + loadAcc(acc) + opS + one + ", " + storeAcc(acc, t) + ", " + t + ")";
+    return "(" + hoist + t + " = " + loadAcc(acc) + ", " + storeAcc(acc, t + opS + one) + ", " + t + ")";
 }
 
 std::string Emitter::ex(const Expr* e) {
+    if (!hoisted_.empty())
+        if (auto it = hoisted_.find(e); it != hoisted_.end()) return it->second;
     if (e->cv && (e->type.isNumeric()) && e->kind != EK::Assign && e->kind != EK::Call) {
         size_t i = 0;
         return lit(e->type, *e->cv, i);
@@ -1035,8 +1150,8 @@ std::string Emitter::ex(const Expr* e) {
                     return meshMemberArray(b->args[0]->var, e->field) + "[" + ex(b->args[1]) + "]";
                 return ex(e->args[0]) + ".m_" + e->args[0]->type.sdef->members[e->field].name;
             }
-            const Expr* b = e->args[0];
             std::string idx = ex(e->args[1]);
+            const Expr* b = unswizzle(e->args[0], idx);
             if (b->type.isOpaque() || b->type.stripArrays().isOpaque()) fail("opaque array used as a value");
             if (b->kind == EK::Var)
                 if (auto it = resizedIn_.find(b->var); it != resizedIn_.end())
@@ -1225,12 +1340,14 @@ std::string Emitter::withOuts(const std::string& callee, const Expr* e, const st
                               const std::vector<Type>& ptypes, const Type& ret,
                               const std::function<std::string(size_t, const Expr*)>& argFn, const std::string& firstArg) {
     std::string pre, post, args = firstArg;
+    std::vector<Hoisted> held;
     for (size_t i = 0; i < e->args.size(); i++) {
         const Expr* a = e->args[i];
         std::string s;
         if (i < outs.size() && outs[i]) {
             if (addressable(a)) s = ex(a);
             else {
+                held.push_back(hoistIndices(a, pre, true));  // the call may change i in f(i, v[i])
                 std::string t = newTemp(ptypes[i]);
                 if (outs[i] == 2) pre += t + " = " + ex(a) + ", ";
                 post += storeTo(a, t) + ", ";
@@ -1498,16 +1615,13 @@ std::string Emitter::callBuiltin(const Expr* e) {
     if (n == "dot") return A[0]->type.isScalar() ? "(" + a(0) + " * " + a(1) + ")" : simple("dot");
     if (n == "normalize") return A[0]->type.isScalar() ? "sign(" + a(0) + ")" : simple("normalize");
     if (n == "faceforward") {
-        if (A[0]->type.isScalar()) return "((" + a(2) + " * " + a(1) + ") < 0.0f ? " + a(0) + " : -" + a(0) + ")";
-        return simple("faceforward");
+        return simple(A[0]->type.isScalar() ? "mgl_faceforward1" : "faceforward");
     }
     if (n == "reflect") {
-        if (A[0]->type.isScalar()) return "(" + a(0) + " - 2.0f * " + a(1) + " * " + a(1) + " * " + a(0) + ")";
-        return simple("reflect");
+        return simple(A[0]->type.isScalar() ? "mgl_reflect1" : "reflect");
     }
     if (n == "refract") {
-        if (A[0]->type.isScalar()) fail("scalar refract() is not supported");
-        return simple("refract");
+        return simple(A[0]->type.isScalar() ? "mgl_refract1" : "refract");
     }
     if (n == "lessThan") return "(" + a(0) + " < " + a(1) + ")";
     if (n == "lessThanEqual") return "(" + a(0) + " <= " + a(1) + ")";
@@ -2202,9 +2316,12 @@ std::string Emitter::imageFn(const Expr* e, const std::string& n) {
     while (imgRoot->kind == EK::Index) imgRoot = imgRoot->args[0];
     uint8_t imgMem = imgRoot->kind == EK::Var ? imgRoot->var->q.memory : 0;
     bool rw = !(imgMem & (MemReadOnly | MemWriteOnly));
+    // a writeonly parameter may stand for a read_write image: mgl_fence() is nothing for textures that can't be read
+    std::string fence = imgRoot->kind == EK::Var && imgRoot->var->param ? "mgl_fence(" + tex + ", 0)" : tex + ".fence()";
+    if (imgRoot->kind == EK::Var && imgRoot->var->param) rw = true;
     if (n == "imageStore") {
         std::string w = tex + ".write(" + ex(A[ai]) + ", " + loc + ")";
-        if (rw) w = "(" + w + ", " + tex + ".fence())";
+        if (rw) w = "(" + w + ", " + fence + ")";
         return finish(fsrStore(w));
     }
     std::string S = scalarName(T.sampled);
@@ -2215,7 +2332,7 @@ std::string Emitter::imageFn(const Expr* e, const std::string& n) {
         if (!resident.empty()) v = "(" + resident + " ? " + v + " : " + S + "(0))";
         if (!rw) return finish(v);
         std::string t = newTempS(S);
-        return finish("(" + t + " = " + v + ", " + tex + ".fence(), " + t + ")");
+        return finish("(" + t + " = " + v + ", " + fence + ", " + t + ")");
     };
     if (n == "imageAtomicCompSwap") {
         if (layer.empty()) return fenced("mgl_img_cas(" + tex + ", " + coord + ", " + S + "(" + ex(A[ai]) + "), " + S + "(" + ex(A[ai + 1]) + "))");
@@ -2329,10 +2446,10 @@ void Emitter::stmt(const Stmt* s, std::string& o, int in) {
         }
         case SK::Case: {
             size_t i = 0;
-            o += ind(in - 1) + "case " + lit(s->expr->type, *s->expr->cv, i) + ":\n";
+            o += ind(in - 1) + "case " + lit(s->expr->type, *s->expr->cv, i) + ":;\n";  // (a label can't end a block)
             return;
         }
-        case SK::Default: o += ind(in - 1) + "default:\n"; return;
+        case SK::Default: o += ind(in - 1) + "default:;\n"; return;
         case SK::Break: o += ind(in) + "break;\n"; return;
         case SK::Continue: o += ind(in) + "continue;\n"; return;
         case SK::Return:
@@ -2393,6 +2510,13 @@ std::string Emitter::subroutineDispatchers() {
 }
 
 std::string Emitter::fnSignature(const Function* f) {
+    // Image parameters take images of any access: a readonly parameter may get an image without qualifiers.
+    std::string templ;
+    auto image = [&](const Type& t) {
+        std::string x = texType(t, 0), n = "mgl_a" + std::to_string(std::count(templ.begin(), templ.end(), ','));
+        templ += "access " + n + ", ";
+        return x.replace(x.find("access::read_write"), 18, n);
+    };
     std::string r = mt(f->ret) + " " + fnNames_.at(f) + "(";
     bool first = true;
     for (auto* p : f->params) {
@@ -2414,10 +2538,10 @@ std::string Emitter::fnSignature(const Function* f) {
         if (t.base == BT::Image) {
             if (t.dims.size() > 1) fail("arrays of arrays of images as function parameters are not supported");
             if (t.isArray())
-                r += "constant array<" + texType(t.stripArrays(), p->q.memory) + ", " + std::to_string(t.dims[0]) + ">& " + n + "_t" +
+                r += "constant array<" + image(t.stripArrays()) + ", " + std::to_string(t.dims[0]) + ">& " + n + "_t" +
                      (t.ms ? ", constant array<uint2, " + std::to_string(t.dims[0]) + ">& " + n + "_n" : "");
             else
-                r += texType(t, p->q.memory) + " " + n + "_t" + (t.ms ? ", uint2 " + n + "_n" : "");
+                r += image(t) + " " + n + "_t" + (t.ms ? ", uint2 " + n + "_n" : "");
             continue;
         }
         if (t.base == BT::AtomicUint) {
@@ -2428,6 +2552,7 @@ std::string Emitter::fnSignature(const Function* f) {
         if (p->q.storage == Storage::Out || p->q.storage == Storage::InOut) r += "thread " + mt(t) + "& " + n + "_ref";
         else r += mt(t) + " " + n;
     }
+    if (!templ.empty()) r = "template <" + templ.substr(0, templ.size() - 2) + "> " + r;
     return r + ")";
 }
 
@@ -4022,7 +4147,7 @@ void Emitter::emitCS(std::string& o) {
     if (si.bi.count(BuiltinVar::NumSubgroups)) e += ", uint mgl_nsg [[simdgroups_per_threadgroup]]";
     e += ") {\n";
     if (si.hasShared) e += "    threadgroup cs::MGLShared mgl_shared;\n";
-    e += "    cs::G g;\n    g.A = &A;\n    g.sys = &sys;\n";
+    e += "    cs::G g;\n    g.mgl_zero();\n    g.A = &A;\n    g.sys = &sys;\n";
     if (si.hasShared) e += "    g.S = &mgl_shared;\n";
     if (si.sgLane) e += "    g.mgl_sgl = mgl_sgl;\n";
     for (auto* v : si.builtins) {
@@ -4272,7 +4397,7 @@ static void mslLayout(const Type& t, uint32_t& size, uint32_t& align) {
         align = al;
         return;
     }
-    uint32_t sc = t.base == BT::Double ? 8 : t.base == BT::Bool ? 1 : 4;
+    uint32_t sc = t.is64() ? 8 : t.base == BT::Bool ? 1 : 4;
     auto vecSize = [&](int n) { return n == 1 ? sc : n == 2 ? 2 * sc : 4 * sc; };
     if (t.cols) {
         size = t.cols * vecSize(t.vec);
@@ -4443,7 +4568,7 @@ void Emitter::emitMesh(std::string& o) {
         for (auto& x : f) {
             if (!fsNames.count(x.name) || !names.insert(x.name).second) continue;
             if (x.type.base == BT::Bool) fail("boolean varyings are not allowed");
-            bool dbl = x.type.base == BT::Double;
+            bool dbl = x.type.is64();  // as uint2, see splitDoubleLeaves()
             std::string decl = "    " + (dbl ? std::string("uint2") : mt(x.type)) + " " + x.name + " [[user(" + x.name + ")]];\n";
             std::string val = dbl ? "as_type<uint2>(" + acc(x, "g.", "k") + ")" : acc(x, "g.", "k");
             int n = (dbl ? 2 : 1) * x.type.components();

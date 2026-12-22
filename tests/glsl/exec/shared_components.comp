@@ -1,0 +1,30 @@
+#version 460 core
+// Invocations may write different components of one vector at the same time: a store to some components must leave the
+// others alone, also in storage buffers and shared variables.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Results { uint res[]; };
+layout(std430, binding = 1) buffer Input { uint seq[]; };  // seq[i] == i
+layout(std430, binding = 2) buffer B { uvec4 v[32]; } b;
+layout(std430, binding = 3) buffer C { uint bad; };
+shared uvec4 s[32];
+
+void main() {
+    uint i = gl_LocalInvocationIndex, e = i / 2u;
+    bool even = (i & 1u) == 0u;
+    if (i == 0u) bad = 0u;
+    memoryBarrierBuffer();
+    barrier();
+    for (uint it = 1u; it < 100u; it++) {
+        uint x = it + seq[0];
+        if (even) { b.v[e].xz = uvec2(x); s[e].xz = uvec2(x); }
+        else { b.v[e].wy = uvec2(x); s[e].wy = uvec2(x); }
+        memoryBarrier();
+        barrier();
+        uvec4 bv = b.v[e], sv = s[e];
+        if (bv != uvec4(x) || sv != uvec4(x)) atomicAdd(bad, 1u);
+        barrier();
+    }
+    memoryBarrierBuffer();
+    barrier();
+    if (i == 0u) { res[0] = 1u; res[1] = bad == 0u ? 1u : 1000u + bad; }
+}

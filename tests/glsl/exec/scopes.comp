@@ -1,0 +1,40 @@
+#version 460 core
+// Structs with one name in different scopes, labels that end a switch, constant arrays, images passed to parameters with
+// other access qualifiers, geometric functions of scalars, arrays of arrays of blocks.
+layout(local_size_x = 1) in;
+layout(std430, binding = 0) buffer Results { uint res[]; };
+layout(std430, binding = 1) buffer Input { uint seq[]; };  // seq[i] == i
+layout(binding = 0, rgba32f) uniform image2D im;
+layout(binding = 0) uniform U { vec4 a; } u[2][3];
+int nchecks = 0;
+void check(bool c) { res[1 + nchecks] = c ? 1u : 0u; nchecks++; res[0] = uint(nchecks); }
+struct S { float a; };
+float f() { struct S { vec4 q; int b; }; S s; s.q = vec4(2); s.b = 3; return s.q.x; }
+float g() { struct S { int z; }; S s; s.z = 4; return float(s.z); }
+const vec2 kTable[3] = vec2[3](vec2(1, 2), vec2(3, 4), vec2(5, 6));
+vec2 pick(vec2 t[3], int i) { return t[i]; }
+void put(writeonly image2D i) { imageStore(i, ivec2(0), vec4(7)); }
+vec4 get(readonly image2D i) { return imageLoad(i, ivec2(0)); }
+
+void main() {
+    int one = int(seq[1]);
+    float x = float(one);
+    double d = double(one);
+    S s;
+    s.a = 1.0;
+    check(f() + g() + s.a == 7.0);
+    int r = 0;
+    switch (one) { case 0: r = 5; default: }
+    switch (one) { case 0: r = 5; break; case 1: r++; case 2: ; }
+    check(r == 1);
+    check(kTable[one] == vec2(3, 4) && pick(kTable, one + 1) == vec2(5, 6));
+    vec2 copy[3] = kTable;
+    copy[one] = vec2(0);
+    check(copy[1] == vec2(0) && kTable[one] == vec2(3, 4));
+    put(im);
+    check(get(im) == vec4(7) && imageLoad(im, ivec2(0)) == vec4(7));
+    check(refract(x, -x, 1.0) == 1.0 && reflect(x, -x) == -1.0 && faceforward(x, x, -x) == 1.0);
+    check(reflect(d, -d) == -1.0LF && faceforward(d, d, -d) == 1.0LF && refract(d, -d, 1.0LF) == 1.0LF);
+    check(round(d * 0.49999999999999994LF) == 0.0LF && round(d * 2.5LF) == 3.0LF);
+    check(u.length() == 2 && u[one].length() == 3 && u[one][2].a.y == u[1][one + 1].a.y);
+}

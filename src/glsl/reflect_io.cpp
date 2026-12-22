@@ -190,7 +190,7 @@ void collect(const LinkedProgram& P, Stage s, Storage storage, std::vector<Inter
 // constant indices mark one element, anything else marks them all.
 std::vector<bool> usedArrayElements(const StageCode& sc, const Variable* v, int n) {
     std::vector<bool> used(n, false);
-    bool all = false;
+    bool all = v->type.dims.size() > 1;
     std::function<void(const Expr*)> visit = [&](const Expr* e) {
         if (!e || all) return;
         if (e->kind == EK::Index && e->args.size() >= 2 && e->args[0]->kind == EK::Var && e->args[0]->var == v) {

@@ -756,7 +756,7 @@ void Linker::assignUniforms() {
                 if (v->block->blockQ.layout.binding >= 0) declBinding[key] = v->block->blockQ.layout.binding;
                 blockVars[key].mask |= 1u << s;
                 if (v->type.isArray()) {  // arrays of blocks: which elements this stage references
-                    std::vector<bool> els = usedArrayElements(sc, v, std::max(1, v->type.dims[0]));
+                    std::vector<bool> els = usedArrayElements(sc, v, v->type.totalArrayElements());
                     auto& em = blockElemMask[key];
                     em.resize(std::max(em.size(), els.size()), 0u);
                     for (size_t i = 0; i < els.size(); i++)
@@ -892,8 +892,14 @@ void Linker::assignUniforms() {
             bb.packing = pk;
             bb.rowMajor = rm;
             bb.layout = computeBlockLayout(sd, pk, rm);
-            int n = v->type.isArray() ? v->type.dims[0] : 1;
+            int n = v->type.totalArrayElements();
             bb.count = n;
+            auto element = [&](int i) {  // "[1][2]" for element i of an array of arrays of blocks
+                std::string s;
+                for (size_t d = v->type.dims.size(); d-- > 0; i /= std::max(1, v->type.dims[d]))
+                    s = "[" + std::to_string(i % std::max(1, v->type.dims[d])) + "]" + s;
+                return s;
+            };
             bb.isArray = v->type.isArray();
             auto& list = storage ? refl.storageBlocks : refl.uniformBlocks;
             bb.firstBlock = (int)list.size();
@@ -901,7 +907,7 @@ void Linker::assignUniforms() {
             slot += n;
             for (int i = 0; i < n; i++) {
                 Block b;
-                b.name = v->type.isArray() ? sd.name + "[" + std::to_string(i) + "]" : sd.name;
+                b.name = sd.name + element(i);
                 b.binding = (declBinding.count(key) ? declBinding[key] : 0) + i;
                 b.dataSize = bb.layout->size;
                 b.slot = bb.slot + i;

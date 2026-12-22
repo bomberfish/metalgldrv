@@ -377,6 +377,16 @@ inline bool mgl_eq(ulong4 a, ulong4 b) { return all(mgl_f64_eq(a, b)); }
                                             "; i++) mgl_st_float(p, o + i * s, v[i]); }\n"});
     }
     // --- math helpers -------------------------------------------------------------------
+    c.push_back({{"mgl_faceforward1"}, "inline float mgl_faceforward1(float n, float i, float r) { return r * i < 0.0f ? n : -n; }\n"});
+    c.push_back({{"mgl_reflect1"}, "inline float mgl_reflect1(float i, float n) { return i - 2.0f * n * i * n; }\n"});
+    c.push_back({{"mgl_refract1"}, R"(inline float mgl_refract1(float i, float n, float eta) {
+    float d = n * i, k = 1.0f - eta * eta * (1.0f - d * d);
+    return k < 0.0f ? 0.0f : eta * i - (eta * d + sqrt(k)) * n;
+}
+)"});
+    c.push_back({{"mgl_fence"}, R"(template <typename T> inline auto mgl_fence(T t, int) -> decltype(t.fence()) { t.fence(); }
+template <typename T> inline void mgl_fence(T, long) {}
+)"});
     c.push_back({{"mgl_mod"}, "template <typename T> inline T mgl_mod(T x, T y) { return x - y * floor(x / y); }\n"});
     c.push_back({{"mgl_isign"}, "template <typename T> inline T mgl_isign(T x) { return select(T(0), T(1), x > T(0)) - select(T(0), T(1), x < T(0)); }\n"});
     c.push_back({{"mgl_mcm"}, R"(template <typename T, int C, int R> inline matrix<T, C, R> mgl_mcm(matrix<T, C, R> a, matrix<T, C, R> b) {

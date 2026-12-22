@@ -1,0 +1,60 @@
+#version 460 core
+// Lvalues whose indices have side effects are evaluated once (GLSL 4.60 5.8, 6.1.1), whatever they are made of; matrices
+// increment every component; swizzles can be indexed and assigned to.
+layout(local_size_x = 1) in;
+layout(std430, binding = 0) buffer Results { uint res[]; };
+layout(std430, binding = 1) buffer Input { uint seq[]; };  // seq[i] == i
+layout(std430, binding = 2) buffer B { mat2 m[4]; vec4 v[4]; ivec2 w[4]; double d[4]; float f[8]; vec4 z; } b;
+shared vec4 sh;
+int nchecks = 0;
+void check(bool c) { res[1 + nchecks] = c ? 1u : 0u; nchecks++; res[0] = uint(nchecks); }
+int n = 0;
+int nx() { return n++; }
+void inc(inout float f) { f += 1.0; }
+void next(inout int i, out float f) { i++; f = 5.0; }
+
+void main() {
+    const int one = int(seq[1]);
+    mat2 lm[4];
+    vec4 lv[4];
+    double ld[4];
+    for (int k = 0; k < 4; k++) {
+        b.m[k] = lm[k] = mat2(1.0);
+        b.v[k] = lv[k] = vec4(1);
+        b.w[k] = ivec2(1);
+        b.d[k] = ld[k] = 1.0LF;
+    }
+    int i = one;
+    lm[i++] *= mat2(2.0);          check(i == 2 && lm[1] == mat2(2.0));
+    b.m[i++] *= mat2(2.0);         check(i == 3 && b.m[2] == mat2(2.0));
+    i = one;
+    b.v[i++].xy += vec2(1);        check(i == 2 && b.v[1] == vec4(2, 2, 1, 1));
+    b.w[i++].x++;                  check(i == 3 && b.w[2] == ivec2(2, 1));
+    i = one;
+    b.d[i++] += 1.0LF;             check(i == 2 && b.d[1] == 2.0LF);
+    b.d[i++]++;                    check(i == 3 && b.d[2] == 2.0LF);
+    ld[nx()]++;                    check(n == 1 && ld[0] == 2.0LF);
+    lv[nx()].xz *= 3.0;            check(n == 2 && lv[1] == vec4(3, 1, 3, 1));
+    // out arguments
+    i = one;
+    inc(b.f[i++]);                 check(i == 2);
+    inc(lv[i++].x);                check(i == 3 && lv[2].x == 2.0);
+    i = one;
+    next(i, b.f[i]);               check(i == 2 && b.f[1] == 5.0);
+    n = 0;
+    b.v[nx()][nx()] += 3.0;        check(n == 2 && b.v[0].y == 4.0);
+    // matrices
+    mat3 m = mat3(1.0) * float(one);
+    m++;                           check(m[0][0] == 2.0 && m[0][1] == 1.0);
+    --b.m[0];                      check(b.m[0][0][0] == 0.0 && b.m[0][1][0] == -1.0);
+    // swizzles
+    vec4 v = vec4(1, 2, 3, 4);
+    v.zyx[one + 1] = 9.0;          check(v == vec4(9, 2, 3, 4));
+    v.wzyx.xy = vec2(7, 8);        check(v == vec4(9, 2, 8, 7));
+    b.z = vec4(0);
+    b.z.zyx[one] = 9.0;            check(b.z == vec4(0, 9, 0, 0));
+    b.z.wzyx.xw += vec2(7, 8);     check(b.z == vec4(8, 9, 0, 7));
+    sh = vec4(0);
+    sh.wz[one] = 2.0;
+    sh.yx++;                       check(sh == vec4(1, 1, 2, 0));
+}

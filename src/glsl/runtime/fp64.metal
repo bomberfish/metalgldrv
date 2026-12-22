@@ -507,8 +507,9 @@ inline ulong mgl_f64_round(ulong a) {
     int e = mgl_f64_expf(a);
     if (e >= 1075) return a;
     ulong sign = a & MGL_F64_SIGN;
-    ulong hv = 0x3FE0000000000000ul;
-    return mgl_f64_trunc(mgl_f64_add(a & ~MGL_F64_SIGN, hv)) | sign;
+    ulong m = a & ~MGL_F64_SIGN, t = mgl_f64_trunc(m);  // trunc(m + 0.5) would round 0.49999999999999994 up
+    if (!mgl_f64_lt(mgl_f64_sub(m, t), 0x3FE0000000000000ul)) t = mgl_f64_add(t, MGL_F64_ONE);
+    return t | sign;
 }
 
 inline ulong mgl_f64_fract(ulong a) { return mgl_f64_sub(a, mgl_f64_floor(a)); }
@@ -750,6 +751,16 @@ inline ulong3 mgl_f64_cross(ulong3 a, ulong3 b) {
 }
 template <int N> inline vec<ulong, N> mgl_f64_faceforward(vec<ulong, N> n, vec<ulong, N> i, vec<ulong, N> nref) {
     return mgl_f64_lt(mgl_f64_dot(nref, i), 0ul) ? n : mgl_f64_neg(n);
+}
+inline ulong mgl_f64_faceforward(ulong n, ulong i, ulong nref) { return mgl_f64_lt(mgl_f64_mul(nref, i), 0ul) ? n : mgl_f64_neg(n); }
+inline ulong mgl_f64_reflect(ulong i, ulong n) {
+    return mgl_f64_sub(i, mgl_f64_mul(n, mgl_f64_mul(0x4000000000000000ul, mgl_f64_mul(n, i))));
+}
+inline ulong mgl_f64_refract(ulong i, ulong n, ulong eta) {
+    ulong d = mgl_f64_mul(n, i);
+    ulong k = mgl_f64_sub(MGL_F64_ONE, mgl_f64_mul(mgl_f64_mul(eta, eta), mgl_f64_sub(MGL_F64_ONE, mgl_f64_mul(d, d))));
+    if (mgl_f64_lt(k, 0ul)) return 0ul;
+    return mgl_f64_sub(mgl_f64_mul(i, eta), mgl_f64_mul(n, mgl_f64_add(mgl_f64_mul(eta, d), mgl_f64_sqrt(k))));
 }
 template <int N> inline vec<ulong, N> mgl_f64_reflect(vec<ulong, N> i, vec<ulong, N> n) {
     ulong d = mgl_f64_mul(0x4000000000000000ul, mgl_f64_dot(n, i));
