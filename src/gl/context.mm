@@ -98,6 +98,7 @@ Context::~Context() {
     releaseDrawCaches(this);
     mglCompatDestroy(this);
     delete pipelines_;
+    retireUploads();
     for (auto& [s, b] : uploadRetired_) dev->releaseAfter(b, s);
     if (uploadChunk_.buffer) dev->releaseAfter(uploadChunk_.buffer, lastWorkSerial_);
 }
