@@ -781,18 +781,9 @@ static void doClear(Context* ctx, bool color, int colorDB, const float* fval, co
     bool doStencil = stencil && p.stencil.tex && (ctx->stencil[0].writeMask & 0xff) != 0;
     if (!dbMask && !doDepth && !doStencil) return;
     // Scissor (index 0)
-    bool scissored = false;
-    MTLScissorRect sc = {0, 0, (NSUInteger)p.width, (NSUInteger)p.height};
-    if (ctx->scissorEnabled & 1) {
-        int x0 = std::max(0, ctx->scissor[0][0]), y0 = std::max(0, ctx->scissor[0][1]);
-        int x1 = std::min(p.width, ctx->scissor[0][0] + ctx->scissor[0][2]);
-        int y1 = std::min(p.height, ctx->scissor[0][1] + ctx->scissor[0][3]);
-        if (x1 <= x0 || y1 <= y0) return;
-        if (x0 > 0 || y0 > 0 || x1 < p.width || y1 < p.height) {
-            scissored = true;
-            sc = {(NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0), (NSUInteger)(y1 - y0)};
-        }
-    }
+    MTLScissorRect sc = ctx->scissorRect(0, p.width, p.height);
+    if (!sc.width) return;
+    bool scissored = sc.width < (NSUInteger)p.width || sc.height < (NSUInteger)p.height;
     bool fullMasks = true;
     for (int i = 0; i < kMaxDrawBuffers; i++)
         if ((dbMask & (1u << i)) && ctx->blend[i].colorMask != 0xF) fullMasks = false;

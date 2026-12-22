@@ -103,14 +103,7 @@ static void applyDynamicState(Context* ctx, E e, GLenum mode, bool viewportArray
         vp.height = std::max(0.0f, ctx->viewport[i][3]);
         vp.znear = ctx->depthRange[i][0];
         vp.zfar = ctx->depthRange[i][1];
-        MTLScissorRect sc = {0, 0, (NSUInteger)p.width, (NSUInteger)p.height};
-        if (ctx->scissorEnabled & (1u << i)) {
-            int x0 = std::clamp(ctx->scissor[i][0], 0, p.width), y0 = std::clamp(ctx->scissor[i][1], 0, p.height);
-            int x1 = std::clamp(ctx->scissor[i][0] + ctx->scissor[i][2], 0, p.width);
-            int y1 = std::clamp(ctx->scissor[i][1] + ctx->scissor[i][3], 0, p.height);
-            sc = {(NSUInteger)x0, (NSUInteger)y0, (NSUInteger)std::max(0, x1 - x0), (NSUInteger)std::max(0, y1 - y0)};
-        }
-        scs[i] = sc;
+        scs[i] = ctx->scissorRect(i, p.width, p.height);
     }
     if (es.numViewports != n || memcmp(es.vp, vps, sizeof(MTLViewport) * n) != 0) {
         if (n == 1) [e setViewport:vps[0]];

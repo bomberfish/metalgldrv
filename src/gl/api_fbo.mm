@@ -1327,11 +1327,9 @@ API void APIENTRY glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, 
         bp.what = what;
         if (ctx->scissorEnabled & 1) {
             int dw = std::max(1, (int)dst.width >> dlevel), dh = std::max(1, (int)dst.height >> dlevel);
-            int x0 = std::clamp(ctx->scissor[0][0], 0, dw), y0 = std::clamp(ctx->scissor[0][1], 0, dh);
-            int x1 = std::clamp(ctx->scissor[0][0] + ctx->scissor[0][2], 0, dw), y1 = std::clamp(ctx->scissor[0][1] + ctx->scissor[0][3], 0, dh);
-            if (x1 <= x0 || y1 <= y0) return;
             bp.scissored = true;
-            bp.scissor = {(NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0), (NSUInteger)(y1 - y0)};
+            bp.scissor = ctx->scissorRect(0, dw, dh);
+            if (!bp.scissor.width) return;
         }
         // Fast path: identical rects/formats -> straight copy.
         bool sameSize = sx1 - sx0 == dx1 - dx0 && sy1 - sy0 == dy1 - dy0 && sx1 > sx0 && sy1 > sy0;

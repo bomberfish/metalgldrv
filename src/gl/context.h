@@ -253,6 +253,8 @@ public:
     float depthRange[kMaxViewports][2];
     int scissor[kMaxViewports][4];
     uint32_t scissorEnabled = 0;  // bit per viewport
+    // Scissor box i within a width x height target (0 x 0 when they don't overlap), the whole target when its test is off.
+    MTLScissorRect scissorRect(int i, int width, int height) const;
     float clearColor[4] = {0, 0, 0, 0};
     double clearDepth = 1.0;
     GLint clearStencil = 0;

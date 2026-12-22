@@ -1,6 +1,8 @@
 // End-to-end draw tests (GLSL -> MSL -> Metal 4).
 #include "harness.h"
 #include <cmath>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <vector>
 
 static const char* kVS = R"(#version 330 core
@@ -747,5 +749,30 @@ void main() { s_frag_data_0 = vec4(0, 0.5, 0, 1); s_frag_data_1 = vec4(0.25, 0.2
     glDeleteFramebuffers(1, &fb);
     glDeleteTextures(2, tex);
     glDeleteVertexArrays(1, &vao);
+    CHECK_GL();
+}
+
+// x + width beyond INT_MAX: the scissor box reaches past the framebuffer instead of clipping everything.
+TEST(scissor_box_overflow) {
+    GLuint p = compileProgram(kVS, kFS);
+    Vtx v[3] = {{-1, -1, 1, 0, 0, 1}, {3, -1, 1, 0, 0, 1}, {-1, 3, 1, 0, 0, 1}};
+    GLuint vbo, vao = makeVao(v, 3, &vbo);
+    glDisable(GL_SCISSOR_TEST);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(10, 10, 0x7fffffff, 0x7fffffff);
+    glUseProgram(p);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    CHECK_PIXEL(30, 30, 255, 0, 0, 255);
+    CHECK_PIXEL(5, 30, 0, 0, 0, 255);
+    glClearColor(0, 1, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    CHECK_PIXEL(30, 30, 0, 255, 0, 255);
+    CHECK_PIXEL(5, 30, 0, 0, 0, 255);
+    glDisable(GL_SCISSOR_TEST);
+    glDeleteBuffers(1, &vbo);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(p);
     CHECK_GL();
 }

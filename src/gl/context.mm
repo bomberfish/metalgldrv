@@ -182,6 +182,16 @@ Texture* Context::boundTexture(GLenum target) {
     return textures[activeTexture][idx].get();
 }
 
+MTLScissorRect Context::scissorRect(int i, int width, int height) const {
+    if (!(scissorEnabled & (1u << i))) return {0, 0, (NSUInteger)width, (NSUInteger)height};
+    // 64-bit: the box may reach past INT_MAX
+    auto clip = [](int64_t v, int max) { return (int)std::clamp<int64_t>(v, 0, max); };
+    int x0 = clip(scissor[i][0], width), x1 = clip((int64_t)scissor[i][0] + scissor[i][2], width);
+    int y0 = clip(scissor[i][1], height), y1 = clip((int64_t)scissor[i][1] + scissor[i][3], height);
+    if (x1 <= x0 || y1 <= y0) return {0, 0, 0, 0};
+    return {(NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0), (NSUInteger)(y1 - y0)};
+}
+
 Texture* Context::texForUnit(int unit, int targetIdx) { return textures[unit][targetIdx].get(); }
 
 Ref<Buffer>* Context::bufferBindingRef(GLenum target) {
