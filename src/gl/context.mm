@@ -784,11 +784,11 @@ void Context::finish() {
     else dev->waitIdle();
 }
 
-void Context::waitForResource(uint64_t lastUse) {
+void Context::waitForResource(uint64_t lastUse, uint64_t timeoutNs) {
     if (lastUse == 0) return;
     MGL_STAT_CALLER("gpu-wait");
     if ((cb_ && lastUse == serial_) || (tessSeg.open && lastUse == tessSeg.serial)) flush();
-    dev->waitFor(lastUse);
+    dev->waitFor(lastUse, timeoutNs);
 }
 
 // ---------------------------------------------------------------------------

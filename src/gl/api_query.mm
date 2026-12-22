@@ -551,7 +551,7 @@ API GLenum APIENTRY glClientWaitSync(GLsync sync, GLbitfield flags, GLuint64 tim
     if (s->signaled()) return GL_ALREADY_SIGNALED;
     if ((flags & GL_SYNC_FLUSH_COMMANDS_BIT) || timeout > 0) ctx->flushIfPending(s->serial);
     if (timeout == 0) return s->signaled() ? GL_ALREADY_SIGNALED : GL_TIMEOUT_EXPIRED;
-    ctx->waitForResource(s->serial);
+    ctx->waitForResource(s->serial, timeout);
     return s->signaled() ? GL_CONDITION_SATISFIED : GL_TIMEOUT_EXPIRED;
 }
 

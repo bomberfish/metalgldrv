@@ -9,8 +9,8 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <cstring>
+#include <map>
 #include <mutex>
-#include <set>
 #include <thread>
 #include "gl/context.h"
 #include "gl/procs.h"
@@ -38,28 +38,29 @@ const Config kConfigs[] = {
 };
 const int kNumConfigs = sizeof(kConfigs) / sizeof(kConfigs[0]);
 
-struct EGLSurfaceImpl {
+struct EGLSurfaceImpl : RefCounted {
     Ref<Surface> surf;
     const Config* config;
     bool pbuffer;
     EGLint swapBehavior = EGL_BUFFER_DESTROYED;
 };
 
-struct EGLContextImpl {
+struct EGLContextImpl : RefCounted {
     Ref<Context> ctx;
     const Config* config;
     EGLint clientVersion;
     EGLenum api;
     EGLint major, minor, profileMask;
-    bool boundAnywhere = false;
+    bool boundAnywhere = false;  // Display::mutex guards these two
     std::thread::id boundThread;
 };
 
 struct Display {
     bool initialized = false;
     std::mutex mutex;
-    std::set<EGLSurfaceImpl*> surfaces;
-    std::set<EGLContextImpl*> contexts;
+    // Existing handles. What is current on a thread lives on until it no longer is (EGLThreadState holds references).
+    std::map<void*, Ref<EGLSurfaceImpl>> surfaces;
+    std::map<void*, Ref<EGLContextImpl>> contexts;
 };
 
 Display g_display;
@@ -68,11 +69,24 @@ const EGLDisplay kDisplay = (EGLDisplay)&g_display;
 struct EGLThreadState {
     EGLint error = EGL_SUCCESS;
     EGLenum api = EGL_OPENGL_ES_API;
-    EGLContextImpl* ctx = nullptr;
-    EGLSurfaceImpl* draw = nullptr;
-    EGLSurfaceImpl* read = nullptr;
+    Ref<EGLContextImpl> ctx;
+    Ref<EGLSurfaceImpl> draw, read;
+    ~EGLThreadState();
 };
 thread_local EGLThreadState t_egl;
+
+// A thread that ends with a context current releases it: other threads can use it then.
+EGLThreadState::~EGLThreadState() {
+    if (!ctx) return;
+    {
+        std::lock_guard<std::mutex> g(g_display.mutex);
+        ctx->boundAnywhere = false;
+    }
+    @autoreleasepool {
+        draw = read = nullptr;
+        ctx = nullptr;
+    }
+}
 
 template <typename T>
 T fail(EGLint err, T ret) {
@@ -92,14 +106,40 @@ const Config* configFromHandle(EGLConfig c) {
     return nullptr;
 }
 
-EGLSurfaceImpl* surfaceFromHandle(EGLSurface s) {
-    auto* p = (EGLSurfaceImpl*)s;
-    return g_display.surfaces.count(p) ? p : nullptr;
+// The object of a handle (null: none). The caller's reference keeps it if another thread destroys it meanwhile.
+Ref<EGLSurfaceImpl> surfaceFromHandle(EGLSurface s) {
+    if (s != EGL_NO_SURFACE && (t_egl.draw == (EGLSurfaceImpl*)s)) return t_egl.draw;
+    if (s != EGL_NO_SURFACE && (t_egl.read == (EGLSurfaceImpl*)s)) return t_egl.read;
+    std::lock_guard<std::mutex> g(g_display.mutex);
+    auto it = g_display.surfaces.find(s);
+    return it == g_display.surfaces.end() ? Ref<EGLSurfaceImpl>() : it->second;
 }
 
-EGLContextImpl* contextFromHandle(EGLContext c) {
-    auto* p = (EGLContextImpl*)c;
-    return g_display.contexts.count(p) ? p : nullptr;
+Ref<EGLContextImpl> contextFromHandle(EGLContext c) {
+    if (c != EGL_NO_CONTEXT && t_egl.ctx == (EGLContextImpl*)c) return t_egl.ctx;
+    std::lock_guard<std::mutex> g(g_display.mutex);
+    auto it = g_display.contexts.find(c);
+    return it == g_display.contexts.end() ? Ref<EGLContextImpl>() : it->second;
+}
+
+// The handle of a new object.
+template <typename T>
+void* addHandle(std::map<void*, Ref<T>>& map, const Ref<T>& p) {
+    std::lock_guard<std::mutex> g(g_display.mutex);
+    map[p.get()] = p;
+    return p.get();
+}
+
+// Ends the life of a handle; false: there is no such object.
+template <typename T>
+bool removeHandle(std::map<void*, Ref<T>>& map, void* handle) {
+    std::lock_guard<std::mutex> g(g_display.mutex);
+    auto it = map.find(handle);
+    if (it == map.end()) return false;
+    @autoreleasepool {  // releasing Metal objects autoreleases (mtl/device.h)
+        map.erase(it);
+    }
+    return true;
 }
 
 EGLint configAttrib(const Config* c, EGLint attr, bool* ok) {
@@ -188,7 +228,7 @@ EGLAPI_EXPORT EGLBoolean EGLAPIENTRY eglTerminate(EGLDisplay dpy) {
 
 EGLAPI_EXPORT const char* EGLAPIENTRY eglQueryString(EGLDisplay dpy, EGLint name) {
     if (dpy == EGL_NO_DISPLAY && name == EGL_EXTENSIONS)
-        return "EGL_EXT_client_extensions EGL_EXT_platform_base EGL_KHR_client_get_all_proc_addresses EGL_KHR_debug";
+        return "EGL_EXT_client_extensions EGL_EXT_platform_base EGL_KHR_client_get_all_proc_addresses";
     if (!validDisplay(dpy)) return nullptr;
     switch (name) {
     case EGL_VENDOR: return "metalgldrv";
@@ -278,14 +318,12 @@ static EGLSurface createWindowSurface(EGLDisplay dpy, EGLConfig config, void* wi
     if ([NSThread isMainThread]) layer = layerFromNative(win);
     else dispatch_sync(dispatch_get_main_queue(), ^{ layer = layerFromNative(win); });
     if (!layer) return fail(EGL_BAD_NATIVE_WINDOW, EGL_NO_SURFACE);
-    auto* s = new EGLSurfaceImpl();
+    Ref<EGLSurfaceImpl> s = new EGLSurfaceImpl();
     s->surf = newWindowSurface(surfaceFormat(c), layer, srgb);
     s->config = c;
     s->pbuffer = false;
-    std::lock_guard<std::mutex> g(g_display.mutex);
-    g_display.surfaces.insert(s);
     MGL_INFO("window surface %dx%d", s->surf->width, s->surf->height);
-    return (EGLSurface)s;
+    return (EGLSurface)addHandle(g_display.surfaces, s);
 }
 
 static bool attribSRGB(const EGLint* attrib_list) {
@@ -322,7 +360,7 @@ EGLAPI_EXPORT EGLSurface EGLAPIENTRY eglCreatePbufferSurface(EGLDisplay dpy, EGL
         if (a[0] == EGL_HEIGHT) h = a[1];
     }
     if (w < 0 || h < 0) return fail(EGL_BAD_PARAMETER, EGL_NO_SURFACE);
-    auto* s = new EGLSurfaceImpl();
+    Ref<EGLSurfaceImpl> s = new EGLSurfaceImpl();
     s->surf = newDefaultSurface(surfaceFormat(c));
     if (attribSRGB(attrib_list)) {
         s->surf->srgbCapable = true;
@@ -334,9 +372,12 @@ EGLAPI_EXPORT EGLSurface EGLAPIENTRY eglCreatePbufferSurface(EGLDisplay dpy, EGL
     if (w == 0 || h == 0) s->surf->resize(1, 1);
     s->config = c;
     s->pbuffer = true;
-    std::lock_guard<std::mutex> g(g_display.mutex);
-    g_display.surfaces.insert(s);
-    return (EGLSurface)s;
+    return (EGLSurface)addHandle(g_display.surfaces, s);
+}
+
+EGLAPI_EXPORT EGLSurface EGLAPIENTRY eglCreatePlatformPixmapSurface(EGLDisplay dpy, EGLConfig config, void* native_pixmap,
+                                                                    const EGLAttrib* attrib_list) {
+    return fail(EGL_BAD_MATCH, EGL_NO_SURFACE);
 }
 
 EGLAPI_EXPORT EGLSurface EGLAPIENTRY eglCreatePixmapSurface(EGLDisplay dpy, EGLConfig config, EGLNativePixmapType pixmap,
@@ -346,19 +387,12 @@ EGLAPI_EXPORT EGLSurface EGLAPIENTRY eglCreatePixmapSurface(EGLDisplay dpy, EGLC
 
 EGLAPI_EXPORT EGLBoolean EGLAPIENTRY eglDestroySurface(EGLDisplay dpy, EGLSurface surface) {
     if (!validDisplay(dpy)) return EGL_FALSE;
-    std::lock_guard<std::mutex> g(g_display.mutex);
-    EGLSurfaceImpl* s = surfaceFromHandle(surface);
-    if (!s) return fail(EGL_BAD_SURFACE, EGL_FALSE);
-    g_display.surfaces.erase(s);
-    @autoreleasepool {  // releasing Metal objects autoreleases (mtl/device.h)
-        delete s;  // Surface itself is refcounted; contexts still bound keep it alive
-    }
-    return EGL_TRUE;
+    return removeHandle(g_display.surfaces, surface) ? EGL_TRUE : fail(EGL_BAD_SURFACE, EGL_FALSE);
 }
 
 EGLAPI_EXPORT EGLBoolean EGLAPIENTRY eglQuerySurface(EGLDisplay dpy, EGLSurface surface, EGLint attribute, EGLint* value) {
     if (!validDisplay(dpy)) return EGL_FALSE;
-    EGLSurfaceImpl* s = surfaceFromHandle(surface);
+    Ref<EGLSurfaceImpl> s = surfaceFromHandle(surface);
     if (!s) return fail(EGL_BAD_SURFACE, EGL_FALSE);
     if (!s->pbuffer) s->surf->syncSizeFromLayer();
     switch (attribute) {
@@ -379,7 +413,7 @@ EGLAPI_EXPORT EGLBoolean EGLAPIENTRY eglQuerySurface(EGLDisplay dpy, EGLSurface 
 
 EGLAPI_EXPORT EGLBoolean EGLAPIENTRY eglSurfaceAttrib(EGLDisplay dpy, EGLSurface surface, EGLint attribute, EGLint value) {
     if (!validDisplay(dpy)) return EGL_FALSE;
-    EGLSurfaceImpl* s = surfaceFromHandle(surface);
+    Ref<EGLSurfaceImpl> s = surfaceFromHandle(surface);
     if (!s) return fail(EGL_BAD_SURFACE, EGL_FALSE);
     if (attribute == EGL_SWAP_BEHAVIOR) {
         s->swapBehavior = value;
@@ -440,17 +474,17 @@ EGLAPI_EXPORT EGLContext EGLAPIENTRY eglCreateContext(EGLDisplay dpy, EGLConfig 
         core = true;
     if (const char* p = getenv("METALGLDRV_PROFILE")) core = strcmp(p, "core") == 0;
     if (t_egl.api == EGL_OPENGL_API && major > 4) return fail(EGL_BAD_MATCH, EGL_NO_CONTEXT);
-    if (t_egl.api == EGL_OPENGL_API && major == 4 && minor > 6) return fail(EGL_BAD_MATCH, EGL_NO_CONTEXT);
+    if (t_egl.api == EGL_OPENGL_API && ((major == 4 && minor > 6) || (major == 3 && minor > 3))) return fail(EGL_BAD_MATCH, EGL_NO_CONTEXT);
 
     Ref<ShareGroup> share;
     if (share_context != EGL_NO_CONTEXT) {
-        EGLContextImpl* sc = contextFromHandle(share_context);
+        Ref<EGLContextImpl> sc = contextFromHandle(share_context);
         if (!sc) return fail(EGL_BAD_CONTEXT, EGL_NO_CONTEXT);
         share = sc->ctx->share;
     } else {
         share = new ShareGroup();
     }
-    auto* impl = new EGLContextImpl();
+    Ref<EGLContextImpl> impl = new EGLContextImpl();
     impl->ctx = new Context(share, 4, 6, core, debug, fwd, robust, noError);
     impl->ctx->loseContextOnReset = loseOnReset;
     impl->config = c;
@@ -459,72 +493,36 @@ EGLAPI_EXPORT EGLContext EGLAPIENTRY eglCreateContext(EGLDisplay dpy, EGLConfig 
     impl->major = major;
     impl->minor = minor;
     impl->profileMask = core ? EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT : EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT;
-    std::lock_guard<std::mutex> g(g_display.mutex);
-    g_display.contexts.insert(impl);
     MGL_INFO("created GL 4.6 %s context (requested %d.%d)", core ? "core" : "compatibility", major, minor);
-    return (EGLContext)impl;
+    return (EGLContext)addHandle(g_display.contexts, impl);
 }
 
 EGLAPI_EXPORT EGLBoolean EGLAPIENTRY eglDestroyContext(EGLDisplay dpy, EGLContext ctx) {
     if (!validDisplay(dpy)) return EGL_FALSE;
-    std::lock_guard<std::mutex> g(g_display.mutex);
-    EGLContextImpl* c = contextFromHandle(ctx);
-    if (!c) return fail(EGL_BAD_CONTEXT, EGL_FALSE);
-    g_display.contexts.erase(c);
-    if (t_egl.ctx == c) {
-        // Stays alive until released by eglMakeCurrent.
-        return EGL_TRUE;
-    }
-    @autoreleasepool {  // releasing Metal objects autoreleases (mtl/device.h)
-        delete c;
-    }
-    return EGL_TRUE;
+    return removeHandle(g_display.contexts, ctx) ? EGL_TRUE : fail(EGL_BAD_CONTEXT, EGL_FALSE);
 }
 
 EGLAPI_EXPORT EGLBoolean EGLAPIENTRY eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface read, EGLContext ctx) {
     if (dpy != kDisplay) return fail(EGL_BAD_DISPLAY, EGL_FALSE);
     if (ctx == EGL_NO_CONTEXT && (draw != EGL_NO_SURFACE || read != EGL_NO_SURFACE)) return fail(EGL_BAD_MATCH, EGL_FALSE);
-    EGLContextImpl* c = nullptr;
-    EGLSurfaceImpl *d = nullptr, *r = nullptr;
-    {
+    Ref<EGLContextImpl> c, old = t_egl.ctx;
+    Ref<EGLSurfaceImpl> d, r;
+    if (ctx != EGL_NO_CONTEXT && !(c = contextFromHandle(ctx))) return fail(EGL_BAD_CONTEXT, EGL_FALSE);
+    if (draw != EGL_NO_SURFACE && !(d = surfaceFromHandle(draw))) return fail(EGL_BAD_SURFACE, EGL_FALSE);
+    if (read != EGL_NO_SURFACE && !(r = surfaceFromHandle(read))) return fail(EGL_BAD_SURFACE, EGL_FALSE);
+    if (c) {
         std::lock_guard<std::mutex> g(g_display.mutex);
-        if (ctx != EGL_NO_CONTEXT) {
-            c = contextFromHandle(ctx);
-            if (!c && (EGLContextImpl*)ctx != t_egl.ctx) return fail(EGL_BAD_CONTEXT, EGL_FALSE);
-            if (!c) c = t_egl.ctx;
-        }
-        if (draw != EGL_NO_SURFACE) {
-            d = surfaceFromHandle(draw);
-            if (!d) return fail(EGL_BAD_SURFACE, EGL_FALSE);
-        }
-        if (read != EGL_NO_SURFACE) {
-            r = surfaceFromHandle(read);
-            if (!r) return fail(EGL_BAD_SURFACE, EGL_FALSE);
-        }
-        if (c && c->boundAnywhere && c->boundThread != std::this_thread::get_id()) return fail(EGL_BAD_ACCESS, EGL_FALSE);
+        if (c->boundAnywhere && c->boundThread != std::this_thread::get_id()) return fail(EGL_BAD_ACCESS, EGL_FALSE);
+        c->boundAnywhere = true;
+        c->boundThread = std::this_thread::get_id();
     }
-    EGLContextImpl* old = t_egl.ctx;
     if (old && old != c) {
         old->ctx->flush();
         old->ctx->bindSurfaces(nullptr, nullptr);
+        std::lock_guard<std::mutex> g(g_display.mutex);
         old->boundAnywhere = false;
-        bool orphaned;
-        {
-            std::lock_guard<std::mutex> g(g_display.mutex);
-            orphaned = !g_display.contexts.count(old);
-        }
-        if (orphaned) {
-            @autoreleasepool {
-                delete old;
-            }
-        }
     }
-    t_egl.ctx = c;
-    t_egl.draw = d;
-    t_egl.read = r;
     if (c) {
-        c->boundAnywhere = true;
-        c->boundThread = std::this_thread::get_id();
         if (d && !d->pbuffer) d->surf->syncSizeFromLayer();
         if (r && !r->pbuffer && r != d) r->surf->syncSizeFromLayer();
         c->ctx->bindSurfaces(d ? d->surf.get() : nullptr, r ? r->surf.get() : nullptr);
@@ -532,14 +530,20 @@ EGLAPI_EXPORT EGLBoolean EGLAPIENTRY eglMakeCurrent(EGLDisplay dpy, EGLSurface d
     } else {
         setCurrentContext(nullptr);
     }
+    @autoreleasepool {  // the last references of what was destroyed while current
+        t_egl.ctx = c;
+        t_egl.draw = d;
+        t_egl.read = r;
+        old = nullptr;
+    }
     return EGL_TRUE;
 }
 
-EGLAPI_EXPORT EGLContext EGLAPIENTRY eglGetCurrentContext(void) { return t_egl.ctx ? (EGLContext)t_egl.ctx : EGL_NO_CONTEXT; }
+EGLAPI_EXPORT EGLContext EGLAPIENTRY eglGetCurrentContext(void) { return (EGLContext)t_egl.ctx.get(); }
 
 EGLAPI_EXPORT EGLSurface EGLAPIENTRY eglGetCurrentSurface(EGLint readdraw) {
-    if (readdraw == EGL_DRAW) return t_egl.draw ? (EGLSurface)t_egl.draw : EGL_NO_SURFACE;
-    if (readdraw == EGL_READ) return t_egl.read ? (EGLSurface)t_egl.read : EGL_NO_SURFACE;
+    if (readdraw == EGL_DRAW) return (EGLSurface)t_egl.draw.get();
+    if (readdraw == EGL_READ) return (EGLSurface)t_egl.read.get();
     return fail(EGL_BAD_PARAMETER, EGL_NO_SURFACE);
 }
 
@@ -547,7 +551,7 @@ EGLAPI_EXPORT EGLDisplay EGLAPIENTRY eglGetCurrentDisplay(void) { return t_egl.c
 
 EGLAPI_EXPORT EGLBoolean EGLAPIENTRY eglQueryContext(EGLDisplay dpy, EGLContext ctx, EGLint attribute, EGLint* value) {
     if (!validDisplay(dpy)) return EGL_FALSE;
-    EGLContextImpl* c = contextFromHandle(ctx);
+    Ref<EGLContextImpl> c = contextFromHandle(ctx);
     if (!c) return fail(EGL_BAD_CONTEXT, EGL_FALSE);
     switch (attribute) {
     case EGL_CONFIG_ID: *value = c->config ? c->config->id : 0; break;
@@ -561,7 +565,7 @@ EGLAPI_EXPORT EGLBoolean EGLAPIENTRY eglQueryContext(EGLDisplay dpy, EGLContext 
 
 EGLAPI_EXPORT EGLBoolean EGLAPIENTRY eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
     if (!validDisplay(dpy)) return EGL_FALSE;
-    EGLSurfaceImpl* s = surfaceFromHandle(surface);
+    Ref<EGLSurfaceImpl> s = surfaceFromHandle(surface);
     if (!s) return fail(EGL_BAD_SURFACE, EGL_FALSE);
     if (!t_egl.ctx || t_egl.draw != s) return fail(EGL_BAD_SURFACE, EGL_FALSE);
     Context* ctx = t_egl.ctx->ctx.get();
@@ -582,7 +586,8 @@ EGLAPI_EXPORT EGLBoolean EGLAPIENTRY eglSwapInterval(EGLDisplay dpy, EGLint inte
 
 EGLAPI_EXPORT EGLBoolean EGLAPIENTRY eglReleaseThread(void) {
     eglMakeCurrent(kDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-    t_egl = EGLThreadState();
+    t_egl.error = EGL_SUCCESS;
+    t_egl.api = EGL_OPENGL_ES_API;
     return EGL_TRUE;
 }
 
@@ -620,8 +625,7 @@ EGLAPI_EXPORT EGLint EGLAPIENTRY eglClientWaitSync(EGLDisplay dpy, EGLSync sync,
     if (!s) return fail(EGL_BAD_PARAMETER, EGL_FALSE);
     if (s->sync->signaled()) return EGL_CONDITION_SATISFIED;
     if (timeout == 0) return EGL_TIMEOUT_EXPIRED;
-    Device::get()->waitFor(s->sync->serial);
-    return EGL_CONDITION_SATISFIED;
+    return Device::get()->waitFor(s->sync->serial, timeout) ? EGL_CONDITION_SATISFIED : EGL_TIMEOUT_EXPIRED;
 }
 
 EGLAPI_EXPORT EGLBoolean EGLAPIENTRY eglGetSyncAttrib(EGLDisplay dpy, EGLSync sync, EGLint attribute, EGLAttrib* value) {
@@ -650,6 +654,12 @@ EGLAPI_EXPORT EGLBoolean EGLAPIENTRY eglDestroySyncKHR(EGLDisplay dpy, EGLSyncKH
 EGLAPI_EXPORT EGLint EGLAPIENTRY eglClientWaitSyncKHR(EGLDisplay dpy, EGLSyncKHR sync, EGLint flags, EGLTimeKHR timeout) {
     return eglClientWaitSync(dpy, (EGLSync)sync, flags, timeout);
 }
+EGLAPI_EXPORT EGLBoolean EGLAPIENTRY eglGetSyncAttribKHR(EGLDisplay dpy, EGLSyncKHR sync, EGLint attribute, EGLint* value) {
+    EGLAttrib v;
+    if (!eglGetSyncAttrib(dpy, (EGLSync)sync, attribute, &v)) return EGL_FALSE;
+    *value = (EGLint)v;
+    return EGL_TRUE;
+}
 
 extern "C" __eglMustCastToProperFunctionPointerType eglGetProcAddress(const char* procname) __attribute__((visibility("default")));
 
@@ -668,7 +678,7 @@ const EGLProc kEGLProcs[] = {
     P(eglGetCurrentDisplay), P(eglQueryContext), P(eglSwapBuffers), P(eglSwapInterval), P(eglReleaseThread),
     P(eglBindTexImage), P(eglReleaseTexImage), P(eglCopyBuffers), P(eglCreatePbufferFromClientBuffer), P(eglCreateSync),
     P(eglDestroySync), P(eglClientWaitSync), P(eglGetSyncAttrib), P(eglWaitSync), P(eglCreateImage), P(eglDestroyImage),
-    P(eglCreateSyncKHR), P(eglDestroySyncKHR), P(eglClientWaitSyncKHR), P(eglGetProcAddress),
+    P(eglCreateSyncKHR), P(eglDestroySyncKHR), P(eglClientWaitSyncKHR), P(eglGetSyncAttribKHR), P(eglCreatePlatformPixmapSurface), P(eglGetProcAddress),
 };
 #undef P
 }  // namespace

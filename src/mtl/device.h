@@ -101,7 +101,8 @@ public:
     // (watermark, completed serials above it, oldest submitted serial still pending, next serial): for stats
     void completionState(uint64_t out[4]);
     bool isComplete(uint64_t serial);
-    void waitFor(uint64_t serial);
+    // Waits until the GPU has finished `serial`, at most timeoutNs; whether it has.
+    bool waitFor(uint64_t serial, uint64_t timeoutNs = UINT64_MAX);
     void waitIdle();
     // GPU execution interval (host time, seconds) of a completed serial; false if unknown.
     bool gpuTimes(uint64_t serial, double* start, double* end);

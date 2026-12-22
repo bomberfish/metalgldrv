@@ -218,19 +218,23 @@ void Device::markComplete(uint64_t serial, NSError* error, double gpuStart, doub
     cv_.notify_all();
 }
 
-void Device::waitFor(uint64_t serial) {
-    if (serial == 0) return;
+bool Device::waitFor(uint64_t serial, uint64_t timeoutNs) {
+    if (serial == 0) return true;
     {
         std::unique_lock<std::mutex> lk(mutex_);
         if (!isCompleteLocked(serial) && !submitted_.count(serial)) {
             // Recorded by a context that has not flushed yet; GL leaves this undefined.
             MGL_WARN("waiting on unsubmitted serial %llu", (unsigned long long)serial);
-            return;
+            return false;
         }
-        if (!cv_.wait_for(lk, std::chrono::seconds(10), [&] { return isCompleteLocked(serial); }))
-            MGL_ERR("GPU wait for serial %llu timed out", (unsigned long long)serial);
+        const uint64_t limit = 10'000'000'000;
+        if (!cv_.wait_for(lk, std::chrono::nanoseconds(std::min(timeoutNs, limit)), [&] { return isCompleteLocked(serial); })) {
+            if (timeoutNs >= limit) MGL_ERR("GPU wait for serial %llu timed out", (unsigned long long)serial);
+            return false;
+        }
     }
     collect();
+    return true;
 }
 
 void Device::waitIdle() {

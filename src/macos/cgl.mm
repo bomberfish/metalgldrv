@@ -566,9 +566,10 @@ CGL_EXPORT CGLError CGLCreateContext(CGLPixelFormatObj pix, CGLContextObj share,
 }
 
 CGL_EXPORT CGLError CGLDestroyContext(CGLContextObj ctx) {
+    // Contexts are reference counted: another owner (CGLRetainContext) keeps this one.
     ContextImpl* c = lookup(ctx);
     if (!c) return kCGLBadContext;
-    destroyContext(c);
+    if (c->refs.fetch_sub(1) == 1) destroyContext(c);
     return kCGLNoError;
 }
 

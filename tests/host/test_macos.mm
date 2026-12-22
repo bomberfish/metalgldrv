@@ -168,6 +168,22 @@ TEST(cgl_context_versions) {
     }
 }
 
+// CGLDestroyContext gives up one reference, like CGLReleaseContext.
+TEST(cgl_destroy_retained_context) {
+    CGLPixelFormatAttribute attr[] = {kCGLPFAAccelerated, (CGLPixelFormatAttribute)0};
+    CGLPixelFormatObj pix = nullptr;
+    CGLContextObj ctx = nullptr;
+    GLint n = 0;
+    CHECK_EQ(CGLChoosePixelFormat(attr, &pix, &n), kCGLNoError);
+    CHECK_EQ(CGLCreateContext(pix, nullptr, &ctx), kCGLNoError);
+    CGLRetainContext(ctx);
+    CHECK_EQ(CGLDestroyContext(ctx), kCGLNoError);
+    CHECK_EQ(CGLGetContextRetainCount(ctx), 1u);
+    CHECK_EQ(CGLDestroyContext(ctx), kCGLNoError);
+    CHECK_EQ(CGLDestroyContext(ctx), kCGLBadContext);
+    CGLDestroyPixelFormat(pix);
+}
+
 TEST(cgl_parameters) {
     CGLPixelFormatObj pix = choose({kCGLPFADoubleBuffer});
     CGLContextObj ctx = nullptr;

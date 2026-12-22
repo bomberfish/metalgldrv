@@ -532,7 +532,7 @@ public:
     void syncSurfaceSRGB();  // GL_FRAMEBUFFER_SRGB on: bound default framebuffers get sRGB storage (Surface::srgbStorage)
 
     // Synchronizes CPU access to a resource last used in `lastUse`.
-    void waitForResource(uint64_t lastUse);
+    void waitForResource(uint64_t lastUse, uint64_t timeoutNs = UINT64_MAX);
 
     // Per-context pipeline cache (shared state lives in Device later).
     PipelineCache* pipelines_ = nullptr;

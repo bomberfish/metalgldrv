@@ -1,0 +1,141 @@
+// EGL objects: lifetime across threads, syncs, context versions.
+#include <atomic>
+#include <chrono>
+#include <thread>
+#include "harness.h"
+
+static EGLDisplay display() { return eglGetDisplay(EGL_DEFAULT_DISPLAY); }
+static EGLConfig config() {
+    EGLint attr[] = {EGL_RED_SIZE, 8, EGL_NONE}, n;
+    EGLConfig c = nullptr;
+    eglChooseConfig(display(), attr, &c, 1, &n);
+    return c;
+}
+static EGLContext makeContext(int major = 4, int minor = 6) {
+    EGLint attr[] = {EGL_CONTEXT_MAJOR_VERSION, major, EGL_CONTEXT_MINOR_VERSION, minor, EGL_NONE};
+    return eglCreateContext(display(), config(), EGL_NO_CONTEXT, attr);
+}
+static EGLSurface makePbuffer() {
+    EGLint attr[] = {EGL_WIDTH, 8, EGL_HEIGHT, 8, EGL_NONE};
+    return eglCreatePbufferSurface(display(), config(), attr);
+}
+
+// A context destroyed by one thread stays usable on the thread it is current on, until that one releases it.
+TEST(egl_destroy_context_current_elsewhere) {
+    EGLContext c = makeContext();
+    EGLSurface p = makePbuffer();
+    std::atomic<int> step{0};
+    uint8_t px[4] = {};
+    std::thread t([&] {
+        eglBindAPI(EGL_OPENGL_API);
+        eglMakeCurrent(display(), p, p, c);
+        step = 1;
+        while (step != 2) std::this_thread::yield();
+        glClearColor(0, 1, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        eglMakeCurrent(display(), EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    });
+    while (step != 1) std::this_thread::yield();
+    CHECK(eglDestroyContext(display(), c));
+    CHECK(eglDestroySurface(display(), p));
+    step = 2;
+    t.join();
+    CHECK_EQ((int)px[1], 255);
+    CHECK(!eglDestroyContext(display(), c));
+    CHECK_EQ(eglGetError(), EGL_BAD_CONTEXT);
+}
+
+TEST(egl_destroy_current_surface) {
+    EGLContext me = eglGetCurrentContext();
+    EGLSurface before = eglGetCurrentSurface(EGL_DRAW), p = makePbuffer();
+    CHECK(eglMakeCurrent(display(), p, p, me));
+    CHECK(eglDestroySurface(display(), p));
+    EGLint v = 0;
+    CHECK(eglQueryContext(display(), me, EGL_RENDER_BUFFER, &v));
+    CHECK_EQ(v, EGL_SINGLE_BUFFER);
+    glClearColor(1, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    CHECK_PIXEL(1, 1, 255, 0, 0, 255);
+    CHECK(eglMakeCurrent(display(), before, before, me));
+    CHECK(!eglDestroySurface(display(), p));
+    eglGetError();
+}
+
+// A thread that ends without releasing its context doesn't keep it.
+TEST(egl_thread_exit_releases_context) {
+    EGLContext c = makeContext(), me = eglGetCurrentContext();
+    EGLSurface before = eglGetCurrentSurface(EGL_DRAW);
+    std::thread([&] {
+        eglBindAPI(EGL_OPENGL_API);
+        eglMakeCurrent(display(), EGL_NO_SURFACE, EGL_NO_SURFACE, c);
+    }).join();
+    CHECK(eglMakeCurrent(display(), EGL_NO_SURFACE, EGL_NO_SURFACE, c));
+    CHECK(eglMakeCurrent(display(), before, before, me));
+    eglDestroyContext(display(), c);
+}
+
+TEST(egl_surfaces_created_on_many_threads) {
+    EGLSurface me = eglGetCurrentSurface(EGL_DRAW);
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> threads;
+    for (int k = 0; k < 3; k++)
+        threads.emplace_back([&] {
+            while (!stop) {
+                EGLSurface s[8];
+                for (auto& x : s) x = makePbuffer();
+                for (auto& x : s) eglDestroySurface(display(), x);
+            }
+        });
+    int bad = 0;
+    for (int i = 0; i < 200000; i++) {
+        EGLint w = 0;
+        if (!eglQuerySurface(display(), me, EGL_WIDTH, &w) || w != 64) bad++;
+    }
+    stop = true;
+    for (auto& t : threads) t.join();
+    CHECK_EQ(bad, 0);
+}
+
+// Finite timeouts of eglClientWaitSync and glClientWaitSync.
+TEST(sync_wait_timeouts) {
+    const char* src = "#version 430\nlayout(local_size_x=64) in;\nlayout(std430, binding=0) buffer B { float f[]; };\n"
+                      "void main() { float a = f[gl_LocalInvocationIndex]; for (int i = 0; i < 20000000; i++) a = sin(a + 1.0); f[gl_LocalInvocationIndex] = a; }";
+    GLuint sh = glCreateShader(GL_COMPUTE_SHADER), p = glCreateProgram(), b;
+    glShaderSource(sh, 1, &src, nullptr);
+    glCompileShader(sh);
+    glAttachShader(p, sh);
+    glLinkProgram(p);
+    glUseProgram(p);
+    glGenBuffers(1, &b);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, b);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, 256, nullptr, GL_DYNAMIC_COPY);
+    glDispatchCompute(1, 1, 1);
+    glFinish();  // compiled
+    auto now = [] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+    double t0 = now();
+    glDispatchCompute(1, 1, 1);
+    glFinish();
+    double full = now() - t0;
+    glDispatchCompute(1, 1, 1);
+    EGLSync e = eglCreateSync(display(), EGL_SYNC_FENCE, nullptr);
+    GLsync g = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    EGLint er = eglClientWaitSync(display(), e, 0, 1000);
+    GLenum gr = glClientWaitSync(g, 0, 1000);
+    if (full > 20) {  // milliseconds: the GPU can't have finished
+        CHECK_EQ(er, EGL_TIMEOUT_EXPIRED);
+        CHECK_EQ(gr, (GLenum)GL_TIMEOUT_EXPIRED);
+    }
+    CHECK_EQ(eglClientWaitSync(display(), e, 0, EGL_FOREVER), EGL_CONDITION_SATISFIED);
+    CHECK(glClientWaitSync(g, GL_SYNC_FLUSH_COMMANDS_BIT, 10000000000ull) != GL_TIMEOUT_EXPIRED);
+    eglDestroySync(display(), e);
+    glDeleteSync(g);
+    CHECK_GL();
+}
+
+TEST(egl_context_versions) {
+    for (auto [major, minor] : {std::pair{3, 4}, {4, 7}, {5, 0}}) {
+        CHECK(makeContext(major, minor) == EGL_NO_CONTEXT);
+        CHECK_EQ(eglGetError(), EGL_BAD_MATCH);
+    }
+}
