@@ -221,3 +221,14 @@ TEST(compat_state_queries) {
         glGetIntegerv(e, v);
     CHECK_GL();
 }
+
+// glBitmap's own objects don't take names an application may use without glGen*.
+TEST(bitmap_takes_no_names) {
+    const GLubyte bits[8] = {255, 255, 255, 255, 255, 255, 255, 255};
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glRasterPos2f(0, 0);
+    glBitmap(8, 8, 0, 0, 0, 0, bits);
+    CHECK(!glIsTexture(1) && !glIsProgram(1) && !glIsShader(1) && !glIsBuffer(1) && !glIsVertexArray(1));
+    CHECK_PIXEL(35, 35, 255, 255, 255, 255);
+    CHECK_GL();
+}

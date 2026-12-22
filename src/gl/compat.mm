@@ -235,8 +235,9 @@ struct mgl::CompatState {
     float rasterPos[4] = {0, 0, 0, 1}, rasterColor[4] = {1, 1, 1, 1}, rasterSecondary[4] = {0, 0, 0, 1}, rasterTex[4] = {0, 0, 0, 1};
     float rasterDistance = 0, zoomX = 1, zoomY = 1;
     bool rasterValid = true, rasterUnclippedIBM = false;
-    GLuint metaProg = 0, metaVao = 0, metaVbo = 0, metaTex = 0;
-    GLint metaColorLoc = -1, metaModeLoc = -1;
+    Ref<ProgramObj> metaProg;  // these have no names: the application's come from the same namespaces
+    Ref<VertexArray> metaVao;
+    Ref<Texture> metaTex;
     // evaluators
     EvalMap map1[kEvalTargets], map2[kEvalTargets];
     bool map1Enabled[kEvalTargets] = {}, map2Enabled[kEvalTargets] = {}, autoNormal = false;
@@ -2574,6 +2575,8 @@ ProgramObj* mglCompatPrepareDraw(Context* ctx, ProgramObj* prog, GLenum mode) {
 // ---------------------------------------------------------------------------
 // immediate mode submission
 // ---------------------------------------------------------------------------
+void mglDrawArraysInternal(Context* ctx, GLenum mode, GLint first, GLsizei count);  // draw.mm
+
 static void drawImmediate(Context* ctx, GLenum mode, const std::vector<ImmVertex>& verts) {
     CompatState* cs = compat(ctx);
     if (!cs->immVao) cs->immVao = new VertexArray();
@@ -2598,7 +2601,6 @@ static void drawImmediate(Context* ctx, GLenum mode, const std::vector<ImmVertex
         vao->bindings[i] = VertexBinding();
         vao->bindings[i].stride = sizeof(ImmVertex);
     }
-    extern void mglDrawArraysInternal(Context*, GLenum, GLint, GLsizei);
     mglDrawArraysInternal(ctx, mode, 0, (GLsizei)verts.size());
     ctx->vao = savedVao;
 }
@@ -3746,36 +3748,45 @@ API void APIENTRY glPixelZoom(GLfloat xfactor, GLfloat yfactor) {
 static bool metaEnsure(Context* ctx) {
     CompatState* cs = compat(ctx);
     if (cs->metaProg) return true;
-    const char* vs = "#version 330 core\nlayout(location = 0) in vec3 p;\nlayout(location = 1) in vec2 t;\nout vec2 uv;\n"
-                     "void main() { uv = t; gl_Position = vec4(p, 1.0); }\n";
-    const char* fs = "#version 330 core\nuniform sampler2D tex;\nuniform vec4 color;\nuniform int mode;\nin vec2 uv;\nout vec4 o;\n"
-                     "void main() { vec4 s = texture(tex, uv); if (mode == 0) { if (s.r == 0.0) discard; o = color; } else o = s; }\n";
-    GLuint v = glCreateShader(GL_VERTEX_SHADER), f = glCreateShader(GL_FRAGMENT_SHADER);
-    glShaderSource(v, 1, &vs, nullptr);
-    glShaderSource(f, 1, &fs, nullptr);
-    glCompileShader(v);
-    glCompileShader(f);
-    GLuint p = glCreateProgram();
-    glAttachShader(p, v);
-    glAttachShader(p, f);
-    glLinkProgram(p);
-    glDeleteShader(v);
-    glDeleteShader(f);
-    GLint ok = 0;
-    glGetProgramiv(p, GL_LINK_STATUS, &ok);
-    if (!ok) {
-        MGL_ERR("glBitmap / glDrawPixels: internal program failed to link");
-        glDeleteProgram(p);
-        return false;
+    cs->metaProg = linkCompatProgram(
+        "#version 330 core\nlayout(location = 0) in vec3 p;\nlayout(location = 1) in vec2 t;\nout vec2 uv;\n"
+        "void main() { uv = t; gl_Position = vec4(p, 1.0); }\n",
+        "#version 330 core\nuniform sampler2D tex0;\nuniform vec4 mgl_color;\nuniform float mgl_mode;\nin vec2 uv;\nout vec4 o;\n"
+        "void main() { vec4 s = texture(tex0, uv); if (mgl_mode == 0.0) { if (s.r == 0.0) discard; o = mgl_color; } else o = s; }\n");
+    if (!cs->metaProg) return false;
+    cs->metaTex = new Texture();
+    cs->metaTex->target = GL_TEXTURE_2D;
+    SamplerState& ss = cs->metaTex->sampler;
+    ss.minFilter = ss.magFilter = GL_NEAREST;
+    ss.wrapS = ss.wrapT = GL_CLAMP_TO_EDGE;
+    cs->metaVao = new VertexArray();
+    for (int i = 0; i < 2; i++) {
+        VertexAttrib& va = cs->metaVao->attribs[i];
+        va.enabled = true;
+        va.size = i ? 2 : 3;
+        va.binding = i;
+        cs->metaVao->bindings[i].stride = 20;
     }
-    cs->metaProg = p;
-    cs->metaColorLoc = glGetUniformLocation(p, "color");
-    cs->metaModeLoc = glGetUniformLocation(p, "mode");
-    glGenVertexArrays(1, &cs->metaVao);
-    glGenBuffers(1, &cs->metaVbo);
-    glGenTextures(1, &cs->metaTex);
     return true;
 }
+
+// Binds the internal texture to unit 0, which it makes active, while one exists.
+struct MetaTexture {
+    Context* ctx;
+    GLuint active;
+    Ref<Texture> tex;
+    Ref<Sampler> sampler;
+    explicit MetaTexture(Context* c) : ctx(c), active(c->activeTexture), tex(c->textures[0][texTargetIndex(GL_TEXTURE_2D)]), sampler(c->samplers[0]) {
+        c->activeTexture = 0;
+        c->textures[0][texTargetIndex(GL_TEXTURE_2D)] = c->compat->metaTex;
+        c->samplers[0] = nullptr;
+    }
+    ~MetaTexture() {
+        ctx->activeTexture = active;
+        ctx->textures[0][texTargetIndex(GL_TEXTURE_2D)] = tex;
+        ctx->samplers[0] = sampler;
+    }
+};
 
 // Uploads `w` x `h` texels of `internalFormat` from `format` / `type` data with default unpacking.
 static void metaUpload(Context* ctx, GLint internalFormat, int w, int h, GLenum format, GLenum type, const void* data) {
@@ -3784,18 +3795,8 @@ static void metaUpload(Context* ctx, GLint internalFormat, int w, int h, GLenum 
     ctx->unpack = PixelStore();
     ctx->unpack.alignment = 1;
     ctx->pixelUnpackBuffer = nullptr;
-    GLint savedActive = 0, savedTex = 0;
-    glGetIntegerv(GL_ACTIVE_TEXTURE, &savedActive);
-    glActiveTexture(GL_TEXTURE0);
-    glGetIntegerv(GL_TEXTURE_BINDING_2D, &savedTex);
-    glBindTexture(GL_TEXTURE_2D, cs->metaTex);
+    MetaTexture bound(ctx);
     glTexImage2D(GL_TEXTURE_2D, 0, internalFormat, w, h, 0, format, type, data);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glBindTexture(GL_TEXTURE_2D, (GLuint)savedTex);
-    glActiveTexture((GLenum)savedActive);
     ctx->unpack = saved;
     ctx->pixelUnpackBuffer = savedPbo;
 }
@@ -3811,44 +3812,21 @@ static void metaDraw(Context* ctx, float x0, float y0, float x1, float y1, float
     auto ny = [&](float y) { return (y - vp[1]) / vp[3] * 2 - 1; };
     float nz = dr[1] != dr[0] ? (z - dr[0]) / (dr[1] - dr[0]) * 2 - 1 : 0;
     float quad[4][5] = {{nx(x0), ny(y0), nz, 0, 0}, {nx(x1), ny(y0), nz, 1, 0}, {nx(x0), ny(y1), nz, 0, 1}, {nx(x1), ny(y1), nz, 1, 1}};
-    // save
+    cs->metaVao->attribs[0].clientPointer = &quad[0][0];
+    cs->metaVao->attribs[1].clientPointer = &quad[0][3];
+    const float fmode = (float)mode;
+    writeU(cs->metaProg.get(), "mgl_color", color, 4);
+    writeU(cs->metaProg.get(), "mgl_mode", &fmode, 1);
+    MetaTexture bound(ctx);
     Ref<ProgramObj> savedProg = ctx->program;
-    GLint savedVao = 0, savedBuf = 0, savedActive = 0, savedTex = 0, savedSampler = 0, savedPoly[2] = {};
-    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &savedVao);
-    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &savedBuf);
-    glGetIntegerv(GL_ACTIVE_TEXTURE, &savedActive);
-    glActiveTexture(GL_TEXTURE0);
-    glGetIntegerv(GL_TEXTURE_BINDING_2D, &savedTex);
-    glGetIntegerv(GL_SAMPLER_BINDING, &savedSampler);
-    glGetIntegerv(GL_POLYGON_MODE, savedPoly);
-    GLboolean cull = glIsEnabled(GL_CULL_FACE);
-    // draw (the internal program replaces the current one directly, so the app's isn't released or reset)
-    {
-        std::lock_guard<std::recursive_mutex> g(ctx->share->mutex);
-        ctx->program = ctx->share->program(cs->metaProg);
-    }
-    glUniform4fv(cs->metaColorLoc, 1, color);
-    glUniform1i(cs->metaModeLoc, mode);
-    glBindVertexArray(cs->metaVao);
-    glBindBuffer(GL_ARRAY_BUFFER, cs->metaVbo);
-    glBufferData(GL_ARRAY_BUFFER, sizeof quad, quad, GL_STREAM_DRAW);
-    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 20, (const void*)0);
-    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 20, (const void*)12);
-    glEnableVertexAttribArray(0);
-    glEnableVertexAttribArray(1);
-    glBindTexture(GL_TEXTURE_2D, cs->metaTex);
-    glBindSampler(0, 0);
-    glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
-    glDisable(GL_CULL_FACE);
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    // restore
-    if (cull) glEnable(GL_CULL_FACE);
-    glPolygonMode(GL_FRONT_AND_BACK, (GLenum)savedPoly[0]);
-    glBindSampler(0, (GLuint)savedSampler);
-    glBindTexture(GL_TEXTURE_2D, (GLuint)savedTex);
-    glActiveTexture((GLenum)savedActive);
-    glBindBuffer(GL_ARRAY_BUFFER, (GLuint)savedBuf);
-    glBindVertexArray((GLuint)savedVao);
+    Ref<VertexArray> savedVao = ctx->vao;
+    const bool cull = ctx->cullFace;
+    const GLenum poly[2] = {ctx->polygonMode[0], ctx->polygonMode[1]};
+    ctx->program = cs->metaProg;
+    ctx->vao = cs->metaVao;
+    ctx->cullFace = false;
+    ctx->polygonMode[0] = ctx->polygonMode[1] = GL_FILL;
+    mglDrawArraysInternal(ctx, GL_TRIANGLE_STRIP, 0, 4);
     ctx->program = savedProg;
     ctx->vao = savedVao;
     ctx->cullFace = cull;
@@ -3940,16 +3918,10 @@ static void copyPixels(Context* ctx, int x, int y, int w, int h, GLenum type) {
         return;
     }
     if (!cs->rasterValid || w <= 0 || h <= 0 || !metaEnsure(ctx)) return;
-    GLint savedActive = 0, savedTex = 0;
-    glGetIntegerv(GL_ACTIVE_TEXTURE, &savedActive);
-    glActiveTexture(GL_TEXTURE0);
-    glGetIntegerv(GL_TEXTURE_BINDING_2D, &savedTex);
-    glBindTexture(GL_TEXTURE_2D, cs->metaTex);
-    glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, x, y, w, h, 0);  // from the read framebuffer
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    glBindTexture(GL_TEXTURE_2D, (GLuint)savedTex);
-    glActiveTexture((GLenum)savedActive);
+    {
+        MetaTexture bound(ctx);
+        glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, x, y, w, h, 0);  // from the read framebuffer
+    }
     float x0 = cs->rasterPos[0], y0 = cs->rasterPos[1];
     metaDraw(ctx, x0, y0, x0 + w * cs->zoomX, y0 + h * cs->zoomY, cs->rasterPos[2], 1, cs->rasterColor);
 }
