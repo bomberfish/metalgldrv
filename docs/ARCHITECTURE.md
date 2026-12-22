@@ -378,7 +378,7 @@ Read by the driver at startup (`envFlag`/`envInt` in `src/util/log.mm`, or `gete
   point that opened the pass, its draw count and first program), tessellation segments' render passes
   ("tess segment fb N") and their VS + TCS pre-passes (overlapping other work, so not exclusive time).
   `METALGLDRV_PROFILE_TOP=<n>` changes how many of the passes are listed.
-* `METALGLDRV_HITCH_MS=<n>` – log GL calls that take longer than n ms.
+* `METALGLDRV_HITCH_MS=<n>` – for each frame that took longer than n ms, log which GL calls and shader compiles took the time.
 * `METALGLDRV_TRACE_CALLS=1|<n>` – calls per GL entry point, the 30 (or n) most frequent logged
   every 5 s from a background thread (also while the app draws nothing);
   `METALGLDRV_TRACE_SEQ=<n>` also logs each thread's first n calls in order.

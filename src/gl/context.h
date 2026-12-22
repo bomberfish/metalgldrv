@@ -165,8 +165,8 @@ public:
     int strictLevel;  // dev->caps.strictLevel (METALGLDRV_STRICT)
     bool strict() const { return strictLevel >= 1; }
     bool superStrict() const { return strictLevel >= 2; }
-    bool loseContextOnReset = false;
-    GLenum clampReadColor = GL_FIXED_ONLY;  // glClampColor(GL_CLAMP_READ_COLOR)  // RESET_NOTIFICATION_STRATEGY requested at creation
+    bool loseContextOnReset = false;  // RESET_NOTIFICATION_STRATEGY requested at creation
+    GLenum clampReadColor = GL_FIXED_ONLY;  // glClampColor(GL_CLAMP_READ_COLOR)
     bool everCurrent = false;
 
     // ---- errors / debug ----
@@ -229,7 +229,7 @@ public:
     // GL_APPLE_fence names: the serial SetFenceAPPLE recorded, 0 while generated but not set.
     std::unordered_map<GLuint, uint64_t> appleFences;
     std::unordered_map<GLuint, uint64_t> nvFences;  // GL_NV_fence, likewise
-    int extMarkerDepth = 0;
+    int extMarkerDepth = 0;  // GL_EXT_debug_marker groups pushed (popping more is ignored)
     // GL_ARB_vertex_program / GL_ARB_fragment_program: enables, bound programs (program 0 is this context's own
     // default object), environment parameters, the last load's error
     bool arbVertexProgram = false, arbFragmentProgram = false;
@@ -239,7 +239,7 @@ public:
     GLint arbErrorPos = -1;
     // GL_HP_occlusion_test: an ANY_SAMPLES_PASSED_CONSERVATIVE query runs while it is enabled (api_query.mm)
     bool hpOcclusionTest = false, hpOcclusionResult = false;
-    GLuint hpOcclusionQuery = 0;  // GL_EXT_debug_marker groups pushed (popping more is ignored)
+    GLuint hpOcclusionQuery = 0;
     // Framebuffer names: this context's own, or the share group's when the app profile shares them
     // (AppProfile::shareFramebuffers).
     NameSpace<Framebuffer> ownFramebuffers;

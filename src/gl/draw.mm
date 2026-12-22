@@ -4788,7 +4788,11 @@ API void APIENTRY glDispatchComputeIndirect(GLintptr indirect) {
     dispatch(ctx, 0, 0, 0, b, indirect);
 }
 
-API void APIENTRY glDispatchComputeGroupSizeARB(GLuint x, GLuint y, GLuint z, GLuint, GLuint, GLuint) { glDispatchCompute(x, y, z); }
+// GL_ARB_compute_variable_group_size isn't supported, so every program has a fixed group size, which this call can't dispatch.
+API void APIENTRY glDispatchComputeGroupSizeARB(GLuint, GLuint, GLuint, GLuint, GLuint, GLuint) {
+    MGL_CTX();
+    ctx->setError(GL_INVALID_OPERATION, "the program's group size isn't variable");
+}
 
 // ---------------------------------------------------------------------------
 // barriers

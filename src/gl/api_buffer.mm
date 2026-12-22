@@ -749,7 +749,7 @@ API void APIENTRY glGetBufferParameteriv(GLenum target, GLenum pname, GLint* par
     MGL_CTX();
     Buffer* b = boundBuffer(ctx, target);
     int64_t v;
-    if (b && bufferParam(ctx, b, pname, &v)) *params = (GLint)v;
+    if (b && bufferParam(ctx, b, pname, &v)) *params = (GLint)std::min<int64_t>(v, INT32_MAX);
 }
 
 API void APIENTRY glGetBufferParameteri64v(GLenum target, GLenum pname, GLint64* params) {
@@ -764,7 +764,7 @@ API void APIENTRY glGetNamedBufferParameteriv(GLuint buffer, GLenum pname, GLint
     Buffer* b = lookupBuffer(ctx, buffer);
     if (!b) return ctx->setError(GL_INVALID_OPERATION);
     int64_t v;
-    if (bufferParam(ctx, b, pname, &v)) *params = (GLint)v;
+    if (bufferParam(ctx, b, pname, &v)) *params = (GLint)std::min<int64_t>(v, INT32_MAX);
 }
 
 API void APIENTRY glGetNamedBufferParameteri64v(GLuint buffer, GLenum pname, GLint64* params) {
