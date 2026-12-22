@@ -299,6 +299,16 @@ TEST(texture_view_huge_ranges) {
     CHECK_ERROR(GL_INVALID_VALUE);
 }
 
+// Views of targets with a fixed number of layers must ask for exactly that many, even when no more layers are left.
+TEST(texture_view_layer_counts) {
+    GLuint t, v;
+    glCreateTextures(GL_TEXTURE_2D, 1, &t);
+    glTextureStorage2D(t, 1, GL_RGBA8, 8, 8);
+    glGenTextures(1, &v);
+    glTextureView(v, GL_TEXTURE_2D, t, GL_RGBA8, 0, 1, 0, 2);
+    CHECK_ERROR(GL_INVALID_VALUE);
+}
+
 TEST(bind_image_textures_layered) {
     GLuint t;
     glCreateTextures(GL_TEXTURE_1D_ARRAY, 1, &t);

@@ -1983,10 +1983,10 @@ API void APIENTRY glTextureView(GLuint texture, GLenum target, GLuint origtextur
     int origLayers = viewLayersOf(orig);
     if (minlevel >= (GLuint)origLevels || minlayer >= (GLuint)origLayers) return ctx->setError(GL_INVALID_VALUE);
     switch (target) {
-    case GL_TEXTURE_CUBE_MAP: if (std::min<GLuint>(numlayers, origLayers - minlayer) != 6) return ctx->setError(GL_INVALID_VALUE); break;
-    case GL_TEXTURE_CUBE_MAP_ARRAY: if (std::min<GLuint>(numlayers, origLayers - minlayer) % 6) return ctx->setError(GL_INVALID_VALUE); break;
+    case GL_TEXTURE_CUBE_MAP: if (numlayers != 6) return ctx->setError(GL_INVALID_VALUE); break;
+    case GL_TEXTURE_CUBE_MAP_ARRAY: if (numlayers % 6) return ctx->setError(GL_INVALID_VALUE); break;
     case GL_TEXTURE_1D: case GL_TEXTURE_2D: case GL_TEXTURE_3D: case GL_TEXTURE_RECTANGLE: case GL_TEXTURE_2D_MULTISAMPLE:
-        if (std::min<GLuint>(numlayers, origLayers - minlayer) != 1) return ctx->setError(GL_INVALID_VALUE);
+        if (numlayers != 1) return ctx->setError(GL_INVALID_VALUE);
         break;
     default: break;
     }
