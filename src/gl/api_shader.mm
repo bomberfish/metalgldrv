@@ -167,7 +167,6 @@ API void APIENTRY glShaderSource(GLuint shader, GLsizei count, const GLchar* con
 
 static glsl::CompileOptions compileOptions(Context* ctx) {
     glsl::CompileOptions opts;
-    opts.compatibilityProfile = !ctx->coreProfile;
     opts.sparseTexture = ctx->dev->caps.sparse;
     opts.deviceExtensions = &mglDeviceGlslExtensions(ctx->dev->caps);
     opts.strictLevel = ctx->strictLevel;
@@ -355,7 +354,6 @@ API void APIENTRY glSpecializeShader(GLuint shader, const GLchar* pEntryPoint, G
     std::vector<std::pair<uint32_t, uint32_t>> constants;
     for (GLuint i = 0; i < n; i++) constants.push_back({idx[i], val[i]});
     glsl::CompileOptions opts;
-    opts.compatibilityProfile = false;
     opts.sparseTexture = ctx->dev->caps.sparse;
     opts.strictLevel = ctx->strictLevel;
     glsl::SpecializeResult r = glsl::specializeSpirv(*s->spirvModule, st, pEntryPoint, constants, opts);

@@ -315,7 +315,7 @@ private:
     bool parseQualifiers(Qualifiers& q);
     bool isQualifierAt(int k);
     void parseLayout(Qualifiers& q);
-    Type parseTypeSpecifier(bool allowStructDef = true);
+    Type parseTypeSpecifier();
     StructDef* parseStruct();
     void parseArrayDims(Type& t);
     void parseBlock(Qualifiers q, std::vector<Stmt*>* out);
@@ -1004,7 +1004,7 @@ StructDef* Parser::parseStruct() {
     return sd;
 }
 
-Type Parser::parseTypeSpecifier(bool allowStructDef) {
+Type Parser::parseTypeSpecifier() {
     Type t;
     if (acceptKw("struct")) {
         StructDef* sd = parseStruct();
@@ -1148,7 +1148,7 @@ void Parser::parseBlock(Qualifiers q, std::vector<Stmt*>* out) {
         if ((q.storage == Storage::Uniform || q.storage == Storage::Buffer) && !preamble_ &&
             (mq.layout.packing != Packing::None || mq.layout.binding >= 0))
             fail("packing and binding layout qualifiers are not allowed on block members");
-        Type mt = parseTypeSpecifier(false);
+        Type mt = parseTypeSpecifier();
         do {
             Member m;
             m.line = line();
@@ -1727,7 +1727,7 @@ std::vector<Variable*> Parser::parseParamList() {
             if (pq.storage == Storage::Buffer || pq.storage == Storage::Uniform || pq.storage == Storage::Shared)
                 fail("invalid storage qualifier on a function parameter");
             if (pq.storage == Storage::Temp) pq.storage = Storage::In;
-            Type pt = parseTypeSpecifier(false);
+            Type pt = parseTypeSpecifier();
             std::string pn;
             if (peek().kind == PK::Ident) {
                 pn = expectDeclName();
@@ -2217,7 +2217,7 @@ Expr* Parser::parsePrimary() {
     }
     // constructors of builtin / struct types
     if (isTypeName(t.text) && (isP("(", 1) || isP("[", 1))) {
-        Type ct = parseTypeSpecifier(false);
+        Type ct = parseTypeSpecifier();
         auto args = parseArgs();
         return mkCtor(ct, args, ln);
     }

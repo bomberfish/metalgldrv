@@ -65,8 +65,6 @@ struct Quirks {
 };
 
 struct CompileOptions {
-    bool compatibilityProfile = true;  // accept GL compatibility builtins (gl_Vertex, ftransform, ...)
-    int maxVersion = 460;
     bool sparseTexture = false;  // GL_ARB_sparse_texture2 / GL_ARB_sparse_texture_clamp (device supports sparse textures)
     // Extensions this device supports beyond supportedExtensions() (#extension and predefined macros).
     const std::vector<std::string>* deviceExtensions = nullptr;

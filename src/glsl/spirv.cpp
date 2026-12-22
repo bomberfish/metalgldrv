@@ -2682,7 +2682,6 @@ SpecializeResult specializeSpirv(const SpirvModule& module, Stage stage, const s
     }
     if (getenv("METALGLDRV_DUMP_SPIRV")) fprintf(stderr, "---- SPIR-V entry point '%s' as GLSL ----\n%s\n", entryPoint.c_str(), r.glsl.c_str());
     CompileOptions o = opts;
-    o.compatibilityProfile = false;
     r.compile = compile(stage, {r.glsl}, o);
     if (r.compile.shader) {
         const_cast<Shader*>(r.compile.shader.get())->spirv = true;

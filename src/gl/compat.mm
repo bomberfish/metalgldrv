@@ -2203,7 +2203,6 @@ static void ffSources(Context* ctx, CompatState* cs, bool points, bool pair, std
 // Compiles and links a vertex / fragment pair of compatibility GLSL; sampler uniforms named texN use unit N.
 static Ref<ProgramObj> linkCompatProgram(const std::string& vs, const std::string& fs, const std::map<std::string, int>& attribBindings = {}) {
     glsl::CompileOptions opts;
-    opts.compatibilityProfile = true;
     glsl::CompileResult v = glsl::compile(glsl::Stage::Vertex, {vs}, opts);
     glsl::CompileResult f = glsl::compile(glsl::Stage::Fragment, {fs}, opts);
     if (!v.shader || !f.shader) {

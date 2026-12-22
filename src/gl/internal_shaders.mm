@@ -156,10 +156,6 @@ static MTL4LibraryFunctionDescriptor* fnDesc(id<MTLLibrary> lib, NSString* name)
     return f;
 }
 
-struct InternalPipeKey {
-    std::string key;
-};
-
 static std::mutex g_pipeMutex;
 static std::unordered_map<std::string, id<MTLRenderPipelineState>> g_pipes;
 static std::unordered_map<std::string, id<MTLDepthStencilState>> g_dss;
@@ -193,7 +189,7 @@ static id<MTLRenderPipelineState> internalPipeline(const std::string& key, id<MT
     return p;
 }
 
-static id<MTLDepthStencilState> internalDSS(bool depthWrite, bool stencilWrite, uint32_t stencilMask, bool depthAlways = true) {
+static id<MTLDepthStencilState> internalDSS(bool depthWrite, bool stencilWrite, uint32_t stencilMask) {
     std::string key = std::to_string(depthWrite) + std::to_string(stencilWrite) + "_" + std::to_string(stencilMask);
     std::lock_guard<std::mutex> g(g_pipeMutex);
     auto it = g_dss.find(key);

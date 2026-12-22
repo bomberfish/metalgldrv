@@ -1253,12 +1253,6 @@ static void fillColorKey(Context* ctx, RenderPipelineKey& key, const glsl::Refle
     for (int i = 0; i < kMaxDrawBuffers; i++) {
         if (!p.color[i].tex) continue;
         MTLPixelFormat pf = p.color[i].tex.pixelFormat;
-        // GL_FRAMEBUFFER_SRGB off: write linear values into sRGB-capable surfaces.
-        if (!ctx->framebufferSRGB) {
-            if (pf == MTLPixelFormatRGBA8Unorm_sRGB && (p.color[i].tex.usage & MTLTextureUsagePixelFormatView)) {
-                // encoder writes through the base format; handled by attachment view creation (TODO).
-            }
-        }
         key.colorFormats[i] = (uint32_t)pf;
         const BlendState& b = ctx->blend[i];
         BlendKey& bk = key.blend[i];
@@ -2572,12 +2566,10 @@ static bool executeMultiPass(Context* ctx, ProgramObj* prog, const DrawParams& d
     if (!s.var || !s.var->ok) return !vk.tessFused;
     ProgramVariant* var = s.var;
     uint64_t fsrAddr = vk.fsr ? fsrUpload(ctx) : 0;  // before any encoder
-    uint64_t serialStart = ctx->serial();
     auto retire = [&]() {
         uint64_t sr = ctx->serial();
         for (id<MTLBuffer> b : {s.tcsV, s.tcsP, s.counts, s.tesV, s.tesP, s.gsRec})
             if (b) ctx->dev->releaseAfter(b, sr);
-        (void)serialStart;
     };
 
     // --- tessellation fast path: VS + TCS + TES fused in a classic vertex function, 3 (quads: 6)
@@ -4225,7 +4217,7 @@ static void executeDrawImpl(Context* ctx, const DrawParams& d, const DrawParams*
         ctx->enc.fsTableSplit = false;
     }
     if (fsrAddr) [(mixedFs ? ctx->renderArgTableFS : table) setAddress:fsrAddr atIndex:glsl::kBufFsr];
-    mglQueryNotifyDraw(ctx, d.mode, d.indirect ? 0 : (d.indexed || ii.generated ? (d.indexed ? d.count : d.count) : d.count), d.instances);
+    mglQueryNotifyDraw(ctx, d.mode, d.indirect ? 0 : d.count, d.instances);
 
     if (d.indirect) {
         uint64_t ind = d.indirect->gpuAddress() + d.indirectOffset;

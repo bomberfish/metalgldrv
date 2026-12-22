@@ -493,12 +493,10 @@ static bool mipmapCompleteWalk(const Texture* t, int base, int maxLevel, int* la
         *lastLevel = l;
         if (l >= maxLevel) break;
         bool is1D = t->target == GL_TEXTURE_1D || t->target == GL_TEXTURE_1D_ARRAY;
-        bool isArr = t->target == GL_TEXTURE_2D_ARRAY || t->target == GL_TEXTURE_CUBE_MAP_ARRAY;
-        if (w == 1 && (is1D || t->target == GL_TEXTURE_1D_ARRAY || h == 1) && (t->target != GL_TEXTURE_3D || d == 1)) break;
+        if (w == 1 && (is1D || h == 1) && (t->target != GL_TEXTURE_3D || d == 1)) break;
         w = std::max(1, w / 2);
-        if (!(t->target == GL_TEXTURE_1D_ARRAY)) h = is1D ? h : std::max(1, h / 2);
+        if (!is1D) h = std::max(1, h / 2);
         if (t->target == GL_TEXTURE_3D) d = std::max(1, d / 2);
-        (void)isArr;
         l++;
         if (l >= Texture::kMaxLevels) break;
     }

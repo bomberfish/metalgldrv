@@ -110,7 +110,6 @@ struct Line {
 struct Macro {
     int id;
     bool function = false;
-    bool variadic = false;
     std::vector<std::string> params;
     std::vector<PPToken> body;
     bool builtin = false;  // __LINE__ etc
@@ -321,18 +320,9 @@ std::vector<PPToken> Preprocessor::substitute(const Macro& m, const std::vector<
         if (t.kind != PK::Ident) return -1;
         for (size_t i = 0; i < m.params.size(); i++)
             if (m.params[i] == t.text) return (int)i;
-        if (m.variadic && t.text == "__VA_ARGS__") return (int)m.params.size();
         return -1;
     };
     auto argTokens = [&](int idx) -> std::vector<PPToken> {
-        if (m.variadic && idx == (int)m.params.size()) {
-            std::vector<PPToken> v;
-            for (size_t a = m.params.size(); a < args.size(); a++) {
-                if (a > m.params.size()) { PPToken c; c.kind = PK::Punct; c.text = ","; v.push_back(c); }
-                v.insert(v.end(), args[a].begin(), args[a].end());
-            }
-            return v;
-        }
         if (idx < (int)args.size()) return args[idx];
         return {};
     };
@@ -464,7 +454,7 @@ void Preprocessor::expand(std::vector<PPToken> input, std::vector<PPToken>& out,
             return;
         }
         if (args.size() == 1 && args[0].empty() && m.params.empty()) args.clear();
-        if (!m.variadic && args.size() != m.params.size()) {
+        if (args.size() != m.params.size()) {
             if (!(m.params.size() == 1 && args.empty())) {
                 error(t.line, "macro '" + t.text + "' expects " + std::to_string(m.params.size()) + " arguments, got " +
                                   std::to_string(args.size()));
