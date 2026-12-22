@@ -78,6 +78,8 @@ public:
 class Buffer : public Object {
 public:
     ~Buffer() override;
+    // unique for the process lifetime (cache keys: names and addresses get reused)
+    const uint64_t uid = [] { static std::atomic<uint64_t> n{0}; return ++n; }();
     id<MTLBuffer> mtl = nil;     // current storage (may be renamed on orphan/busy writes)
     uint8_t* cpu = nullptr;      // contents of mtl (shared storage)
     GLsizeiptr size = 0;

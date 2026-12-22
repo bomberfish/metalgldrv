@@ -1279,6 +1279,33 @@ struct IndexInfo {
     bool generated = false;  // indices produced on CPU (fans/loops/quads/u8)
 };
 
+// Per-context caches (Context::drawCaches). ~Context drops them (releaseDrawCaches), so their Metal objects don't
+// outlive it.
+struct mgl::DrawCaches {
+    // rotated index lists for flat shading (prepareRotatedIndices)
+    struct Rotated {
+        IndexInfo info;
+        uint32_t minIdx, maxIdx;  // without the base vertex
+        id<MTLBuffer> buffer;
+    };
+    std::unordered_map<std::string, Rotated> rotated;
+    size_t rotatedBytes = 0;
+    id<MTLTexture> pdcCoverage = nil;  // ARB_post_depth_coverage
+};
+static DrawCaches& drawCaches(Context* ctx) {
+    if (!ctx->drawCaches) ctx->drawCaches = new DrawCaches();
+    return *ctx->drawCaches;
+}
+
+void mgl::releaseDrawCaches(Context* ctx) {
+    if (!ctx->drawCaches) return;
+    uint64_t s = ctx->dev->lastReservedSerial();
+    if (ctx->drawCaches->pdcCoverage) ctx->dev->releaseAfter(ctx->drawCaches->pdcCoverage, s);
+    for (auto& [k, e] : ctx->drawCaches->rotated) ctx->dev->releaseAfter(e.buffer, s);
+    delete ctx->drawCaches;
+    ctx->drawCaches = nullptr;
+}
+
 namespace {
 void decomposeToList(Context* ctx, const DrawParams& d, const uint8_t* src, std::vector<uint32_t>& out);
 GLenum listModeFor(GLenum mode);
@@ -1539,11 +1566,9 @@ bool pdcNeedsManualFetch(Context* ctx) {
     return divisor && !client;
 }
 
-std::unordered_map<Context*, id<MTLTexture>> g_pdcCoverage;  // per context, released by releaseDrawCaches
-
 // The coverage attachment for a pass (2D multisample array / 2D array with the pass's layers).
 id<MTLTexture> pdcCoverage(Context* ctx, const PassDesc& p) {
-    __strong id<MTLTexture>& c = g_pdcCoverage[ctx];
+    __strong id<MTLTexture>& c = drawCaches(ctx).pdcCoverage;
     NSUInteger layers = std::max(1, p.layers), samples = std::max(1, p.samples);
     if (c && c.width == (NSUInteger)p.width && c.height == (NSUInteger)p.height && c.arrayLength == layers && c.sampleCount == samples)
         return c;
@@ -3266,31 +3291,6 @@ static bool rotatedWholeBuffer(Context* ctx, const DrawParams& d, IndexInfo& out
     return true;
 }
 
-// Rotated index lists for flat shading, cached per context; ~Context drops a context's
-// (releaseDrawCaches) so its buffers don't outlive it.
-struct RotEntry {
-    IndexInfo info;
-    uint32_t minIdx, maxIdx;
-    id<MTLBuffer> buffer;
-};
-struct RotCache {
-    std::unordered_map<std::string, RotEntry> entries;
-    size_t bytes = 0;
-};
-static std::unordered_map<Context*, RotCache> g_rotCaches;
-
-void mgl::releaseDrawCaches(Context* ctx) {
-    if (auto c = g_pdcCoverage.find(ctx); c != g_pdcCoverage.end()) {
-        if (c->second) ctx->dev->releaseAfter(c->second, ctx->dev->lastReservedSerial());
-        g_pdcCoverage.erase(c);
-    }
-    auto it = g_rotCaches.find(ctx);
-    if (it == g_rotCaches.end()) return;
-    uint64_t s = ctx->dev->lastReservedSerial();
-    for (auto& [k, e] : it->second.entries) ctx->dev->releaseAfter(e.buffer, s);
-    g_rotCaches.erase(it);
-}
-
 // Builds (or reuses from cache) a rotated 32-bit index list for flat shading.
 static bool prepareRotatedIndices(Context* ctx, const DrawParams& d, IndexInfo& out, uint32_t* minIdx, uint32_t* maxIdx) {
     Buffer* ib = d.indexed && ctx->vao ? ctx->vao->elementBuffer.get() : nullptr;
@@ -3307,18 +3307,19 @@ static bool prepareRotatedIndices(Context* ctx, const DrawParams& d, IndexInfo& 
     // Cache key: only buffer-backed indices whose content can't change behind our back.
     bool cacheable = ib && !(ib->mapped && (ib->mapAccess & GL_MAP_PERSISTENT_BIT) && (ib->mapAccess & GL_MAP_WRITE_BIT));
     // GPU writes (shaders, copies into GPU-only buffers) change lastGpuWrite, not contentVersion.
-    char key[160];
-    snprintf(key, sizeof key, "%p:%u:%llu:%llu:%zu:%d:%x:%x:%d:%u", (void*)ib, ib ? ib->generation : 0,
-             (unsigned long long)(ib ? ib->contentVersion : 0), (unsigned long long)(ib ? ib->lastGpuWrite : 0), (size_t)d.indices,
-             d.count, d.indexType, d.mode, d.first, ctx->primitiveRestart || ctx->primitiveRestartFixed ? ctx->primitiveRestartIndex : 0xdead);
-    RotCache& rc = g_rotCaches[ctx];
-    auto& cache = rc.entries;
+    const uint64_t fields[] = {ib ? ib->uid : 0, ib ? ib->contentVersion : 0, ib ? ib->lastGpuWrite : 0, (uint64_t)d.indices,
+                               (uint64_t)d.count << 32 | (uint32_t)d.first, (uint64_t)d.indexType << 32 | d.mode,
+                               ctx->primitiveRestartFixed ? 1ull << 32 : ctx->primitiveRestart ? 2ull << 32 | ctx->primitiveRestartIndex : 0};
+    std::string key((const char*)fields, sizeof fields);
+    DrawCaches& dc = drawCaches(ctx);
+    auto& cache = dc.rotated;
+    const uint32_t base = d.indexed ? (uint32_t)d.baseVertex : 0;
     if (cacheable) {
         auto it = cache.find(key);
         if (it != cache.end()) {
             out = it->second.info;
-            *minIdx = it->second.minIdx;
-            *maxIdx = it->second.maxIdx;
+            *minIdx = it->second.minIdx + base;
+            *maxIdx = it->second.maxIdx + base;
             return true;
         }
     }
@@ -3350,21 +3351,23 @@ static bool prepareRotatedIndices(Context* ctx, const DrawParams& d, IndexInfo& 
     out.count = (uint32_t)ids.size();
     out.generated = true;
     out.length = ids.size() * 4;
-    *minIdx = mn == UINT32_MAX ? 0 : mn + (d.indexed ? d.baseVertex : 0);
-    *maxIdx = mx + (d.indexed ? d.baseVertex : 0);
+    if (mn == UINT32_MAX) mn = 0;
+    *minIdx = mn + base;
+    *maxIdx = mx + base;
     if (ids.empty()) return true;
     if (cacheable) {
         id<MTLBuffer> buf = ctx->dev->newBuffer(ids.size() * 4);
+        if (!buf) return false;
         memcpy(bufferContents(buf), ids.data(), ids.size() * 4);
         out.addr = buf.gpuAddress;
         out.buffer = buf;
-        if (cache.size() > 512 || rc.bytes > (32u << 20)) {
+        if (cache.size() > 512 || dc.rotatedBytes > (32u << 20)) {
             for (auto& [k, e] : cache) ctx->dev->releaseAfter(e.buffer, ctx->serial());
             cache.clear();
-            rc.bytes = 0;
+            dc.rotatedBytes = 0;
         }
-        rc.bytes += ids.size() * 4;
-        cache[key] = {out, *minIdx, *maxIdx, buf};
+        dc.rotatedBytes += ids.size() * 4;
+        cache[key] = {out, mn, mx, buf};
     } else {
         UploadAlloc u = ctx->upload(ids.size() * 4, 16);
         memcpy(u.cpu, ids.data(), ids.size() * 4);

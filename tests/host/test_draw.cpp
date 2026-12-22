@@ -801,3 +801,79 @@ TEST(stencil_reference_clamped) {
     glDeleteProgram(p);
     CHECK_GL();
 }
+
+// Flat shading reorders indices (GL's provoking vertex is the last one) and caches the result: draws that differ
+// only in base vertex, in the kind of primitive restart or in the buffer object must not share an entry.
+TEST(flat_shading_index_cache_key) {
+    GLuint p = compileProgram("#version 330\nlayout(location=0) in vec2 p; layout(location=1) in vec3 c; flat out vec3 v;"
+                              "void main() { v = c; gl_Position = vec4(p, 0, 1); }",
+                              "#version 330\nflat in vec3 v; out vec4 c; void main() { c = vec4(v, 1); }");
+    glUseProgram(p);
+    struct __attribute__((packed)) V { float x, y; uint8_t c[4]; };
+    std::vector<V> v(70000, V{0, 0, {0, 0, 0, 0}});
+    const float pos[3][2] = {{-1, -1}, {3, -1}, {-1, 3}};
+    for (int i = 0; i < 3; i++) {
+        v[i] = {pos[i][0], pos[i][1], {255, 0, 0, 0}};
+        v[3000 + i] = {pos[i][0], pos[i][1], {0, 255, 0, 0}};
+    }
+    GLuint vao, bo[2];
+    glGenVertexArrays(1, &vao);
+    glGenBuffers(2, bo);
+    glClearColor(0, 0, 0, 1);
+    const uint16_t idx[3] = {0, 1, 2}, idx2[3] = {3000, 3001, 3002};
+    if (!getenv("MGLTEST_CORE")) {
+        // client arrays: the driver copies just the vertices in the drawn range
+        glBindVertexArray(0);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, bo[1]);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof idx, idx, GL_STATIC_DRAW);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(V), v.data());
+        glVertexAttribPointer(1, 3, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(V), v.data()->c);
+        glEnableVertexAttribArray(0);
+        glEnableVertexAttribArray(1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, nullptr);
+        CHECK_PIXEL(30, 30, 255, 0, 0, 255);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glDrawElementsBaseVertex(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, nullptr, 3000);
+        CHECK_PIXEL(30, 30, 0, 255, 0, 255);
+        glDisableVertexAttribArray(0);
+        glDisableVertexAttribArray(1);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    }
+    glBindVertexArray(vao);
+    glBindBuffer(GL_ARRAY_BUFFER, bo[0]);
+    glBufferData(GL_ARRAY_BUFFER, v.size() * sizeof(V), v.data(), GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(V), nullptr);
+    glVertexAttribPointer(1, 3, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(V), (void*)8);
+    glEnableVertexAttribArray(0);
+    glEnableVertexAttribArray(1);
+    // An index buffer deleted and another one created, likely at the same address.
+    for (int i = 0; i < 20; i++) {
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+        glDeleteBuffers(1, &bo[1]);
+        glGenBuffers(1, &bo[1]);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, bo[1]);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof idx, i & 1 ? idx2 : idx, GL_STATIC_DRAW);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glDrawElements(GL_TRIANGLE_STRIP, 3, GL_UNSIGNED_SHORT, nullptr);
+        CHECK_PIXEL(30, 30, i & 1 ? 0 : 255, i & 1 ? 255 : 0, 0, 255);
+    }
+    // Restart index 3 set by the application, then the fixed one with 3 still set.
+    const uint16_t idx3[4] = {3, 0, 1, 2};
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof idx3, idx3, GL_STATIC_DRAW);
+    glPrimitiveRestartIndex(3);
+    glEnable(GL_PRIMITIVE_RESTART);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawElements(GL_TRIANGLES, 4, GL_UNSIGNED_SHORT, nullptr);
+    CHECK_PIXEL(30, 30, 255, 0, 0, 255);
+    glEnable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawElements(GL_TRIANGLES, 4, GL_UNSIGNED_SHORT, nullptr);  // 3, 0, 1 and an incomplete one
+    CHECK_PIXEL(60, 60, 0, 0, 0, 255);
+    glDisable(GL_PRIMITIVE_RESTART);
+    glDisable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
+    glDeleteBuffers(2, bo);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(p);
+    CHECK_GL();
+}

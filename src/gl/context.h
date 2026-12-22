@@ -472,6 +472,8 @@ public:
     id<MTL4ArgumentTable> renderArgTable, computeArgTable;
     id<MTL4ArgumentTable> renderArgTableFS;  // fragment stage of a program pipeline whose FS comes from another program
 
+    struct DrawCaches* drawCaches = nullptr;  // draw.mm
+
     // render pass tracking
     PassDesc curPass;
     bool passOpen = false;
@@ -590,7 +592,7 @@ struct DrawStats {
 };
 void mglStatsCountDraw(Context* ctx, const DrawStats& st);
 uint64_t mglStatsGpuSlot(Context* ctx, bool gs, bool tess);
-void releaseDrawCaches(Context* ctx);  // draw.mm: per-context caches, from ~Context
+void releaseDrawCaches(Context* ctx);  // draw.mm: Context::drawCaches, from ~Context
 
 // Extensions advertised only on GPUs that can do them (api_get.mm): GL_EXTENSIONS names, and
 // the GLSL #extension names the shader compiler accepts on this device (CompileOptions).
