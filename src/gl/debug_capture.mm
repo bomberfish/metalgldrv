@@ -73,8 +73,10 @@ void debugCaptureBeforeDraw(Context* ctx, ProgramObj* prog) {
         std::set<GLuint> s;
         if (const char* e = getenv("METALGLDRV_CAPTURE_PROG"))
             for (const char* q = e; *q;) {
-                s.insert((GLuint)strtoul(q, (char**)&q, 10));
-                while (*q == ',') q++;
+                char* end;
+                GLuint n = (GLuint)strtoul(q, &end, 10);
+                if (end != q) s.insert(n);
+                q = end != q ? end : q + 1;  // past a separator (or anything else that isn't a number)
             }
         return s;
     }();
