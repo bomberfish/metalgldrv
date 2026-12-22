@@ -838,6 +838,10 @@ static void drawBuffers(Context* ctx, Framebuffer* fb, GLsizei n, const GLenum* 
 
 API void APIENTRY glDrawBuffers(GLsizei n, const GLenum* bufs) {
     MGL_CTX();
+    if (ctx->listRecording && n >= 0) {
+        std::vector<GLenum> b(bufs, bufs + n);
+        MGL_RECORD(glDrawBuffers(n, b.data()));
+    }
     drawBuffers(ctx, ctx->drawFb.get(), n, bufs);
 }
 
@@ -870,6 +874,7 @@ static void drawBuffer(Context* ctx, Framebuffer* fb, GLenum buf) {
 
 API void APIENTRY glDrawBuffer(GLenum buf) {
     MGL_CTX();
+    MGL_RECORD(glDrawBuffer(buf));
     drawBuffer(ctx, ctx->drawFb.get(), buf);
 }
 
@@ -897,6 +902,7 @@ static void readBuffer(Context* ctx, Framebuffer* fb, GLenum src) {
 
 API void APIENTRY glReadBuffer(GLenum src) {
     MGL_CTX();
+    MGL_RECORD(glReadBuffer(src));
     readBuffer(ctx, ctx->readFb.get(), src);
 }
 

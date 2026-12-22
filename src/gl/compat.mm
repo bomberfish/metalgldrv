@@ -144,7 +144,7 @@ struct ImmVertex {
     float g[kMaxVertexAttribs][4];  // generic attributes (glVertexAttrib between Begin and End)
 };
 
-using ListCmd = std::function<void()>;
+using ListCmd = std::function<void(Context*)>;
 
 // Evaluators (GL 2.1 §5.1). Maps by target index: COLOR_4, INDEX, NORMAL, TEXTURE_COORD_1..4, VERTEX_3, VERTEX_4
 // (GL_MAP1_COLOR_4 + i, GL_MAP2_COLOR_4 + i).
@@ -158,6 +158,11 @@ struct EvalMap {
 };
 
 }  // namespace
+
+// The share group's display lists. An executing list stays as it is if another thread (or the list itself) replaces it.
+struct mgl::DisplayLists {
+    std::map<GLuint, std::shared_ptr<const std::vector<ListCmd>>> lists;  // null: named but never compiled
+};
 
 struct mgl::CompatState {
     GLenum matrixMode = GL_MODELVIEW;
@@ -226,10 +231,9 @@ struct mgl::CompatState {
     std::vector<ImmVertex> imm;
 
     // display lists
-    std::map<GLuint, std::vector<ListCmd>> lists;
     GLuint compilingList = 0;
     GLenum listMode = 0;
-    std::vector<ListCmd> listBuf;
+    std::vector<ListCmd> listBuf;  // the commands recorded so far
     GLuint listBase = 0;
     int callDepth = 0;
 
@@ -302,15 +306,11 @@ void mglCompatDestroy(Context* ctx) {
     ctx->compat = nullptr;
 }
 
-// Display-list recording: returns true if the command was only recorded.
-#define RECORD(...)                                                             \
-    do {                                                                        \
-        CompatState* cs_ = compat(ctx);                                         \
-        if (cs_->compilingList && cs_->callDepth == 0) {                        \
-            cs_->listBuf.push_back([=]() { __VA_ARGS__; });                     \
-            if (cs_->listMode == GL_COMPILE) return;                            \
-        }                                                                       \
-    } while (0)
+bool mgl::mglCompatRecord(Context* ctx, std::function<void(Context*)> call) {
+    CompatState* cs = compat(ctx);
+    cs->listBuf.push_back(std::move(call));
+    return cs->listMode == GL_COMPILE;
+}
 
 // ---------------------------------------------------------------------------
 // capabilities / queries (called from api_state / api_get)
@@ -549,14 +549,14 @@ static void multMatrix(Context* ctx, const Mat4& m) {
 
 API void APIENTRY glMatrixMode(GLenum mode) {
     MGL_CTX();
-    RECORD(glMatrixMode(mode));
+    MGL_RECORD(glMatrixMode(mode));
     if (mode != GL_MODELVIEW && mode != GL_PROJECTION && mode != GL_TEXTURE && mode != GL_COLOR) return ctx->setError(GL_INVALID_ENUM);
     compat(ctx)->matrixMode = mode;
 }
 
 API void APIENTRY glPushMatrix(void) {
     MGL_CTX();
-    RECORD(glPushMatrix());
+    MGL_RECORD(glPushMatrix());
     CompatState* cs = compat(ctx);
     auto& s = cs->stack();
     size_t max = cs->matrixMode == GL_MODELVIEW ? 32 : 4;
@@ -566,7 +566,7 @@ API void APIENTRY glPushMatrix(void) {
 
 API void APIENTRY glPopMatrix(void) {
     MGL_CTX();
-    RECORD(glPopMatrix());
+    MGL_RECORD(glPopMatrix());
     CompatState* cs = compat(ctx);
     auto& s = cs->stack();
     if (s.size() <= 1) return ctx->setError(GL_STACK_UNDERFLOW);
@@ -576,7 +576,7 @@ API void APIENTRY glPopMatrix(void) {
 
 API void APIENTRY glLoadIdentity(void) {
     MGL_CTX();
-    RECORD(glLoadIdentity());
+    MGL_RECORD(glLoadIdentity());
     CompatState* cs = compat(ctx);
     cs->stack().back() = Mat4::identity();
     cs->matrixVersion++;
@@ -586,7 +586,7 @@ API void APIENTRY glLoadMatrixf(const GLfloat* m) {
     MGL_CTX();
     Mat4 mm;
     memcpy(mm.m, m, 64);
-    RECORD(glLoadMatrixf(mm.m));
+    MGL_RECORD(glLoadMatrixf(mm.m));
     CompatState* cs = compat(ctx);
     cs->stack().back() = mm;
     cs->matrixVersion++;
@@ -602,7 +602,7 @@ API void APIENTRY glMultMatrixf(const GLfloat* m) {
     MGL_CTX();
     Mat4 mm;
     memcpy(mm.m, m, 64);
-    RECORD(multMatrix(ctx, mm));
+    MGL_RECORD(multMatrix(ctx, mm));
     multMatrix(ctx, mm);
 }
 
@@ -637,7 +637,7 @@ API void APIENTRY glTranslatef(GLfloat x, GLfloat y, GLfloat z) {
     m.m[12] = x;
     m.m[13] = y;
     m.m[14] = z;
-    RECORD(multMatrix(ctx, m));
+    MGL_RECORD(multMatrix(ctx, m));
     multMatrix(ctx, m);
 }
 API void APIENTRY glTranslated(GLdouble x, GLdouble y, GLdouble z) { glTranslatef((float)x, (float)y, (float)z); }
@@ -648,7 +648,7 @@ API void APIENTRY glScalef(GLfloat x, GLfloat y, GLfloat z) {
     m.m[0] = x;
     m.m[5] = y;
     m.m[10] = z;
-    RECORD(multMatrix(ctx, m));
+    MGL_RECORD(multMatrix(ctx, m));
     multMatrix(ctx, m);
 }
 API void APIENTRY glScaled(GLdouble x, GLdouble y, GLdouble z) { glScalef((float)x, (float)y, (float)z); }
@@ -672,7 +672,7 @@ API void APIENTRY glRotatef(GLfloat angle, GLfloat x, GLfloat y, GLfloat z) {
         m.at(2, 1) = y * z * t + x * s;
         m.at(2, 2) = z * z * t + c;
     }
-    RECORD(multMatrix(ctx, m));
+    MGL_RECORD(multMatrix(ctx, m));
     multMatrix(ctx, m);
 }
 API void APIENTRY glRotated(GLdouble a, GLdouble x, GLdouble y, GLdouble z) { glRotatef((float)a, (float)x, (float)y, (float)z); }
@@ -687,7 +687,7 @@ API void APIENTRY glOrtho(GLdouble l, GLdouble r, GLdouble b, GLdouble t, GLdoub
     m.at(0, 3) = (float)(-(r + l) / (r - l));
     m.at(1, 3) = (float)(-(t + b) / (t - b));
     m.at(2, 3) = (float)(-(f + n) / (f - n));
-    RECORD(multMatrix(ctx, m));
+    MGL_RECORD(multMatrix(ctx, m));
     multMatrix(ctx, m);
 }
 API void APIENTRY glOrthof(GLfloat l, GLfloat r, GLfloat b, GLfloat t, GLfloat n, GLfloat f) { glOrtho(l, r, b, t, n, f); }
@@ -703,7 +703,7 @@ API void APIENTRY glFrustum(GLdouble l, GLdouble r, GLdouble b, GLdouble t, GLdo
     m.at(2, 2) = (float)(-(f + n) / (f - n));
     m.at(3, 2) = -1;
     m.at(2, 3) = (float)(-2 * f * n / (f - n));
-    RECORD(multMatrix(ctx, m));
+    MGL_RECORD(multMatrix(ctx, m));
     multMatrix(ctx, m);
 }
 API void APIENTRY glFrustumf(GLfloat l, GLfloat r, GLfloat b, GLfloat t, GLfloat n, GLfloat f) { glFrustum(l, r, b, t, n, f); }
@@ -722,11 +722,12 @@ static void setCurrent(Context* ctx, int attr, float x, float y, float z, float 
     c[3] = w;
 }
 
-#define CUR(attr, name, params, x, y, z, w)          \
-    API void APIENTRY name params {                    \
-        MGL_CTX();                                     \
-        RECORD(setCurrent(ctx, attr, x, y, z, w));     \
-        setCurrent(ctx, attr, x, y, z, w);             \
+#define CUR(attr, name, params, x, y, z, w)                                        \
+    API void APIENTRY name params {                                                \
+        MGL_CTX();                                                                 \
+        const float c_[4] = {(float)(x), (float)(y), (float)(z), (float)(w)};      \
+        MGL_RECORD(setCurrent(ctx, attr, c_[0], c_[1], c_[2], c_[3]));             \
+        setCurrent(ctx, attr, c_[0], c_[1], c_[2], c_[3]);                         \
     }
 static inline float ub(GLubyte v) { return v / 255.0f; }
 static inline float us(GLushort v) { return v / 65535.0f; }
@@ -791,7 +792,7 @@ CUR(CA_TEX0, glTexCoord4fv, (const GLfloat* v), v[0], v[1], v[2], v[3])
 static void multiTex(Context* ctx, GLenum unit, float s, float t, float r, float q) {
     int u = (int)unit - GL_TEXTURE0;
     if (u < 0 || u >= 8) return ctx->setError(GL_INVALID_ENUM);
-    RECORD(setCurrent(ctx, CA_TEX0 + u, s, t, r, q));
+    MGL_RECORD(setCurrent(ctx, CA_TEX0 + u, s, t, r, q));
     setCurrent(ctx, CA_TEX0 + u, s, t, r, q);
 }
 API void APIENTRY glMultiTexCoord1f(GLenum u, GLfloat s) { MGL_CTX(); multiTex(ctx, u, s, 0, 0, 1); }
@@ -806,11 +807,12 @@ API void APIENTRY glMultiTexCoord2d(GLenum u, GLdouble s, GLdouble t) { MGL_CTX(
 API void APIENTRY glMultiTexCoord1fARB(GLenum u, GLfloat s) { glMultiTexCoord1f(u, s); }
 API void APIENTRY glMultiTexCoord2fARB(GLenum u, GLfloat s, GLfloat t) { glMultiTexCoord2f(u, s, t); }
 
-#define VTX(name, params, x, y, z, w)                  \
-    API void APIENTRY name params {                    \
-        MGL_CTX();                                     \
-        RECORD(emitVertex(ctx, x, y, z, w));           \
-        emitVertex(ctx, x, y, z, w);                   \
+#define VTX(name, params, x, y, z, w)                                              \
+    API void APIENTRY name params {                                                \
+        MGL_CTX();                                                                 \
+        const float c_[4] = {(float)(x), (float)(y), (float)(z), (float)(w)};      \
+        MGL_RECORD(emitVertex(ctx, c_[0], c_[1], c_[2], c_[3]));                   \
+        emitVertex(ctx, c_[0], c_[1], c_[2], c_[3]);                               \
     }
 VTX(glVertex2f, (GLfloat x, GLfloat y), x, y, 0, 1)
 VTX(glVertex3f, (GLfloat x, GLfloat y, GLfloat z), x, y, z, 1)
@@ -848,7 +850,7 @@ static void drawImmediate(Context* ctx, GLenum mode, const std::vector<ImmVertex
 static void immBegin(Context* ctx, GLenum mode) {
     CompatState* cs = compat(ctx);
     if (cs->inBegin) return ctx->setError(GL_INVALID_OPERATION);
-    if (mode > GL_POLYGON) return ctx->setError(GL_INVALID_ENUM);
+    if (mode > GL_PATCHES) return ctx->setError(GL_INVALID_ENUM);
     cs->inBegin = true;
     cs->beginMode = mode;
     cs->immGeneric = 0;
@@ -868,13 +870,13 @@ static void immEnd(Context* ctx) {
 
 API void APIENTRY glBegin(GLenum mode) {
     MGL_CTX();
-    RECORD(glBegin(mode));
+    MGL_RECORD(glBegin(mode));
     immBegin(ctx, mode);
 }
 
 API void APIENTRY glEnd(void) {
     MGL_CTX();
-    RECORD(glEnd());
+    MGL_RECORD(glEnd());
     immEnd(ctx);
 }
 
@@ -927,7 +929,7 @@ API void APIENTRY glLightfv(GLenum light, GLenum pname, const GLfloat* params) {
     float p[4] = {params[0], 0, 0, 0};
     int n = (pname == GL_AMBIENT || pname == GL_DIFFUSE || pname == GL_SPECULAR || pname == GL_POSITION) ? 4 : pname == GL_SPOT_DIRECTION ? 3 : 1;
     for (int i = 0; i < n; i++) p[i] = params[i];
-    RECORD(lightParam(ctx, light, pname, p));
+    MGL_RECORD(lightParam(ctx, light, pname, p));
     lightParam(ctx, light, pname, p);
 }
 API void APIENTRY glLightf(GLenum light, GLenum pname, GLfloat param) { glLightfv(light, pname, &param); }
@@ -940,7 +942,7 @@ API void APIENTRY glLightiv(GLenum light, GLenum pname, const GLint* params) {
     if (pname == GL_AMBIENT || pname == GL_DIFFUSE || pname == GL_SPECULAR)
         for (int i = 0; i < 4; i++) f[i] = in_(params[i]);
     else if (pname == GL_POSITION || pname == GL_SPOT_DIRECTION)
-        for (int i = 0; i < 4; i++) f[i] = (float)params[i];
+        for (int i = 0; i < (pname == GL_POSITION ? 4 : 3); i++) f[i] = (float)params[i];
     glLightfv(light, pname, f);
 }
 
@@ -967,7 +969,7 @@ API void APIENTRY glMaterialfv(GLenum face, GLenum pname, const GLfloat* params)
     float p[4] = {params[0], 0, 0, 0};
     if (pname != GL_SHININESS)
         for (int i = 0; i < 4; i++) p[i] = params[i];
-    RECORD(materialParam(ctx, face, pname, p));
+    MGL_RECORD(materialParam(ctx, face, pname, p));
     materialParam(ctx, face, pname, p);
 }
 API void APIENTRY glMaterialf(GLenum face, GLenum pname, GLfloat param) { glMaterialfv(face, pname, &param); }
@@ -976,21 +978,25 @@ API void APIENTRY glMateriali(GLenum face, GLenum pname, GLint param) {
     glMaterialfv(face, pname, &f);
 }
 API void APIENTRY glMaterialiv(GLenum face, GLenum pname, const GLint* params) {
-    float f[4];
-    for (int i = 0; i < 4; i++) f[i] = pname == GL_SHININESS ? (float)params[i] : in_(params[i]);
+    float f[4] = {(float)params[0], 0, 0, 0};
+    if (pname != GL_SHININESS)
+        for (int i = 0; i < 4; i++) f[i] = in_(params[i]);
     glMaterialfv(face, pname, f);
 }
 
 API void APIENTRY glColorMaterial(GLenum face, GLenum mode) {
     MGL_CTX();
-    RECORD(glColorMaterial(face, mode));
+    MGL_RECORD(glColorMaterial(face, mode));
     CompatState* cs = compat(ctx);
     cs->colorMaterialFace = face;
     cs->colorMaterialMode = mode;
 }
 
-API void APIENTRY glLightModelfv(GLenum pname, const GLfloat* params) {
+API void APIENTRY glLightModelfv(GLenum pname, const GLfloat* values) {
     MGL_CTX();
+    GLfloat params[4] = {values[0], 0, 0, 0};
+    if (pname == GL_LIGHT_MODEL_AMBIENT) memcpy(params, values, sizeof params);
+    MGL_RECORD(glLightModelfv(pname, params));
     CompatState* cs = compat(ctx);
     switch (pname) {
     case GL_LIGHT_MODEL_AMBIENT: memcpy(cs->lightModelAmbient, params, 16); break;
@@ -1007,29 +1013,33 @@ API void APIENTRY glLightModeli(GLenum pname, GLint param) {
     glLightModelfv(pname, &f);
 }
 API void APIENTRY glLightModeliv(GLenum pname, const GLint* params) {
-    float f[4];
-    for (int i = 0; i < 4; i++) f[i] = pname == GL_LIGHT_MODEL_AMBIENT ? in_(params[i]) : (float)params[i];
+    float f[4] = {(float)params[0], 0, 0, 0};
+    if (pname == GL_LIGHT_MODEL_AMBIENT)
+        for (int i = 0; i < 4; i++) f[i] = in_(params[i]);
     glLightModelfv(pname, f);
 }
 
 API void APIENTRY glShadeModel(GLenum mode) {
     MGL_CTX();
-    RECORD(glShadeModel(mode));
+    MGL_RECORD(glShadeModel(mode));
     if (mode != GL_FLAT && mode != GL_SMOOTH) return ctx->setError(GL_INVALID_ENUM);
     compat(ctx)->shadeModel = mode;
 }
 
 API void APIENTRY glAlphaFunc(GLenum func, GLfloat ref) {
     MGL_CTX();
-    RECORD(glAlphaFunc(func, ref));
+    MGL_RECORD(glAlphaFunc(func, ref));
     if (func < GL_NEVER || func > GL_ALWAYS) return ctx->setError(GL_INVALID_ENUM);
     CompatState* cs = compat(ctx);
     cs->alphaFunc = func;
     cs->alphaRef = std::clamp(ref, 0.0f, 1.0f);
 }
 
-API void APIENTRY glFogfv(GLenum pname, const GLfloat* params) {
+API void APIENTRY glFogfv(GLenum pname, const GLfloat* values) {
     MGL_CTX();
+    GLfloat params[4] = {values[0], 0, 0, 0};
+    if (pname == GL_FOG_COLOR) memcpy(params, values, sizeof params);
+    MGL_RECORD(glFogfv(pname, params));
     CompatState* cs = compat(ctx);
     switch (pname) {
     case GL_FOG_MODE: cs->fogMode = (GLenum)params[0]; break;
@@ -1054,13 +1064,17 @@ API void APIENTRY glFogi(GLenum pname, GLint param) {
     glFogfv(pname, &f);
 }
 API void APIENTRY glFogiv(GLenum pname, const GLint* params) {
-    float f[4];
-    for (int i = 0; i < 4; i++) f[i] = pname == GL_FOG_COLOR ? in_(params[i]) : (float)params[i];
+    float f[4] = {(float)params[0], 0, 0, 0};
+    if (pname == GL_FOG_COLOR)
+        for (int i = 0; i < 4; i++) f[i] = in_(params[i]);
     glFogfv(pname, f);
 }
 
-API void APIENTRY glTexEnvfv(GLenum target, GLenum pname, const GLfloat* params) {
+API void APIENTRY glTexEnvfv(GLenum target, GLenum pname, const GLfloat* values) {
     MGL_CTX();
+    GLfloat params[4] = {values[0], 0, 0, 0};
+    if (pname == GL_TEXTURE_ENV_COLOR) memcpy(params, values, sizeof params);
+    MGL_RECORD(glTexEnvfv(target, pname, params));
     CompatState* cs = compat(ctx);
     int u = std::min<int>(ctx->activeTexture, 7);
     TexEnv& e = cs->texEnv[u];
@@ -1095,8 +1109,9 @@ API void APIENTRY glTexEnvi(GLenum target, GLenum pname, GLint param) {
     glTexEnvfv(target, pname, &f);
 }
 API void APIENTRY glTexEnviv(GLenum target, GLenum pname, const GLint* params) {
-    float f[4];
-    for (int i = 0; i < 4; i++) f[i] = pname == GL_TEXTURE_ENV_COLOR ? in_(params[i]) : (float)params[i];
+    float f[4] = {(float)params[0], 0, 0, 0};
+    if (pname == GL_TEXTURE_ENV_COLOR)
+        for (int i = 0; i < 4; i++) f[i] = in_(params[i]);
     glTexEnvfv(target, pname, f);
 }
 
@@ -1128,8 +1143,11 @@ API void APIENTRY glGetTexEnviv(GLenum target, GLenum pname, GLint* params) {
     for (int i = 0; i < (pname == GL_TEXTURE_ENV_COLOR ? 4 : 1); i++) params[i] = (GLint)f[i];
 }
 
-API void APIENTRY glTexGenfv(GLenum coord, GLenum pname, const GLfloat* params) {
+API void APIENTRY glTexGenfv(GLenum coord, GLenum pname, const GLfloat* values) {
     MGL_CTX();
+    GLfloat params[4] = {values[0], 0, 0, 0};
+    if (pname != GL_TEXTURE_GEN_MODE) memcpy(params, values, sizeof params);
+    MGL_RECORD(glTexGenfv(coord, pname, params));
     if (coord < GL_S || coord > GL_Q) return ctx->setError(GL_INVALID_ENUM);
     CompatState* cs = compat(ctx);
     TexGen& g = cs->texGen[std::min<int>(ctx->activeTexture, 7)];
@@ -1186,18 +1204,21 @@ API void APIENTRY glTexGend(GLenum coord, GLenum pname, GLdouble param) {
     glTexGenfv(coord, pname, &f);
 }
 API void APIENTRY glTexGeniv(GLenum coord, GLenum pname, const GLint* params) {
-    float f[4];
-    for (int i = 0; i < 4; i++) f[i] = (float)params[i];
+    float f[4] = {};
+    for (int i = 0; i < (pname == GL_TEXTURE_GEN_MODE ? 1 : 4); i++) f[i] = (float)params[i];
     glTexGenfv(coord, pname, f);
 }
 API void APIENTRY glTexGendv(GLenum coord, GLenum pname, const GLdouble* params) {
-    float f[4];
-    for (int i = 0; i < 4; i++) f[i] = (float)params[i];
+    float f[4] = {};
+    for (int i = 0; i < (pname == GL_TEXTURE_GEN_MODE ? 1 : 4); i++) f[i] = (float)params[i];
     glTexGenfv(coord, pname, f);
 }
 
-API void APIENTRY glClipPlane(GLenum plane, const GLdouble* eq) {
+API void APIENTRY glClipPlane(GLenum plane, const GLdouble* equation) {
     MGL_CTX();
+    GLdouble eq[4];
+    memcpy(eq, equation, sizeof eq);
+    MGL_RECORD(glClipPlane(plane, eq));
     if (plane < GL_CLIP_PLANE0 || plane >= GL_CLIP_PLANE0 + 8) return ctx->setError(GL_INVALID_ENUM);
     CompatState* cs = compat(ctx);
     Mat4 inv = inverse(cs->modelview.back());
@@ -1289,8 +1310,25 @@ API void APIENTRY glClientActiveTexture(GLenum texture) {
     compat(ctx)->clientActiveTexture = u;
 }
 
+static GLenum arrayFormatError(int a, GLint size, GLenum type) {
+    const bool packed = type == GL_INT_2_10_10_10_REV || type == GL_UNSIGNED_INT_2_10_10_10_REV;
+    switch (type) {
+    case GL_BYTE: case GL_UNSIGNED_BYTE: case GL_SHORT: case GL_UNSIGNED_SHORT: case GL_INT: case GL_UNSIGNED_INT: case GL_FLOAT:
+    case GL_HALF_FLOAT: case GL_DOUBLE: case GL_FIXED:
+        break;
+    default:
+        if (!packed) return GL_INVALID_ENUM;
+    }
+    const bool color = a == CA_COLOR || a == CA_SECONDARY;
+    if (size == GL_BGRA && color) return packed || type == GL_UNSIGNED_BYTE ? GL_NO_ERROR : GL_INVALID_OPERATION;
+    const int least = a == CA_VERTEX ? 2 : a == CA_NORMAL || color ? 3 : 1, most = a == CA_NORMAL || a == CA_SECONDARY ? 3 : a == CA_FOG || a == CA_POINTSIZE ? 1 : 4;
+    if (size < least || size > most) return GL_INVALID_VALUE;
+    return packed && most == 4 && size != 4 ? GL_INVALID_OPERATION : GL_NO_ERROR;
+}
+
 static void setArray(Context* ctx, int a, GLint size, GLenum type, GLsizei stride, const void* ptr) {
     if (stride < 0) return ctx->setError(GL_INVALID_VALUE);
+    if (GLenum e = arrayFormatError(a, size, type)) return ctx->setError(e);
     ClientArray& c = clientArrays(ctx)[a];
     c.size = size;
     c.type = type;
@@ -1362,35 +1400,45 @@ API void APIENTRY glInterleavedArrays(GLenum format, GLsizei stride, const void*
 // ---------------------------------------------------------------------------
 // display lists
 // ---------------------------------------------------------------------------
+static DisplayLists& listsOf(Context* ctx) {  // with ctx->share->mutex held
+    auto& d = ctx->share->displayLists;
+    if (!d) d = std::make_shared<DisplayLists>();
+    return *d;
+}
+
 API GLuint APIENTRY glGenLists(GLsizei range) {
     MGL_CTX_RET(0);
     if (range < 0) return ctx->setError(GL_INVALID_VALUE), 0;
-    CompatState* cs = compat(ctx);
-    GLuint base = 1;
-    while (true) {
-        bool free = true;
-        for (GLsizei i = 0; i < range; i++)
-            if (cs->lists.count(base + i)) {
-                free = false;
-                base = base + i + 1;
-                break;
-            }
-        if (free) break;
+    if (range == 0) return 0;
+    std::lock_guard<std::recursive_mutex> g(ctx->share->mutex);
+    auto& lists = listsOf(ctx).lists;
+    // After the highest name used, else the first gap that is large enough.
+    uint64_t base = lists.empty() ? 1 : (uint64_t)lists.rbegin()->first + 1;
+    if (base + range - 1 > UINT32_MAX) {
+        base = 1;
+        for (auto& l : lists) {
+            if (l.first - base >= (uint64_t)range) break;
+            base = (uint64_t)l.first + 1;
+        }
+        if (base + range - 1 > UINT32_MAX) return 0;
     }
-    for (GLsizei i = 0; i < range; i++) cs->lists[base + i];
-    return range ? base : 0;
+    for (GLsizei i = 0; i < range; i++) lists.emplace_hint(lists.end(), (GLuint)(base + i), nullptr);
+    return (GLuint)base;
 }
 
 API void APIENTRY glDeleteLists(GLuint list, GLsizei range) {
     MGL_CTX();
     if (range < 0) return ctx->setError(GL_INVALID_VALUE);
-    CompatState* cs = compat(ctx);
-    for (GLsizei i = 0; i < range; i++) cs->lists.erase(list + i);
+    std::lock_guard<std::recursive_mutex> g(ctx->share->mutex);
+    auto& lists = listsOf(ctx).lists;
+    const uint64_t end = (uint64_t)list + (uint64_t)range;
+    lists.erase(lists.lower_bound(list), end > UINT32_MAX ? lists.end() : lists.lower_bound((GLuint)end));
 }
 
 API GLboolean APIENTRY glIsList(GLuint list) {
     MGL_CTX_RET(GL_FALSE);
-    return compat(ctx)->lists.count(list) ? GL_TRUE : GL_FALSE;
+    std::lock_guard<std::recursive_mutex> g(ctx->share->mutex);
+    return listsOf(ctx).lists.count(list) ? GL_TRUE : GL_FALSE;
 }
 
 API void APIENTRY glNewList(GLuint list, GLenum mode) {
@@ -1398,62 +1446,84 @@ API void APIENTRY glNewList(GLuint list, GLenum mode) {
     if (list == 0) return ctx->setError(GL_INVALID_VALUE);
     if (mode != GL_COMPILE && mode != GL_COMPILE_AND_EXECUTE) return ctx->setError(GL_INVALID_ENUM);
     CompatState* cs = compat(ctx);
-    if (cs->compilingList) return ctx->setError(GL_INVALID_OPERATION);
+    if (cs->compilingList || cs->inBegin) return ctx->setError(GL_INVALID_OPERATION);
     cs->compilingList = list;
     cs->listMode = mode;
     cs->listBuf.clear();
+    ctx->listRecording = true;
 }
 
 API void APIENTRY glEndList(void) {
     MGL_CTX();
     CompatState* cs = compat(ctx);
     if (!cs->compilingList) return ctx->setError(GL_INVALID_OPERATION);
-    cs->lists[cs->compilingList] = std::move(cs->listBuf);
+    auto cmds = std::make_shared<const std::vector<ListCmd>>(std::move(cs->listBuf));
+    {
+        std::lock_guard<std::recursive_mutex> g(ctx->share->mutex);
+        listsOf(ctx).lists[cs->compilingList].swap(cmds);
+    }
     cs->listBuf.clear();
     cs->compilingList = 0;
     cs->listMode = 0;
+    ctx->listRecording = false;
 }
 
 static void callList(Context* ctx, GLuint list) {
     CompatState* cs = compat(ctx);
     if (cs->callDepth >= 64) return;
-    auto it = cs->lists.find(list);
-    if (it == cs->lists.end()) return;
+    std::shared_ptr<const std::vector<ListCmd>> cmds;
+    {
+        std::lock_guard<std::recursive_mutex> g(ctx->share->mutex);
+        auto& lists = listsOf(ctx).lists;
+        auto it = lists.find(list);
+        if (it == lists.end() || !it->second) return;
+        cmds = it->second;
+    }
+    ListPause pause(ctx);  // a list being compiled holds the call, not what the list does
     cs->callDepth++;
-    auto cmds = it->second;  // copy: lists may be redefined while executing
-    for (auto& c : cmds) c();
+    for (auto& c : *cmds) c(ctx);
     cs->callDepth--;
 }
 
 API void APIENTRY glCallList(GLuint list) {
     MGL_CTX();
-    RECORD(callList(ctx, list));
+    MGL_RECORD(callList(ctx, list));
     callList(ctx, list);
+}
+
+static void callLists(Context* ctx, const std::vector<GLuint>& offsets) {
+    const GLuint base = compat(ctx)->listBase;  // as it is when the command executes; lists it calls may change it
+    for (GLuint o : offsets) callList(ctx, base + o);
 }
 
 API void APIENTRY glCallLists(GLsizei n, GLenum type, const void* lists) {
     MGL_CTX();
-    CompatState* cs = compat(ctx);
-    for (GLsizei i = 0; i < n; i++) {
-        GLuint id;
+    if (n < 0) return ctx->setError(GL_INVALID_VALUE);
+    std::vector<GLuint> offsets((size_t)n);
+    const GLubyte* b = (const GLubyte*)lists;
+    for (size_t i = 0; i < offsets.size(); i++) {
+        GLuint& id = offsets[i];
         switch (type) {
         case GL_BYTE: id = (GLuint)((const GLbyte*)lists)[i]; break;
-        case GL_UNSIGNED_BYTE: id = ((const GLubyte*)lists)[i]; break;
+        case GL_UNSIGNED_BYTE: id = b[i]; break;
         case GL_SHORT: id = (GLuint)((const GLshort*)lists)[i]; break;
         case GL_UNSIGNED_SHORT: id = ((const GLushort*)lists)[i]; break;
         case GL_INT: id = (GLuint)((const GLint*)lists)[i]; break;
         case GL_UNSIGNED_INT: id = ((const GLuint*)lists)[i]; break;
-        case GL_FLOAT: id = (GLuint)((const GLfloat*)lists)[i]; break;
+        case GL_FLOAT: id = (GLuint)(GLint64)((const GLfloat*)lists)[i]; break;
+        case GL_2_BYTES: id = (GLuint)b[2 * i] << 8 | b[2 * i + 1]; break;
+        case GL_3_BYTES: id = (GLuint)b[3 * i] << 16 | (GLuint)b[3 * i + 1] << 8 | b[3 * i + 2]; break;
+        case GL_4_BYTES: id = (GLuint)b[4 * i] << 24 | (GLuint)b[4 * i + 1] << 16 | (GLuint)b[4 * i + 2] << 8 | b[4 * i + 3]; break;
         default: return ctx->setError(GL_INVALID_ENUM);
         }
-        GLuint l = cs->listBase + id;
-        RECORD(callList(ctx, l));
-        callList(ctx, l);
     }
+    MGL_RECORD(callLists(ctx, offsets));
+    callLists(ctx, offsets);
 }
 
 API void APIENTRY glListBase(GLuint base) {
     MGL_CTX();
+    MGL_RECORD(glListBase(base));
     compat(ctx)->listBase = base;
 }
 
@@ -1486,7 +1556,7 @@ struct AttribSnapshot {
 
 API void APIENTRY glPushAttrib(GLbitfield mask) {
     MGL_CTX();
-    RECORD(glPushAttrib(mask));
+    MGL_RECORD(glPushAttrib(mask));
     CompatState* cs = compat(ctx);
     if (cs->attribStack.size() >= 16) return ctx->setError(GL_STACK_OVERFLOW);
     AttribSnapshot s;
@@ -1538,9 +1608,10 @@ API void APIENTRY glPushAttrib(GLbitfield mask) {
 
 API void APIENTRY glPopAttrib(void) {
     MGL_CTX();
-    RECORD(glPopAttrib());
+    MGL_RECORD(glPopAttrib());
     CompatState* cs = compat(ctx);
     if (cs->attribStack.empty()) return ctx->setError(GL_STACK_UNDERFLOW);
+    ListPause pause(ctx);
     auto [mask, bytes] = cs->attribStack.back();
     cs->attribStack.pop_back();
     AttribSnapshot s;
@@ -2353,7 +2424,7 @@ static void drawImmediate(Context* ctx, GLenum mode, const std::vector<ImmVertex
     for (int i = 0; i < kMaxVertexAttribs; i++) {
         VertexAttrib& va = vao->attribs[i];
         va = VertexAttrib();
-        va.enabled = cs->immGeneric & (1u << i);
+        va.enabled = i == 0 || (cs->immGeneric & (1u << i));  // glVertex sets attribute 0 too
         va.binding = i;
         va.clientPointer = i == 0 ? verts[0].v[CA_VERTEX] : verts[0].g[i];
         vao->bindings[i] = VertexBinding();
@@ -2591,6 +2662,7 @@ static void defineMap(Context* ctx, GLenum target, float u1, float u2, int ustri
     if (u1 == u2 || (two && v1 == v2)) return ctx->setError(GL_INVALID_VALUE);
     if (uorder < 1 || uorder > kMaxEvalOrder || (two && (vorder < 1 || vorder > kMaxEvalOrder))) return ctx->setError(GL_INVALID_VALUE);
     if (ustride < dim || (two && vstride < dim)) return ctx->setError(GL_INVALID_VALUE);
+    if (src.empty()) return;  // no points given
     CompatState* cs = compat(ctx);
     EvalMap& m = two ? cs->map2[i] : cs->map1[i];
     m.u1 = u1;
@@ -2605,11 +2677,12 @@ static void defineMap(Context* ctx, GLenum target, float u1, float u2, int ustri
             for (int k = 0; k < dim; k++) m.pts[((size_t)a * m.vorder + b) * dim + k] = src[(size_t)a * ustride + (size_t)b * vstride + k];
 }
 
-// The client points as floats: enough for `order` points `stride` apart (and `vorder` rows `vstride` apart).
+// The client points as floats: enough for `order` points `stride` apart (and `vorder` rows `vstride` apart). None when
+// those are errors (defineMap, defineAttribMap report them), which would read past what the application has.
 template <typename T>
 static std::vector<float> mapPoints(const T* p, int ustride, int uorder, int vstride, int vorder, int dim) {
-    if (!p || uorder < 1 || vorder < 1) return {};
-    size_t n = (size_t)(uorder - 1) * std::max(ustride, 0) + (size_t)(vorder - 1) * std::max(vstride, 0) + dim;
+    if (!p || uorder < 1 || vorder < 1 || uorder > kMaxEvalOrder || vorder > kMaxEvalOrder || ustride < dim || (vorder > 1 && vstride < dim)) return {};
+    size_t n = (size_t)(uorder - 1) * ustride + (size_t)(vorder - 1) * vstride + dim;
     return std::vector<float>(p, p + n);
 }
 
@@ -2624,7 +2697,7 @@ static int mapDim(GLenum target) {
         MGL_CTX();                                                                                           \
         std::vector<float> pts = mapPoints(points, stride, order, 0, 1, mapDim(target));                     \
         float a = (float)u1, b = (float)u2;                                                                  \
-        RECORD(defineMap(ctx, target, a, b, stride, order, 0, 1, 0, 1, pts, false));                         \
+        MGL_RECORD(defineMap(ctx, target, a, b, stride, order, 0, 1, 0, 1, pts, false));                         \
         defineMap(ctx, target, a, b, stride, order, 0, 1, 0, 1, pts, false);                                 \
     }
 MAP1_IMPL(glMap1f, GLfloat)
@@ -2636,7 +2709,7 @@ MAP1_IMPL(glMap1d, GLdouble)
         MGL_CTX();                                                                                                       \
         std::vector<float> pts = mapPoints(points, ustride, uorder, vstride, vorder, mapDim(target));                     \
         float a = (float)u1, b = (float)u2, c = (float)v1, d = (float)v2;                                                \
-        RECORD(defineMap(ctx, target, a, b, ustride, uorder, c, d, vstride, vorder, pts, true));                         \
+        MGL_RECORD(defineMap(ctx, target, a, b, ustride, uorder, c, d, vstride, vorder, pts, true));                         \
         defineMap(ctx, target, a, b, ustride, uorder, c, d, vstride, vorder, pts, true);                                 \
     }
 MAP2_IMPL(glMap2f, GLfloat)
@@ -2704,11 +2777,11 @@ static void mapGrid2(Context* ctx, int un, float u1, float u2, int vn, float v1,
     cs->grid2V[0] = v1;
     cs->grid2V[1] = v2;
 }
-API void APIENTRY glMapGrid1f(GLint un, GLfloat u1, GLfloat u2) { MGL_CTX(); RECORD(mapGrid1(ctx, un, u1, u2)); mapGrid1(ctx, un, u1, u2); }
+API void APIENTRY glMapGrid1f(GLint un, GLfloat u1, GLfloat u2) { MGL_CTX(); MGL_RECORD(mapGrid1(ctx, un, u1, u2)); mapGrid1(ctx, un, u1, u2); }
 API void APIENTRY glMapGrid1d(GLint un, GLdouble u1, GLdouble u2) { glMapGrid1f(un, (float)u1, (float)u2); }
 API void APIENTRY glMapGrid2f(GLint un, GLfloat u1, GLfloat u2, GLint vn, GLfloat v1, GLfloat v2) {
     MGL_CTX();
-    RECORD(mapGrid2(ctx, un, u1, u2, vn, v1, v2));
+    MGL_RECORD(mapGrid2(ctx, un, u1, u2, vn, v1, v2));
     mapGrid2(ctx, un, u1, u2, vn, v1, v2);
 }
 API void APIENTRY glMapGrid2d(GLint un, GLdouble u1, GLdouble u2, GLint vn, GLdouble v1, GLdouble v2) {
@@ -2719,14 +2792,14 @@ API void APIENTRY glMapGrid2d(GLint un, GLdouble u1, GLdouble u2, GLint vn, GLdo
     API void APIENTRY Name Params {                    \
         MGL_CTX();                                     \
         float u_ = (float)(U);                         \
-        RECORD(evalEmit(ctx, false, u_, 0));           \
+        MGL_RECORD(evalEmit(ctx, false, u_, 0));           \
         evalEmit(ctx, false, u_, 0);                   \
     }
 #define EVAL2(Name, Params, U, V)                      \
     API void APIENTRY Name Params {                    \
         MGL_CTX();                                     \
         float u_ = (float)(U), v_ = (float)(V);        \
-        RECORD(evalEmit(ctx, true, u_, v_));           \
+        MGL_RECORD(evalEmit(ctx, true, u_, v_));           \
         evalEmit(ctx, true, u_, v_);                   \
     }
 EVAL1(glEvalCoord1f, (GLfloat u), u)
@@ -2749,8 +2822,8 @@ static void evalPoint2(Context* ctx, int i, int j) {
     CompatState* cs = compat(ctx);
     evalEmit(ctx, true, gridAt(i, cs->grid2UN, cs->grid2U), gridAt(j, cs->grid2VN, cs->grid2V));
 }
-API void APIENTRY glEvalPoint1(GLint i) { MGL_CTX(); RECORD(evalPoint1(ctx, i)); evalPoint1(ctx, i); }
-API void APIENTRY glEvalPoint2(GLint i, GLint j) { MGL_CTX(); RECORD(evalPoint2(ctx, i, j)); evalPoint2(ctx, i, j); }
+API void APIENTRY glEvalPoint1(GLint i) { MGL_CTX(); MGL_RECORD(evalPoint1(ctx, i)); evalPoint1(ctx, i); }
+API void APIENTRY glEvalPoint2(GLint i, GLint j) { MGL_CTX(); MGL_RECORD(evalPoint2(ctx, i, j)); evalPoint2(ctx, i, j); }
 
 static void evalMesh1(Context* ctx, GLenum mode, int i1, int i2) {
     if (mode != GL_POINT && mode != GL_LINE) return ctx->setError(GL_INVALID_ENUM);
@@ -2792,10 +2865,10 @@ static void evalMesh2(Context* ctx, GLenum mode, int i1, int i2, int j1, int j2)
     default: ctx->setError(GL_INVALID_ENUM);
     }
 }
-API void APIENTRY glEvalMesh1(GLenum mode, GLint i1, GLint i2) { MGL_CTX(); RECORD(evalMesh1(ctx, mode, i1, i2)); evalMesh1(ctx, mode, i1, i2); }
+API void APIENTRY glEvalMesh1(GLenum mode, GLint i1, GLint i2) { MGL_CTX(); MGL_RECORD(evalMesh1(ctx, mode, i1, i2)); evalMesh1(ctx, mode, i1, i2); }
 API void APIENTRY glEvalMesh2(GLenum mode, GLint i1, GLint i2, GLint j1, GLint j2) {
     MGL_CTX();
-    RECORD(evalMesh2(ctx, mode, i1, i2, j1, j2));
+    MGL_RECORD(evalMesh2(ctx, mode, i1, i2, j1, j2));
     evalMesh2(ctx, mode, i1, i2, j1, j2);
 }
 
@@ -2820,6 +2893,7 @@ static void defineAttribMap(Context* ctx, GLuint index, int size, float u1, floa
     if (u1 == u2 || (two && v1 == v2)) return ctx->setError(GL_INVALID_VALUE);
     if (uorder < 1 || uorder > kMaxEvalOrder || (two && (vorder < 1 || vorder > kMaxEvalOrder))) return ctx->setError(GL_INVALID_VALUE);
     if (ustride < size || (two && vstride < size)) return ctx->setError(GL_INVALID_VALUE);
+    if (src.empty()) return;  // no points given
     CompatState* cs = compat(ctx);
     EvalMap& m = two ? cs->attribMap2[index] : cs->attribMap1[index];
     (two ? cs->attribMap2Size : cs->attribMap1Size)[index] = size;
@@ -2840,7 +2914,7 @@ static void defineAttribMap(Context* ctx, GLuint index, int size, float u1, floa
         MGL_CTX();                                                                                                \
         std::vector<float> pts = mapPoints(points, stride, order, 0, 1, (int)std::min(size, 4u));                 \
         float a = (float)u1, b = (float)u2;                                                                       \
-        RECORD(defineAttribMap(ctx, index, (int)size, a, b, stride, order, 0, 1, 0, 1, pts, false));              \
+        MGL_RECORD(defineAttribMap(ctx, index, (int)size, a, b, stride, order, 0, 1, 0, 1, pts, false));              \
         defineAttribMap(ctx, index, (int)size, a, b, stride, order, 0, 1, 0, 1, pts, false);                      \
     }
 MAPATTRIB1_IMPL(glMapVertexAttrib1fAPPLE, GLfloat)
@@ -2852,7 +2926,7 @@ MAPATTRIB1_IMPL(glMapVertexAttrib1dAPPLE, GLdouble)
         MGL_CTX();                                                                                                      \
         std::vector<float> pts = mapPoints(points, ustride, uorder, vstride, vorder, (int)std::min(size, 4u));          \
         float a = (float)u1, b = (float)u2, c = (float)v1, d = (float)v2;                                               \
-        RECORD(defineAttribMap(ctx, index, (int)size, a, b, ustride, uorder, c, d, vstride, vorder, pts, true));        \
+        MGL_RECORD(defineAttribMap(ctx, index, (int)size, a, b, ustride, uorder, c, d, vstride, vorder, pts, true));        \
         defineAttribMap(ctx, index, (int)size, a, b, ustride, uorder, c, d, vstride, vorder, pts, true);                \
     }
 MAPATTRIB2_IMPL(glMapVertexAttrib2fAPPLE, GLfloat)
@@ -3004,7 +3078,7 @@ static void primitiveRestart(Context* ctx) {
 }
 API void APIENTRY glPrimitiveRestartNV(void) {
     MGL_CTX();
-    RECORD(primitiveRestart(ctx));
+    MGL_RECORD(primitiveRestart(ctx));
     primitiveRestart(ctx);
 }
 
@@ -3171,84 +3245,132 @@ void mgl::readVertexElement(const uint8_t* p, GLint size, GLenum type, bool norm
     if (size == GL_BGRA) std::swap(out[0], out[2]);
 }
 
-static const uint8_t* clientElement(const ClientArray& a, GLint i) {
-    const uint8_t* base = a.buffer ? (a.buffer->cpu ? a.buffer->cpu + (uintptr_t)a.pointer : nullptr) : (const uint8_t*)a.pointer;
-    if (!base) return nullptr;
-    size_t stride = a.stride ? (size_t)a.stride : (size_t)vertexElementBytes(a.type, a.size);
-    return base + (size_t)i * stride;
+// The value of element i of an array at `pointer` in client memory or, with a buffer, at that offset into it; nullptr if there
+// is none (or the CPU can't read it).
+static const uint8_t* arrayElementAt(const Buffer* buffer, const void* pointer, GLsizei stride, GLint size, GLenum type, GLint64 i) {
+    const int64_t bytes = vertexElementBytes(type, size), offset = i * (stride ? stride : bytes);
+    if (!buffer) return pointer ? (const uint8_t*)pointer + offset : nullptr;
+    const int64_t at = (int64_t)(uintptr_t)pointer + offset;
+    return buffer->cpu && at >= 0 && at + bytes <= buffer->size ? buffer->cpu + at : nullptr;
 }
 
-static void arrayElement(Context* ctx, GLint i) {
-    CompatState* cs = compat(ctx);
-    for (int a = CA_COUNT - 1; a >= 0; a--) {  // the vertex last: it emits
-        if (a == CA_VERTEX) continue;
-        const ClientArray& arr = clientArrays(ctx)[a];
+// One attribute of an array element: a CompatAttr, or kGenericAttr + the generic attribute's index.
+constexpr int kGenericAttr = 100;
+constexpr int kMaxElementValues = (int)CA_COUNT + (int)kMaxVertexAttribs;
+struct ElementValue {
+    int attr;
+    float v[4];
+};
+
+// Reads element i of the enabled arrays (fixed-function and generic) into `out`, the position last. Returns how many.
+static int readArrayElement(Context* ctx, GLint64 i, ElementValue* out) {
+    const ClientArray* arrays = clientArrays(ctx);
+    const VertexArray* vao = ctx->vao.get();
+    int n = 0;
+    auto generic = [&](int g, int attr) {
+        const VertexAttrib& va = vao->attribs[g];
+        if (!va.enabled) return;
+        const VertexBinding& vb = vao->bindings[va.binding];
+        const uint8_t* p = va.clientPointer ? arrayElementAt(nullptr, va.clientPointer, vb.stride, va.size, va.type, i)
+                           : vb.buffer ? arrayElementAt(vb.buffer.get(), (const void*)(vb.offset + va.relativeOffset), vb.stride, va.size, va.type, i)
+                                       : nullptr;
+        if (!p) return;
+        readVertexElement(p, va.size, va.type, va.normalized, out[n].v);
+        out[n++].attr = attr;
+    };
+    for (int g = 1; g < kMaxVertexAttribs; g++) generic(g, kGenericAttr + g);
+    for (int a = CA_COUNT - 1; a >= 0; a--) {
+        const ClientArray& arr = arrays[a];
         if (!arr.enabled) continue;
-        const uint8_t* p = clientElement(arr, i);
+        const uint8_t* p = arrayElementAt(arr.buffer.get(), arr.pointer, arr.stride, arr.size, arr.type, i);
         if (!p) continue;
         bool norm = a == CA_COLOR || a == CA_SECONDARY || (a == CA_NORMAL && arr.type != GL_FLOAT && arr.type != GL_DOUBLE);
-        float v[4];
-        readVertexElement(p, arr.size, arr.type, norm, v);
-        if (a == CA_NORMAL) v[3] = 1;
-        memcpy(cs->current[a], v, 16);
+        readVertexElement(p, arr.size, arr.type, norm, out[n].v);
+        if (a == CA_NORMAL) out[n].v[3] = 1;
+        out[n++].attr = a;
     }
-    // generic attribute arrays of the bound vertex array object (client memory or buffers)
-    VertexArray* vao = ctx->vao.get();
-    for (int g = kMaxVertexAttribs - 1; g >= 1; g--) {
-        const VertexAttrib& va = vao->attribs[g];
-        if (!va.enabled) continue;
-        const VertexBinding& vb = vao->bindings[va.binding];
-        const uint8_t* base = va.clientPointer ? (const uint8_t*)va.clientPointer
-                              : vb.buffer && vb.buffer->cpu ? vb.buffer->cpu + vb.offset + va.relativeOffset
-                                                            : nullptr;
-        if (!base) continue;
-        size_t stride = vb.stride ? (size_t)vb.stride : (size_t)vertexElementBytes(va.type, va.size);
-        float v[4];
-        readVertexElement(base + (size_t)i * stride, va.size, va.type, va.normalized, v);
-        glVertexAttrib4f((GLuint)g, v[0], v[1], v[2], v[3]);
-    }
-    if (clientArrays(ctx)[CA_VERTEX].enabled) {
-        if (const uint8_t* p = clientElement(clientArrays(ctx)[CA_VERTEX], i)) {
-            float v[4];
-            readVertexElement(p, clientArrays(ctx)[CA_VERTEX].size, clientArrays(ctx)[CA_VERTEX].type, false, v);
-            emitVertex(ctx, v[0], v[1], v[2], v[3]);
-        }
+    if (!arrays[CA_VERTEX].enabled) generic(0, CA_VERTEX);  // generic attribute 0 is the vertex too
+    return n;
+}
+
+static void applyArrayElement(Context* ctx, const ElementValue* v, int n) {
+    CompatState* cs = compat(ctx);
+    for (int k = 0; k < n; k++) {
+        if (v[k].attr >= kGenericAttr) glVertexAttrib4fv((GLuint)(v[k].attr - kGenericAttr), v[k].v);
+        else if (v[k].attr == CA_VERTEX) emitVertex(ctx, v[k].v[0], v[k].v[1], v[k].v[2], v[k].v[3]);
+        else memcpy(cs->current[v[k].attr], v[k].v, 16);
     }
 }
 
 API void APIENTRY glArrayElement(GLint i) {
     MGL_CTX();
     if (i < 0) return ctx->setError(GL_INVALID_VALUE);
-    CompatState* cs = compat(ctx);
-    if (cs->compilingList && cs->callDepth == 0) {
-        // Display lists hold the array values (client data is read when the list is compiled).
-        struct Value {
-            int attr;
-            float v[4];
-        };
-        std::vector<Value> vals;
-        for (int a = 0; a < CA_COUNT; a++) {
-            const ClientArray& arr = clientArrays(ctx)[a];
-            const uint8_t* p = arr.enabled ? clientElement(arr, i) : nullptr;
-            if (!p) continue;
-            Value val{a, {}};
-            bool norm = a == CA_COLOR || a == CA_SECONDARY || (a == CA_NORMAL && arr.type != GL_FLOAT && arr.type != GL_DOUBLE);
-            readVertexElement(p, arr.size, arr.type, norm, val.v);
-            vals.push_back(val);
-        }
-        cs->listBuf.push_back([vals]() {
-            Context* c = currentContext();
-            CompatState* s = compat(c);
-            const float* pos = nullptr;
-            for (const Value& val : vals) {
-                if (val.attr == CA_VERTEX) pos = val.v;
-                else memcpy(s->current[val.attr], val.v, 16);
-            }
-            if (pos) emitVertex(c, pos[0], pos[1], pos[2], pos[3]);
-        });
-        if (cs->listMode == GL_COMPILE) return;
+    ElementValue v[kMaxElementValues];
+    const int n = readArrayElement(ctx, i, v);
+    if (ctx->listRecording) {  // lists hold the values: arrays are read when the list is compiled
+        std::vector<ElementValue> copy(v, v + n);
+        MGL_RECORD(applyArrayElement(ctx, copy.data(), (int)copy.size()));
     }
-    arrayElement(ctx, i);
+    ListPause pause(ctx);
+    applyArrayElement(ctx, v, n);
+}
+
+// glDrawArrays (indexType 0) and glDrawElements in a display list: the elements they draw, read now, drawn as an
+// immediate mode primitive when the list is called. Returns true when the list is only compiled.
+bool mglCompatRecordDraw(Context* ctx, GLenum mode, GLint first, GLsizei count, GLenum indexType, const void* indices, GLint baseVertex) {
+    struct Elements {
+        std::vector<ElementValue> values;
+        std::vector<uint32_t> ends;  // of each element's values; kRestart: the primitive restarts
+    };
+    constexpr uint32_t kRestart = ~0u;
+    auto e = std::make_shared<Elements>();
+    const uint8_t* idx = (const uint8_t*)indices;
+    if (indexType && ctx->vao->elementBuffer) {
+        const Buffer* b = ctx->vao->elementBuffer.get();
+        const size_t at = (size_t)indices, bytes = (size_t)count * indexSize(indexType);
+        idx = b->cpu && at <= (size_t)b->size && bytes <= (size_t)b->size - at ? b->cpu + at : nullptr;
+    }
+    const uint32_t restart = ctx->primitiveRestartFixed ? (uint32_t)(0xffffffffull >> (32 - 8 * indexSize(indexType))) : ctx->primitiveRestartIndex;
+    const bool restarts = indexType && (ctx->primitiveRestart || ctx->primitiveRestartFixed);
+    if (!indexType || idx)
+        for (GLsizei k = 0; k < count; k++) {
+            GLint64 i = (GLint64)first + k;
+            if (indexType) {
+                const uint32_t v = indexType == GL_UNSIGNED_BYTE ? idx[k] : indexType == GL_UNSIGNED_SHORT ? ((const uint16_t*)idx)[k] : ((const uint32_t*)idx)[k];
+                if (restarts && v == restart) {
+                    e->ends.push_back(kRestart);
+                    continue;
+                }
+                i = (GLint64)v + baseVertex;
+            }
+            ElementValue v[kMaxElementValues];
+            const int n = readArrayElement(ctx, i, v);
+            e->values.insert(e->values.end(), v, v + n);
+            e->ends.push_back((uint32_t)e->values.size());
+        }
+    return mglCompatRecord(ctx, [e, mode](Context* c) {
+        CompatState* cs = compat(c);
+        if (cs->inBegin) return c->setError(GL_INVALID_OPERATION);
+        // The current values stay as they are.
+        float current[CA_COUNT][4], generic[kMaxVertexAttribs][4];
+        memcpy(current, cs->current, sizeof current);
+        memcpy(generic, c->currentAttrib, sizeof generic);
+        immBegin(c, mode);
+        if (!cs->inBegin) return;
+        uint32_t at = 0;
+        for (uint32_t end : e->ends) {
+            if (end == kRestart) {
+                immEnd(c);
+                immBegin(c, mode);
+                continue;
+            }
+            applyArrayElement(c, e->values.data() + at, (int)(end - at));
+            at = end;
+        }
+        immEnd(c);
+        memcpy(cs->current, current, sizeof current);
+        memcpy(c->currentAttrib, generic, sizeof generic);
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -3435,17 +3557,17 @@ static void windowPos(Context* ctx, float x, float y, float z) {
 
 API void APIENTRY glRasterPos4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w) {
     MGL_CTX();
-    RECORD(rasterPos(ctx, x, y, z, w));
+    MGL_RECORD(rasterPos(ctx, x, y, z, w));
     rasterPos(ctx, x, y, z, w);
 }
 API void APIENTRY glWindowPos3f(GLfloat x, GLfloat y, GLfloat z) {
     MGL_CTX();
-    RECORD(windowPos(ctx, x, y, z));
+    MGL_RECORD(windowPos(ctx, x, y, z));
     windowPos(ctx, x, y, z);
 }
 API void APIENTRY glPixelZoom(GLfloat xfactor, GLfloat yfactor) {
     MGL_CTX();
-    RECORD(glPixelZoom(xfactor, yfactor));
+    MGL_RECORD(glPixelZoom(xfactor, yfactor));
     compat(ctx)->zoomX = xfactor;
     compat(ctx)->zoomY = yfactor;
 }
@@ -3566,6 +3688,7 @@ static void metaDraw(Context* ctx, float x0, float y0, float x1, float y1, float
 // glBitmap with the bits already unpacked into one byte per pixel (0 / 1), rows bottom to top.
 static void bitmapDraw(Context* ctx, int w, int h, float xo, float yo, float xm, float ym, const std::vector<uint8_t>& bits) {
     CompatState* cs = compat(ctx);
+    ListPause pause(ctx);
     if (!cs->rasterValid) return;
     if (w > 0 && h > 0 && metaEnsure(ctx)) {
         metaUpload(ctx, GL_R8, w, h, GL_RED, GL_UNSIGNED_BYTE, bits.data());
@@ -3601,13 +3724,14 @@ API void APIENTRY glBitmap(GLsizei w, GLsizei h, GLfloat xo, GLfloat yo, GLfloat
     MGL_CTX();
     if (w < 0 || h < 0) return ctx->setError(GL_INVALID_VALUE);
     std::vector<uint8_t> bits = unpackBitmap(ctx, w, h, bitmap);
-    RECORD(bitmapDraw(ctx, w, h, xo, yo, xm, ym, bits));  // lists keep the bits (wglUseFontBitmaps)
+    MGL_RECORD(bitmapDraw(ctx, w, h, xo, yo, xm, ym, bits));  // lists keep the bits (wglUseFontBitmaps)
     bitmapDraw(ctx, w, h, xo, yo, xm, ym, bits);
 }
 
 // glDrawPixels with the client data already converted to RGBA floats.
 static void drawPixelsRGBA(Context* ctx, int w, int h, const std::vector<float>& rgba) {
     CompatState* cs = compat(ctx);
+    ListPause pause(ctx);
     if (!cs->rasterValid || w <= 0 || h <= 0 || !metaEnsure(ctx)) return;
     metaUpload(ctx, GL_RGBA32F, w, h, GL_RGBA, GL_FLOAT, rgba.data());
     float x0 = cs->rasterPos[0], y0 = cs->rasterPos[1];
@@ -3632,12 +3756,13 @@ API void APIENTRY glDrawPixels(GLsizei w, GLsizei h, GLenum format, GLenum type,
         convertToStorage(formatInfo(GL_RGBA32F), format, type, src + l.skipBytes, l.rowStride, l.imageStride, rgba.data(), (size_t)w * 16,
                          (size_t)w * h * 16, w, h, 1, ctx->unpack.swapBytes);
     }
-    RECORD(drawPixelsRGBA(ctx, w, h, rgba));
+    MGL_RECORD(drawPixelsRGBA(ctx, w, h, rgba));
     drawPixelsRGBA(ctx, w, h, rgba);
 }
 
 static void copyPixels(Context* ctx, int x, int y, int w, int h, GLenum type) {
     CompatState* cs = compat(ctx);
+    ListPause pause(ctx);
     if (type != GL_COLOR) {
         static bool warned = false;
         if (!warned) MGL_WARN("glCopyPixels: depth / stencil copies are not supported");
@@ -3663,7 +3788,7 @@ API void APIENTRY glCopyPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum ty
     MGL_CTX();
     if (w < 0 || h < 0) return ctx->setError(GL_INVALID_VALUE);
     if (type != GL_COLOR && type != GL_DEPTH && type != GL_STENCIL && type != GL_DEPTH_STENCIL_TO_RGBA_NV) return ctx->setError(GL_INVALID_ENUM);
-    RECORD(copyPixels(ctx, x, y, w, h, type));
+    MGL_RECORD(copyPixels(ctx, x, y, w, h, type));
     copyPixels(ctx, x, y, w, h, type);
 }
 

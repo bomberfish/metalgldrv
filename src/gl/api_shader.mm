@@ -702,6 +702,7 @@ static void resetSubroutineSelection(Context* ctx, int st, ProgramObj* p) {
 
 API void APIENTRY glUseProgram(GLuint program) {
     MGL_CTX();
+    MGL_RECORD(glUseProgram(program));
     if (ctx->xfb->active && !ctx->xfb->paused) return ctx->setError(GL_INVALID_OPERATION);
     if (!program) {
         releaseCurrentProgram(ctx);
@@ -1191,78 +1192,90 @@ static ProgramObj* activeUniformProgram(Context* ctx) {
     return nullptr;
 }
 
+// glUniform* on the current program (prog 0) and glProgramUniform*.
+static void setUniformOf(Context* ctx, GLuint prog, GLint location, GLsizei count, SrcKind kind, int comps, int cols, bool transpose,
+                         const void* data) {
+    if (ctx->listRecording) {
+        size_t elem = kind == SrcKind::Double || kind == SrcKind::Int64 || kind == SrcKind::UInt64 ? 8 : 4;
+        const uint8_t* p = (const uint8_t*)data;
+        std::vector<uint8_t> bytes(p, p + (size_t)std::max(count, 0) * comps * elem);
+        MGL_RECORD(setUniformOf(ctx, prog, location, count, kind, comps, cols, transpose, bytes.data()));
+    }
+    setUniform(ctx, prog ? getProgram(ctx, prog) : activeUniformProgram(ctx), location, count, kind, comps, cols, transpose, data);
+}
+
 #define UNIFORM_SCALARS(T, Kind, suffix, ext)                                                                                       \
     API void APIENTRY glUniform1##suffix##ext(GLint loc, T v0) {                                                                    \
         MGL_CTX();                                                                                                                  \
         T v[1] = {v0};                                                                                                              \
-        setUniform(ctx, activeUniformProgram(ctx), loc, 1, Kind, 1, 1, false, v);                                                   \
+        setUniformOf(ctx, 0, loc, 1, Kind, 1, 1, false, v);                                                                         \
     }                                                                                                                               \
     API void APIENTRY glUniform2##suffix##ext(GLint loc, T v0, T v1) {                                                              \
         MGL_CTX();                                                                                                                  \
         T v[2] = {v0, v1};                                                                                                          \
-        setUniform(ctx, activeUniformProgram(ctx), loc, 1, Kind, 2, 1, false, v);                                                   \
+        setUniformOf(ctx, 0, loc, 1, Kind, 2, 1, false, v);                                                                         \
     }                                                                                                                               \
     API void APIENTRY glUniform3##suffix##ext(GLint loc, T v0, T v1, T v2) {                                                        \
         MGL_CTX();                                                                                                                  \
         T v[3] = {v0, v1, v2};                                                                                                      \
-        setUniform(ctx, activeUniformProgram(ctx), loc, 1, Kind, 3, 1, false, v);                                                   \
+        setUniformOf(ctx, 0, loc, 1, Kind, 3, 1, false, v);                                                                         \
     }                                                                                                                               \
     API void APIENTRY glUniform4##suffix##ext(GLint loc, T v0, T v1, T v2, T v3) {                                                  \
         MGL_CTX();                                                                                                                  \
         T v[4] = {v0, v1, v2, v3};                                                                                                  \
-        setUniform(ctx, activeUniformProgram(ctx), loc, 1, Kind, 4, 1, false, v);                                                   \
+        setUniformOf(ctx, 0, loc, 1, Kind, 4, 1, false, v);                                                                         \
     }                                                                                                                               \
     API void APIENTRY glUniform1##suffix##v##ext(GLint loc, GLsizei c, const T* v) {                                                \
         MGL_CTX();                                                                                                                  \
-        setUniform(ctx, activeUniformProgram(ctx), loc, c, Kind, 1, 1, false, v);                                                   \
+        setUniformOf(ctx, 0, loc, c, Kind, 1, 1, false, v);                                                                         \
     }                                                                                                                               \
     API void APIENTRY glUniform2##suffix##v##ext(GLint loc, GLsizei c, const T* v) {                                                \
         MGL_CTX();                                                                                                                  \
-        setUniform(ctx, activeUniformProgram(ctx), loc, c, Kind, 2, 1, false, v);                                                   \
+        setUniformOf(ctx, 0, loc, c, Kind, 2, 1, false, v);                                                                         \
     }                                                                                                                               \
     API void APIENTRY glUniform3##suffix##v##ext(GLint loc, GLsizei c, const T* v) {                                                \
         MGL_CTX();                                                                                                                  \
-        setUniform(ctx, activeUniformProgram(ctx), loc, c, Kind, 3, 1, false, v);                                                   \
+        setUniformOf(ctx, 0, loc, c, Kind, 3, 1, false, v);                                                                         \
     }                                                                                                                               \
     API void APIENTRY glUniform4##suffix##v##ext(GLint loc, GLsizei c, const T* v) {                                                \
         MGL_CTX();                                                                                                                  \
-        setUniform(ctx, activeUniformProgram(ctx), loc, c, Kind, 4, 1, false, v);                                                   \
+        setUniformOf(ctx, 0, loc, c, Kind, 4, 1, false, v);                                                                         \
     }                                                                                                                               \
     API void APIENTRY glProgramUniform1##suffix##ext(GLuint prog, GLint loc, T v0) {                                                \
         MGL_CTX();                                                                                                                  \
         T v[1] = {v0};                                                                                                              \
-        setUniform(ctx, getProgram(ctx, prog), loc, 1, Kind, 1, 1, false, v);                                                       \
+        setUniformOf(ctx, prog, loc, 1, Kind, 1, 1, false, v);                                                                      \
     }                                                                                                                               \
     API void APIENTRY glProgramUniform2##suffix##ext(GLuint prog, GLint loc, T v0, T v1) {                                          \
         MGL_CTX();                                                                                                                  \
         T v[2] = {v0, v1};                                                                                                          \
-        setUniform(ctx, getProgram(ctx, prog), loc, 1, Kind, 2, 1, false, v);                                                       \
+        setUniformOf(ctx, prog, loc, 1, Kind, 2, 1, false, v);                                                                      \
     }                                                                                                                               \
     API void APIENTRY glProgramUniform3##suffix##ext(GLuint prog, GLint loc, T v0, T v1, T v2) {                                    \
         MGL_CTX();                                                                                                                  \
         T v[3] = {v0, v1, v2};                                                                                                      \
-        setUniform(ctx, getProgram(ctx, prog), loc, 1, Kind, 3, 1, false, v);                                                       \
+        setUniformOf(ctx, prog, loc, 1, Kind, 3, 1, false, v);                                                                      \
     }                                                                                                                               \
     API void APIENTRY glProgramUniform4##suffix##ext(GLuint prog, GLint loc, T v0, T v1, T v2, T v3) {                              \
         MGL_CTX();                                                                                                                  \
         T v[4] = {v0, v1, v2, v3};                                                                                                  \
-        setUniform(ctx, getProgram(ctx, prog), loc, 1, Kind, 4, 1, false, v);                                                       \
+        setUniformOf(ctx, prog, loc, 1, Kind, 4, 1, false, v);                                                                      \
     }                                                                                                                               \
     API void APIENTRY glProgramUniform1##suffix##v##ext(GLuint prog, GLint loc, GLsizei c, const T* v) {                            \
         MGL_CTX();                                                                                                                  \
-        setUniform(ctx, getProgram(ctx, prog), loc, c, Kind, 1, 1, false, v);                                                       \
+        setUniformOf(ctx, prog, loc, c, Kind, 1, 1, false, v);                                                                      \
     }                                                                                                                               \
     API void APIENTRY glProgramUniform2##suffix##v##ext(GLuint prog, GLint loc, GLsizei c, const T* v) {                            \
         MGL_CTX();                                                                                                                  \
-        setUniform(ctx, getProgram(ctx, prog), loc, c, Kind, 2, 1, false, v);                                                       \
+        setUniformOf(ctx, prog, loc, c, Kind, 2, 1, false, v);                                                                      \
     }                                                                                                                               \
     API void APIENTRY glProgramUniform3##suffix##v##ext(GLuint prog, GLint loc, GLsizei c, const T* v) {                            \
         MGL_CTX();                                                                                                                  \
-        setUniform(ctx, getProgram(ctx, prog), loc, c, Kind, 3, 1, false, v);                                                       \
+        setUniformOf(ctx, prog, loc, c, Kind, 3, 1, false, v);                                                                      \
     }                                                                                                                               \
     API void APIENTRY glProgramUniform4##suffix##v##ext(GLuint prog, GLint loc, GLsizei c, const T* v) {                            \
         MGL_CTX();                                                                                                                  \
-        setUniform(ctx, getProgram(ctx, prog), loc, c, Kind, 4, 1, false, v);                                                       \
+        setUniformOf(ctx, prog, loc, c, Kind, 4, 1, false, v);                                                                      \
     }
 
 UNIFORM_SCALARS(GLfloat, SrcKind::Float, f, )
@@ -1275,11 +1288,11 @@ UNIFORM_SCALARS(GLuint64, SrcKind::UInt64, ui64, ARB)
 #define UNIFORM_MATRIX(name, T, Kind, C, R)                                                                              \
     API void APIENTRY glUniformMatrix##name(GLint loc, GLsizei c, GLboolean t, const T* v) {                              \
         MGL_CTX();                                                                                                       \
-        setUniform(ctx, activeUniformProgram(ctx), loc, c, Kind, C * R, C, t, v);                                       \
+        setUniformOf(ctx, 0, loc, c, Kind, C * R, C, t, v);                                                             \
     }                                                                                                                    \
     API void APIENTRY glProgramUniformMatrix##name(GLuint prog, GLint loc, GLsizei c, GLboolean t, const T* v) {          \
         MGL_CTX();                                                                                                       \
-        setUniform(ctx, getProgram(ctx, prog), loc, c, Kind, C * R, C, t, v);                                           \
+        setUniformOf(ctx, prog, loc, c, Kind, C * R, C, t, v);                                                          \
     }
 
 UNIFORM_MATRIX(2fv, GLfloat, SrcKind::Float, 2, 2)

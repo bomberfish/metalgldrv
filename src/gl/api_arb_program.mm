@@ -55,6 +55,7 @@ API GLboolean APIENTRY glIsProgramARB(GLuint program) {
 
 API void APIENTRY glBindProgramARB(GLenum target, GLuint program) {
     MGL_CTX();
+    MGL_RECORD(glBindProgramARB(target, program));
     if (!arbTarget(target)) return ctx->setError(GL_INVALID_ENUM);
     Ref<ArbProgram>& bound = target == GL_VERTEX_PROGRAM_ARB ? ctx->arbVP : ctx->arbFP;
     if (!program) {
@@ -96,6 +97,10 @@ API void APIENTRY glProgramStringARB(GLenum target, GLenum format, GLsizei len, 
 static float (*envParams(Context* ctx, GLenum target))[4] { return target == GL_VERTEX_PROGRAM_ARB ? ctx->arbVPEnv : ctx->arbFPEnv; }
 
 static void setParams(Context* ctx, GLenum target, bool env, GLuint index, GLsizei count, const float* v) {
+    if (ctx->listRecording) {
+        std::vector<float> copy(v, v + 4 * (size_t)std::max(count, 0));
+        MGL_RECORD(setParams(ctx, target, env, index, count, copy.data()));
+    }
     if (!arbTarget(target)) return ctx->setError(GL_INVALID_ENUM);
     if (count < 0) return ctx->setError(GL_INVALID_VALUE);
     int max = env ? kArbMaxEnvParams : kArbMaxLocalParams;

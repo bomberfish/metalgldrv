@@ -125,16 +125,19 @@ bool mglCompatIsEnabled(Context* ctx, GLenum cap, bool* out);
 
 API void APIENTRY glEnable(GLenum cap) {
     MGL_CTX();
+    MGL_RECORD(glEnable(cap));
     if (!setCap(ctx, cap, true) && !(!ctx->coreProfile && mglCompatCap(ctx, cap, true))) ctx->setError(GL_INVALID_ENUM, "glEnable(0x%x)", cap);
 }
 
 API void APIENTRY glDisable(GLenum cap) {
     MGL_CTX();
+    MGL_RECORD(glDisable(cap));
     if (!setCap(ctx, cap, false) && !(!ctx->coreProfile && mglCompatCap(ctx, cap, false))) ctx->setError(GL_INVALID_ENUM, "glDisable(0x%x)", cap);
 }
 
 API void APIENTRY glEnablei(GLenum cap, GLuint index) {
     MGL_CTX();
+    MGL_RECORD(glEnablei(cap, index));
     int max = cap == GL_SCISSOR_TEST ? (int)kMaxViewports : (int)kMaxDrawBuffers;
     if (index >= (GLuint)max) return ctx->setError(GL_INVALID_VALUE);
     if (!setCap(ctx, cap, true, index)) ctx->setError(GL_INVALID_ENUM, "glEnablei(0x%x)", cap);
@@ -142,6 +145,7 @@ API void APIENTRY glEnablei(GLenum cap, GLuint index) {
 
 API void APIENTRY glDisablei(GLenum cap, GLuint index) {
     MGL_CTX();
+    MGL_RECORD(glDisablei(cap, index));
     int max = cap == GL_SCISSOR_TEST ? (int)kMaxViewports : (int)kMaxDrawBuffers;
     if (index >= (GLuint)max) return ctx->setError(GL_INVALID_VALUE);
     if (!setCap(ctx, cap, false, index)) ctx->setError(GL_INVALID_ENUM, "glDisablei(0x%x)", cap);
@@ -220,6 +224,7 @@ API GLboolean APIENTRY glIsEnabledi(GLenum cap, GLuint index) {
 // --- viewport / scissor / depth range ---
 API void APIENTRY glViewport(GLint x, GLint y, GLsizei w, GLsizei h) {
     MGL_CTX();
+    MGL_RECORD(glViewport(x, y, w, h));
     if (w < 0 || h < 0) return ctx->setError(GL_INVALID_VALUE);
     {
         // Log distinct full-size viewport changes (diagnostics for window scaling issues).
@@ -243,6 +248,7 @@ API void APIENTRY glViewport(GLint x, GLint y, GLsizei w, GLsizei h) {
 
 API void APIENTRY glViewportIndexedf(GLuint index, GLfloat x, GLfloat y, GLfloat w, GLfloat h) {
     MGL_CTX();
+    MGL_RECORD(glViewportIndexedf(index, x, y, w, h));
     if (index >= kMaxViewports) return ctx->setError(GL_INVALID_VALUE);
     if (w < 0 || h < 0) return ctx->setError(GL_INVALID_VALUE);
     ctx->viewport[index][0] = std::clamp(x, -32768.f, 32767.f);
@@ -255,12 +261,13 @@ API void APIENTRY glViewportIndexedfv(GLuint index, const GLfloat* v) { glViewpo
 
 API void APIENTRY glViewportArrayv(GLuint first, GLsizei count, const GLfloat* v) {
     MGL_CTX();
-    if (count < 0 || first + count > kMaxViewports) return ctx->setError(GL_INVALID_VALUE);
+    if (count < 0 || (uint64_t)first + (uint64_t)count > kMaxViewports) return ctx->setError(GL_INVALID_VALUE);
     for (int i = 0; i < count; i++) glViewportIndexedf(first + i, v[4 * i], v[4 * i + 1], v[4 * i + 2], v[4 * i + 3]);
 }
 
 API void APIENTRY glScissor(GLint x, GLint y, GLsizei w, GLsizei h) {
     MGL_CTX();
+    MGL_RECORD(glScissor(x, y, w, h));
     if (w < 0 || h < 0) return ctx->setError(GL_INVALID_VALUE);
     for (int i = 0; i < kMaxViewports; i++) {
         ctx->scissor[i][0] = x;
@@ -272,6 +279,7 @@ API void APIENTRY glScissor(GLint x, GLint y, GLsizei w, GLsizei h) {
 
 API void APIENTRY glScissorIndexed(GLuint index, GLint x, GLint y, GLsizei w, GLsizei h) {
     MGL_CTX();
+    MGL_RECORD(glScissorIndexed(index, x, y, w, h));
     if (index >= kMaxViewports || w < 0 || h < 0) return ctx->setError(GL_INVALID_VALUE);
     ctx->scissor[index][0] = x;
     ctx->scissor[index][1] = y;
@@ -283,12 +291,13 @@ API void APIENTRY glScissorIndexedv(GLuint index, const GLint* v) { glScissorInd
 
 API void APIENTRY glScissorArrayv(GLuint first, GLsizei count, const GLint* v) {
     MGL_CTX();
-    if (count < 0 || first + count > kMaxViewports) return ctx->setError(GL_INVALID_VALUE);
+    if (count < 0 || (uint64_t)first + (uint64_t)count > kMaxViewports) return ctx->setError(GL_INVALID_VALUE);
     for (int i = 0; i < count; i++) glScissorIndexed(first + i, v[4 * i], v[4 * i + 1], v[4 * i + 2], v[4 * i + 3]);
 }
 
 API void APIENTRY glDepthRange(GLdouble n, GLdouble f) {
     MGL_CTX();
+    MGL_RECORD(glDepthRange(n, f));
     for (int i = 0; i < kMaxViewports; i++) {
         ctx->depthRange[i][0] = std::clamp(n, 0.0, 1.0);
         ctx->depthRange[i][1] = std::clamp(f, 0.0, 1.0);
@@ -298,6 +307,7 @@ API void APIENTRY glDepthRangef(GLfloat n, GLfloat f) { glDepthRange(n, f); }
 
 API void APIENTRY glDepthRangeIndexed(GLuint index, GLdouble n, GLdouble f) {
     MGL_CTX();
+    MGL_RECORD(glDepthRangeIndexed(index, n, f));
     if (index >= kMaxViewports) return ctx->setError(GL_INVALID_VALUE);
     ctx->depthRange[index][0] = std::clamp(n, 0.0, 1.0);
     ctx->depthRange[index][1] = std::clamp(f, 0.0, 1.0);
@@ -305,7 +315,7 @@ API void APIENTRY glDepthRangeIndexed(GLuint index, GLdouble n, GLdouble f) {
 
 API void APIENTRY glDepthRangeArrayv(GLuint first, GLsizei count, const GLdouble* v) {
     MGL_CTX();
-    if (count < 0 || first + count > kMaxViewports) return ctx->setError(GL_INVALID_VALUE);
+    if (count < 0 || (uint64_t)first + (uint64_t)count > kMaxViewports) return ctx->setError(GL_INVALID_VALUE);
     for (int i = 0; i < count; i++) glDepthRangeIndexed(first + i, v[2 * i], v[2 * i + 1]);
 }
 
@@ -313,6 +323,7 @@ API void APIENTRY glDepthRangeArraydvNV(GLuint first, GLsizei count, const GLdou
 
 API void APIENTRY glClipControl(GLenum origin, GLenum depth) {
     MGL_CTX();
+    MGL_RECORD(glClipControl(origin, depth));
     if ((origin != GL_LOWER_LEFT && origin != GL_UPPER_LEFT) || (depth != GL_NEGATIVE_ONE_TO_ONE && depth != GL_ZERO_TO_ONE))
         return ctx->setError(GL_INVALID_ENUM);
     ctx->clipOrigin = origin;
@@ -322,6 +333,7 @@ API void APIENTRY glClipControl(GLenum origin, GLenum depth) {
 // --- blending ---
 API void APIENTRY glBlendFunc(GLenum s, GLenum d) {
     MGL_CTX();
+    MGL_RECORD(glBlendFunc(s, d));
     if (!validBlendFactor(s) || !validBlendFactor(d)) return ctx->setError(GL_INVALID_ENUM);
     for (auto& b : ctx->blend) {
         b.srcRGB = b.srcA = s;
@@ -331,6 +343,7 @@ API void APIENTRY glBlendFunc(GLenum s, GLenum d) {
 
 API void APIENTRY glBlendFuncSeparate(GLenum sr, GLenum dr, GLenum sa, GLenum da) {
     MGL_CTX();
+    MGL_RECORD(glBlendFuncSeparate(sr, dr, sa, da));
     if (!validBlendFactor(sr) || !validBlendFactor(dr) || !validBlendFactor(sa) || !validBlendFactor(da))
         return ctx->setError(GL_INVALID_ENUM);
     for (auto& b : ctx->blend) {
@@ -343,6 +356,7 @@ API void APIENTRY glBlendFuncSeparate(GLenum sr, GLenum dr, GLenum sa, GLenum da
 
 API void APIENTRY glBlendFunci(GLuint buf, GLenum s, GLenum d) {
     MGL_CTX();
+    MGL_RECORD(glBlendFunci(buf, s, d));
     if (buf >= kMaxDrawBuffers) return ctx->setError(GL_INVALID_VALUE);
     if (!validBlendFactor(s) || !validBlendFactor(d)) return ctx->setError(GL_INVALID_ENUM);
     auto& b = ctx->blend[buf];
@@ -352,6 +366,7 @@ API void APIENTRY glBlendFunci(GLuint buf, GLenum s, GLenum d) {
 
 API void APIENTRY glBlendFuncSeparatei(GLuint buf, GLenum sr, GLenum dr, GLenum sa, GLenum da) {
     MGL_CTX();
+    MGL_RECORD(glBlendFuncSeparatei(buf, sr, dr, sa, da));
     if (buf >= kMaxDrawBuffers) return ctx->setError(GL_INVALID_VALUE);
     if (!validBlendFactor(sr) || !validBlendFactor(dr) || !validBlendFactor(sa) || !validBlendFactor(da))
         return ctx->setError(GL_INVALID_ENUM);
@@ -364,6 +379,7 @@ API void APIENTRY glBlendFuncSeparatei(GLuint buf, GLenum sr, GLenum dr, GLenum 
 
 API void APIENTRY glBlendEquation(GLenum m) {
     MGL_CTX();
+    MGL_RECORD(glBlendEquation(m));
     if (!validBlendEq(m)) {
         if (!validAdvancedBlendEq(ctx, m)) return ctx->setError(GL_INVALID_ENUM);
         ctx->advancedBlendUsed = true;
@@ -373,6 +389,7 @@ API void APIENTRY glBlendEquation(GLenum m) {
 
 API void APIENTRY glBlendEquationSeparate(GLenum mr, GLenum ma) {
     MGL_CTX();
+    MGL_RECORD(glBlendEquationSeparate(mr, ma));
     if (!validBlendEq(mr) || !validBlendEq(ma)) return ctx->setError(GL_INVALID_ENUM);
     for (auto& b : ctx->blend) {
         b.eqRGB = mr;
@@ -382,6 +399,7 @@ API void APIENTRY glBlendEquationSeparate(GLenum mr, GLenum ma) {
 
 API void APIENTRY glBlendEquationi(GLuint buf, GLenum m) {
     MGL_CTX();
+    MGL_RECORD(glBlendEquationi(buf, m));
     if (buf >= kMaxDrawBuffers) return ctx->setError(GL_INVALID_VALUE);
     if (!validBlendEq(m)) {
         if (!validAdvancedBlendEq(ctx, m)) return ctx->setError(GL_INVALID_ENUM);
@@ -392,6 +410,7 @@ API void APIENTRY glBlendEquationi(GLuint buf, GLenum m) {
 
 API void APIENTRY glBlendEquationSeparatei(GLuint buf, GLenum mr, GLenum ma) {
     MGL_CTX();
+    MGL_RECORD(glBlendEquationSeparatei(buf, mr, ma));
     if (buf >= kMaxDrawBuffers) return ctx->setError(GL_INVALID_VALUE);
     if (!validBlendEq(mr) || !validBlendEq(ma)) return ctx->setError(GL_INVALID_ENUM);
     ctx->blend[buf].eqRGB = mr;
@@ -407,6 +426,7 @@ API void APIENTRY glBlendBarrierKHR(void) {
 
 API void APIENTRY glBlendColor(GLfloat r, GLfloat g, GLfloat b, GLfloat a) {
     MGL_CTX();
+    MGL_RECORD(glBlendColor(r, g, b, a));
     ctx->blendColor[0] = r;
     ctx->blendColor[1] = g;
     ctx->blendColor[2] = b;
@@ -415,18 +435,21 @@ API void APIENTRY glBlendColor(GLfloat r, GLfloat g, GLfloat b, GLfloat a) {
 
 API void APIENTRY glColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a) {
     MGL_CTX();
+    MGL_RECORD(glColorMask(r, g, b, a));
     uint8_t m = (r ? 1 : 0) | (g ? 2 : 0) | (b ? 4 : 0) | (a ? 8 : 0);
     for (auto& bl : ctx->blend) bl.colorMask = m;
 }
 
 API void APIENTRY glColorMaski(GLuint buf, GLboolean r, GLboolean g, GLboolean b, GLboolean a) {
     MGL_CTX();
+    MGL_RECORD(glColorMaski(buf, r, g, b, a));
     if (buf >= kMaxDrawBuffers) return ctx->setError(GL_INVALID_VALUE);
     ctx->blend[buf].colorMask = (r ? 1 : 0) | (g ? 2 : 0) | (b ? 4 : 0) | (a ? 8 : 0);
 }
 
 API void APIENTRY glLogicOp(GLenum op) {
     MGL_CTX();
+    MGL_RECORD(glLogicOp(op));
     if (op < GL_CLEAR || op > GL_SET) return ctx->setError(GL_INVALID_ENUM);
     ctx->logicOp = op;
 }
@@ -434,17 +457,20 @@ API void APIENTRY glLogicOp(GLenum op) {
 // --- depth / stencil ---
 API void APIENTRY glDepthFunc(GLenum f) {
     MGL_CTX();
+    MGL_RECORD(glDepthFunc(f));
     if (!validCompare(f)) return ctx->setError(GL_INVALID_ENUM);
     ctx->depthFunc = f;
 }
 
 API void APIENTRY glDepthMask(GLboolean m) {
     MGL_CTX();
+    MGL_RECORD(glDepthMask(m));
     ctx->depthWrite = m;
 }
 
 API void APIENTRY glStencilFuncSeparate(GLenum face, GLenum func, GLint ref, GLuint mask) {
     MGL_CTX();
+    MGL_RECORD(glStencilFuncSeparate(face, func, ref, mask));
     if (!validCompare(func)) return ctx->setError(GL_INVALID_ENUM);
     if (face != GL_FRONT && face != GL_BACK && face != GL_FRONT_AND_BACK) return ctx->setError(GL_INVALID_ENUM);
     for (int f = 0; f < 2; f++) {
@@ -459,6 +485,7 @@ API void APIENTRY glStencilFuncSeparate(GLenum face, GLenum func, GLint ref, GLu
 // two-side stencil is off is kept aside (extStencilBack): `apply` runs on it in place of stencil[1].
 template <typename F>
 static void legacyStencil(Context* ctx, F apply) {
+    ListPause pause(ctx);
     if (ctx->activeStencilFaceEXT == GL_BACK && !ctx->stencilTwoSideEXT) {
         StencilFace mirror = ctx->stencil[1];
         ctx->stencil[1] = ctx->extStencilBack;
@@ -472,17 +499,20 @@ static void legacyStencil(Context* ctx, F apply) {
 
 API void APIENTRY glStencilFunc(GLenum func, GLint ref, GLuint mask) {
     MGL_CTX();
+    MGL_RECORD(glStencilFunc(func, ref, mask));
     legacyStencil(ctx, [&](GLenum face) { glStencilFuncSeparate(face, func, ref, mask); });
 }
 
 API void APIENTRY glActiveStencilFaceEXT(GLenum face) {
     MGL_CTX();
+    MGL_RECORD(glActiveStencilFaceEXT(face));
     if (face != GL_FRONT && face != GL_BACK) return ctx->setError(GL_INVALID_ENUM);
     ctx->activeStencilFaceEXT = face;
 }
 
 API void APIENTRY glStencilOpSeparate(GLenum face, GLenum sfail, GLenum dpfail, GLenum dppass) {
     MGL_CTX();
+    MGL_RECORD(glStencilOpSeparate(face, sfail, dpfail, dppass));
     if (!validStencilOp(sfail) || !validStencilOp(dpfail) || !validStencilOp(dppass)) return ctx->setError(GL_INVALID_ENUM);
     if (face != GL_FRONT && face != GL_BACK && face != GL_FRONT_AND_BACK) return ctx->setError(GL_INVALID_ENUM);
     for (int f = 0; f < 2; f++) {
@@ -495,11 +525,13 @@ API void APIENTRY glStencilOpSeparate(GLenum face, GLenum sfail, GLenum dpfail, 
 
 API void APIENTRY glStencilOp(GLenum sfail, GLenum dpfail, GLenum dppass) {
     MGL_CTX();
+    MGL_RECORD(glStencilOp(sfail, dpfail, dppass));
     legacyStencil(ctx, [&](GLenum face) { glStencilOpSeparate(face, sfail, dpfail, dppass); });
 }
 
 API void APIENTRY glStencilMaskSeparate(GLenum face, GLuint mask) {
     MGL_CTX();
+    MGL_RECORD(glStencilMaskSeparate(face, mask));
     if (face != GL_FRONT && face != GL_BACK && face != GL_FRONT_AND_BACK) return ctx->setError(GL_INVALID_ENUM);
     if (face != GL_BACK) ctx->stencil[0].writeMask = mask;
     if (face != GL_FRONT) ctx->stencil[1].writeMask = mask;
@@ -507,24 +539,28 @@ API void APIENTRY glStencilMaskSeparate(GLenum face, GLuint mask) {
 
 API void APIENTRY glStencilMask(GLuint mask) {
     MGL_CTX();
+    MGL_RECORD(glStencilMask(mask));
     legacyStencil(ctx, [&](GLenum face) { glStencilMaskSeparate(face, mask); });
 }
 
 // --- rasterization ---
 API void APIENTRY glCullFace(GLenum mode) {
     MGL_CTX();
+    MGL_RECORD(glCullFace(mode));
     if (mode != GL_FRONT && mode != GL_BACK && mode != GL_FRONT_AND_BACK) return ctx->setError(GL_INVALID_ENUM);
     ctx->cullMode = mode;
 }
 
 API void APIENTRY glFrontFace(GLenum mode) {
     MGL_CTX();
+    MGL_RECORD(glFrontFace(mode));
     if (mode != GL_CW && mode != GL_CCW) return ctx->setError(GL_INVALID_ENUM);
     ctx->frontFace = mode;
 }
 
 API void APIENTRY glPolygonMode(GLenum face, GLenum mode) {
     MGL_CTX();
+    MGL_RECORD(glPolygonMode(face, mode));
     if (face != GL_FRONT_AND_BACK && (ctx->coreProfile || (face != GL_FRONT && face != GL_BACK))) return ctx->setError(GL_INVALID_ENUM);
     if (mode != GL_POINT && mode != GL_LINE && mode != GL_FILL) return ctx->setError(GL_INVALID_ENUM);
     ctx->polygonMode = mode;
@@ -532,6 +568,7 @@ API void APIENTRY glPolygonMode(GLenum face, GLenum mode) {
 
 API void APIENTRY glPolygonOffset(GLfloat factor, GLfloat units) {
     MGL_CTX();
+    MGL_RECORD(glPolygonOffset(factor, units));
     ctx->polygonOffsetFactor = factor;
     ctx->polygonOffsetUnits = units;
     ctx->polygonOffsetClamp = 0;
@@ -539,6 +576,7 @@ API void APIENTRY glPolygonOffset(GLfloat factor, GLfloat units) {
 
 API void APIENTRY glPolygonOffsetClamp(GLfloat factor, GLfloat units, GLfloat clamp) {
     MGL_CTX();
+    MGL_RECORD(glPolygonOffsetClamp(factor, units, clamp));
     ctx->polygonOffsetFactor = factor;
     ctx->polygonOffsetUnits = units;
     ctx->polygonOffsetClamp = clamp;
@@ -547,6 +585,7 @@ API void APIENTRY glPolygonOffsetClampEXT(GLfloat f, GLfloat u, GLfloat c) { glP
 
 API void APIENTRY glLineWidth(GLfloat w) {
     MGL_CTX();
+    MGL_RECORD(glLineWidth(w));
     if (w <= 0) return ctx->setError(GL_INVALID_VALUE);
     if (ctx->coreProfile && ctx->forwardCompatible && w > 1) return ctx->setError(GL_INVALID_VALUE);
     ctx->lineWidth = w;
@@ -554,20 +593,26 @@ API void APIENTRY glLineWidth(GLfloat w) {
 
 API void APIENTRY glPointSize(GLfloat s) {
     MGL_CTX();
+    MGL_RECORD(glPointSize(s));
     if (s <= 0) return ctx->setError(GL_INVALID_VALUE);
     ctx->pointSize = s;
 }
 
 bool mglCompatPointParam(Context* ctx, GLenum pname, const GLfloat* v);  // compat.mm
 
-API void APIENTRY glPointParameterfv(GLenum pname, const GLfloat* p) {
+API void APIENTRY glPointParameterfv(GLenum pname, const GLfloat* params) {
     MGL_CTX();
+    GLfloat p[3] = {params[0], 0, 0};
+    if (pname == GL_POINT_DISTANCE_ATTENUATION) p[1] = params[1], p[2] = params[2];
+    MGL_RECORD(glPointParameterfv(pname, p));
+    ListPause pause(ctx);
     if (!ctx->coreProfile && mglCompatPointParam(ctx, pname, p)) return;
     glPointParameterf(pname, p[0]);
 }
 
 API void APIENTRY glPointParameterf(GLenum pname, GLfloat param) {
     MGL_CTX();
+    MGL_RECORD(glPointParameterf(pname, param));
     if (!ctx->coreProfile && pname != GL_POINT_DISTANCE_ATTENUATION && mglCompatPointParam(ctx, pname, &param)) return;
     switch (pname) {
     case GL_POINT_FADE_THRESHOLD_SIZE:
@@ -596,24 +641,28 @@ API void APIENTRY glPrimitiveRestartIndex(GLuint index) {
 
 API void APIENTRY glProvokingVertex(GLenum mode) {
     MGL_CTX();
+    MGL_RECORD(glProvokingVertex(mode));
     if (mode != GL_FIRST_VERTEX_CONVENTION && mode != GL_LAST_VERTEX_CONVENTION) return ctx->setError(GL_INVALID_ENUM);
     ctx->provokingVertex = mode;
 }
 
 API void APIENTRY glSampleCoverage(GLfloat value, GLboolean invert) {
     MGL_CTX();
+    MGL_RECORD(glSampleCoverage(value, invert));
     ctx->sampleCoverageValue = std::clamp(value, 0.f, 1.f);
     ctx->sampleCoverageInvert = invert;
 }
 
 API void APIENTRY glSampleMaski(GLuint index, GLbitfield mask) {
     MGL_CTX();
+    MGL_RECORD(glSampleMaski(index, mask));
     if (index >= 1) return ctx->setError(GL_INVALID_VALUE);
     ctx->sampleMaskValue = mask;
 }
 
 API void APIENTRY glMinSampleShading(GLfloat v) {
     MGL_CTX();
+    MGL_RECORD(glMinSampleShading(v));
     ctx->minSampleShading = std::clamp(v, 0.f, 1.f);
 }
 
@@ -661,6 +710,7 @@ API void APIENTRY glGetFragmentShadingRatesEXT(GLsizei samples, GLsizei maxCount
 
 API void APIENTRY glPatchParameteri(GLenum pname, GLint value) {
     MGL_CTX();
+    MGL_RECORD(glPatchParameteri(pname, value));
     if (pname != GL_PATCH_VERTICES) return ctx->setError(GL_INVALID_ENUM);
     if (value <= 0 || value > 32) return ctx->setError(GL_INVALID_VALUE);
     ctx->patchVertices = value;
@@ -675,6 +725,7 @@ API void APIENTRY glPatchParameterfv(GLenum pname, const GLfloat* values) {
 
 API void APIENTRY glHint(GLenum target, GLenum mode) {
     MGL_CTX();
+    MGL_RECORD(glHint(target, mode));
     if (mode != GL_FASTEST && mode != GL_NICEST && mode != GL_DONT_CARE) return ctx->setError(GL_INVALID_ENUM);
     switch (target) {
     case GL_LINE_SMOOTH_HINT: ctx->hints[0] = mode; break;
@@ -736,6 +787,7 @@ API void APIENTRY glPixelStoref(GLenum pname, GLfloat param) { glPixelStorei(pna
 // --- clears ---
 API void APIENTRY glClearColor(GLfloat r, GLfloat g, GLfloat b, GLfloat a) {
     MGL_CTX();
+    MGL_RECORD(glClearColor(r, g, b, a));
     ctx->clearColor[0] = r;
     ctx->clearColor[1] = g;
     ctx->clearColor[2] = b;
@@ -744,12 +796,14 @@ API void APIENTRY glClearColor(GLfloat r, GLfloat g, GLfloat b, GLfloat a) {
 
 API void APIENTRY glClearDepth(GLdouble d) {
     MGL_CTX();
+    MGL_RECORD(glClearDepth(d));
     ctx->clearDepth = std::clamp(d, 0.0, 1.0);
 }
 API void APIENTRY glClearDepthf(GLfloat d) { glClearDepth(d); }
 
 API void APIENTRY glClearStencil(GLint s) {
     MGL_CTX();
+    MGL_RECORD(glClearStencil(s));
     ctx->clearStencil = s;
 }
 
@@ -842,6 +896,7 @@ static void doClear(Context* ctx, bool color, int colorDB, const float* fval, co
 
 API void APIENTRY glClear(GLbitfield mask) {
     MGL_CTX();
+    MGL_RECORD(glClear(mask));
     if (mask & ~(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT | (ctx->coreProfile ? 0 : GL_ACCUM_BUFFER_BIT)))
         return ctx->setError(GL_INVALID_VALUE);
     float c[4] = {ctx->clearColor[0], ctx->clearColor[1], ctx->clearColor[2], ctx->clearColor[3]};
@@ -851,6 +906,11 @@ API void APIENTRY glClear(GLbitfield mask) {
 
 API void APIENTRY glClearBufferfv(GLenum buffer, GLint drawbuffer, const GLfloat* value) {
     MGL_CTX();
+    if (ctx->listRecording) {
+        GLfloat v[4] = {value[0], 0, 0, 0};
+        if (buffer == GL_COLOR) memcpy(v, value, sizeof v);
+        MGL_RECORD(glClearBufferfv(buffer, drawbuffer, v));
+    }
     if (buffer == GL_COLOR) {
         if (drawbuffer < 0 || drawbuffer >= kMaxDrawBuffers) return ctx->setError(GL_INVALID_VALUE);
         doClear(ctx, true, drawbuffer, value, nullptr, false, false, 0, false, 0);
@@ -864,6 +924,11 @@ API void APIENTRY glClearBufferfv(GLenum buffer, GLint drawbuffer, const GLfloat
 
 API void APIENTRY glClearBufferiv(GLenum buffer, GLint drawbuffer, const GLint* value) {
     MGL_CTX();
+    if (ctx->listRecording) {
+        GLint v[4] = {value[0], 0, 0, 0};
+        if (buffer == GL_COLOR) memcpy(v, value, sizeof v);
+        MGL_RECORD(glClearBufferiv(buffer, drawbuffer, v));
+    }
     if (buffer == GL_COLOR) {
         if (drawbuffer < 0 || drawbuffer >= kMaxDrawBuffers) return ctx->setError(GL_INVALID_VALUE);
         doClear(ctx, true, drawbuffer, nullptr, (const uint32_t*)value, true, false, 0, false, 0);
@@ -877,6 +942,11 @@ API void APIENTRY glClearBufferiv(GLenum buffer, GLint drawbuffer, const GLint* 
 
 API void APIENTRY glClearBufferuiv(GLenum buffer, GLint drawbuffer, const GLuint* value) {
     MGL_CTX();
+    if (ctx->listRecording) {
+        GLuint v[4] = {value[0], 0, 0, 0};
+        if (buffer == GL_COLOR) memcpy(v, value, sizeof v);
+        MGL_RECORD(glClearBufferuiv(buffer, drawbuffer, v));
+    }
     if (buffer != GL_COLOR) return ctx->setError(GL_INVALID_ENUM);
     if (drawbuffer < 0 || drawbuffer >= kMaxDrawBuffers) return ctx->setError(GL_INVALID_VALUE);
     doClear(ctx, true, drawbuffer, nullptr, value, true, false, 0, false, 0);
@@ -884,6 +954,7 @@ API void APIENTRY glClearBufferuiv(GLenum buffer, GLint drawbuffer, const GLuint
 
 API void APIENTRY glClearBufferfi(GLenum buffer, GLint drawbuffer, GLfloat depth, GLint stencil) {
     MGL_CTX();
+    MGL_RECORD(glClearBufferfi(buffer, drawbuffer, depth, stencil));
     if (buffer != GL_DEPTH_STENCIL) return ctx->setError(GL_INVALID_ENUM);
     if (drawbuffer != 0) return ctx->setError(GL_INVALID_VALUE);
     doClear(ctx, false, -1, nullptr, nullptr, false, true, std::clamp(depth, 0.f, 1.f), true, stencil);
@@ -894,6 +965,7 @@ API void APIENTRY glClearNamedFramebufferfv(GLuint fbn, GLenum buffer, GLint dra
     Ref<Framebuffer> saved = ctx->drawFb;
     Framebuffer* fb = fbn ? ctx->framebuffers.get(fbn) : ctx->defaultFramebuffer();
     if (!fb) return ctx->setError(GL_INVALID_OPERATION);
+    ListPause pause(ctx);  // framebuffer object commands are not compiled into display lists
     ctx->drawFb = fb;
     ctx->passDirty = true;
     glClearBufferfv(buffer, drawbuffer, value);
@@ -905,6 +977,7 @@ API void APIENTRY glClearNamedFramebufferiv(GLuint fbn, GLenum buffer, GLint dra
     Ref<Framebuffer> saved = ctx->drawFb;
     Framebuffer* fb = fbn ? ctx->framebuffers.get(fbn) : ctx->defaultFramebuffer();
     if (!fb) return ctx->setError(GL_INVALID_OPERATION);
+    ListPause pause(ctx);  // framebuffer object commands are not compiled into display lists
     ctx->drawFb = fb;
     ctx->passDirty = true;
     glClearBufferiv(buffer, drawbuffer, value);
@@ -916,6 +989,7 @@ API void APIENTRY glClearNamedFramebufferuiv(GLuint fbn, GLenum buffer, GLint dr
     Ref<Framebuffer> saved = ctx->drawFb;
     Framebuffer* fb = fbn ? ctx->framebuffers.get(fbn) : ctx->defaultFramebuffer();
     if (!fb) return ctx->setError(GL_INVALID_OPERATION);
+    ListPause pause(ctx);  // framebuffer object commands are not compiled into display lists
     ctx->drawFb = fb;
     ctx->passDirty = true;
     glClearBufferuiv(buffer, drawbuffer, value);
@@ -927,6 +1001,7 @@ API void APIENTRY glClearNamedFramebufferfi(GLuint fbn, GLenum buffer, GLint dra
     Ref<Framebuffer> saved = ctx->drawFb;
     Framebuffer* fb = fbn ? ctx->framebuffers.get(fbn) : ctx->defaultFramebuffer();
     if (!fb) return ctx->setError(GL_INVALID_OPERATION);
+    ListPause pause(ctx);  // framebuffer object commands are not compiled into display lists
     ctx->drawFb = fb;
     ctx->passDirty = true;
     glClearBufferfi(buffer, drawbuffer, depth, stencil);
@@ -961,6 +1036,7 @@ API GLenum APIENTRY glGetGraphicsResetStatusARB(void) { return GL_NO_ERROR; }
 
 API void APIENTRY glClampColor(GLenum target, GLenum clamp) {
     MGL_CTX();
+    MGL_RECORD(glClampColor(target, clamp));
     if (clamp != GL_TRUE && clamp != GL_FALSE && clamp != GL_FIXED_ONLY) return ctx->setError(GL_INVALID_ENUM);
     // Only CLAMP_READ_COLOR survives in core; vertex/fragment color clamping are compatibility-only no-ops here.
     if (target == GL_CLAMP_READ_COLOR) ctx->clampReadColor = clamp;

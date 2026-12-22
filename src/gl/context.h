@@ -325,6 +325,9 @@ public:
     std::vector<uint32_t> subroutineSelection[(int)glsl::Stage::Count];  // glUniformSubroutinesuiv
 
     struct CompatState* compat = nullptr;
+    // Between glNewList and glEndList (compatibility contexts), except while a command runs that calls others: the
+    // entry points add themselves to the display list (MGL_RECORD).
+    bool listRecording = false;
     GLenum compatAlphaFunc = GL_ALWAYS;  // legacy alpha test, applied by compat fragment shaders
     float compatAlphaRef = 0;
     bool compatVertexPointSize = false;  // fixed-function program writing gl_PointSize (APPLE_vertex_point_size)  // compatibility-profile fixed-function state (compat.mm)
@@ -637,5 +640,23 @@ struct ApiName {
     ::mgl::Context* ctx = mgl_apiName_.tg.current;                         \
     if (!ctx) return r
 #define MGL_CTX() MGL_CTX_RET()
+
+// Display lists (compat.mm). MGL_RECORD(call), after MGL_CTX in every command that lists hold: adds `call` to the list
+// being compiled, if any, and returns when the list is only compiled. The call runs later, maybe in another context of
+// the share group (`ctx` inside it is the one executing the list), so what it points to must be copied first (arrays
+// among the captured locals are).
+bool mglCompatRecord(Context* ctx, std::function<void(Context*)> call);
+#define MGL_RECORD(...)                                                                                              \
+    do {                                                                                                             \
+        if (ctx->listRecording && ::mgl::mglCompatRecord(ctx, [=](::mgl::Context* ctx) { (void)ctx; __VA_ARGS__; })) \
+            return;                                                                                                  \
+    } while (0)
+// Nothing is recorded while one exists: commands implemented by calling others, which are in the list already.
+struct ListPause {
+    Context* ctx;
+    bool was;
+    explicit ListPause(Context* c) : ctx(c), was(c->listRecording) { c->listRecording = false; }
+    ~ListPause() { ctx->listRecording = was; }
+};
 
 }  // namespace mgl

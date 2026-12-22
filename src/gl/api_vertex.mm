@@ -482,6 +482,7 @@ API void APIENTRY glGetVertexArrayIndexed64iv(GLuint vaobj, GLuint index, GLenum
 bool mglCompatImmAttrib(Context* ctx, GLuint index, float x, float y, float z, float w);  // compat.mm
 
 static void setAttrib(Context* ctx, GLuint index, float x, float y, float z, float w) {
+    MGL_RECORD(setAttrib(ctx, index, x, y, z, w));
     if (index >= kMaxVertexAttribs) return ctx->setError(GL_INVALID_VALUE);
     if (!ctx->coreProfile && mglCompatImmAttrib(ctx, index, x, y, z, w)) return;
     float* a = ctx->currentAttrib[index];
@@ -502,6 +503,7 @@ static void setAttribL(Context* ctx, GLuint index, int n, const double* v) {
     if (index >= kMaxVertexAttribs) return ctx->setError(GL_INVALID_VALUE);
     double d[4] = {0, 0, 0, 1};
     for (int k = 0; k < n; k++) d[k] = v[k];
+    MGL_RECORD(setAttribL(ctx, index, 4, d));
     memcpy(ctx->currentAttribD[index], d, sizeof d);
     for (int k = 0; k < 4; k++) ctx->currentAttrib[index][k] = (float)d[k];
     ctx->currentAttribType[index] = GL_DOUBLE;
@@ -521,6 +523,11 @@ API void APIENTRY glVertexAttribL4dv(GLuint i, const GLdouble* v) { MGL_CTX(); s
 
 static void setAttribI(Context* ctx, GLuint index, const void* v, GLenum type) {
     if (index >= kMaxVertexAttribs) return ctx->setError(GL_INVALID_VALUE);
+    if (ctx->listRecording) {
+        uint32_t c[4];
+        memcpy(c, v, 16);
+        MGL_RECORD(setAttribI(ctx, index, c, type));
+    }
     memcpy(ctx->currentAttrib[index], v, 16);
     ctx->currentAttribType[index] = type;
 }

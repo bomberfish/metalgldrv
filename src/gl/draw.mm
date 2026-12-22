@@ -4187,11 +4187,15 @@ static void draw(Context* ctx, const DrawParams& d) {
 // ---------------------------------------------------------------------------
 // entry points
 // ---------------------------------------------------------------------------
+// While a display list is compiled: adds the draw (of its arrays' elements as they are now) to it. True if that is all.
+bool mglCompatRecordDraw(Context* ctx, GLenum mode, GLint first, GLsizei count, GLenum indexType, const void* indices, GLint baseVertex);  // compat.mm
+
 static bool validIndexType(GLenum t) { return t == GL_UNSIGNED_BYTE || t == GL_UNSIGNED_SHORT || t == GL_UNSIGNED_INT; }
 
 API void APIENTRY glDrawArraysInstancedBaseInstance(GLenum mode, GLint first, GLsizei count, GLsizei instancecount, GLuint baseinstance) {
     MGL_CTX();
     if (first < 0 || count < 0 || instancecount < 0) return ctx->setError(GL_INVALID_VALUE);
+    if (ctx->listRecording && instancecount == 1 && mglCompatRecordDraw(ctx, mode, first, count, 0, nullptr, 0)) return;
     DrawParams d;
     d.mode = mode;
     d.first = first;
@@ -4245,6 +4249,7 @@ API void APIENTRY glDrawElementsInstancedBaseVertexBaseInstance(GLenum mode, GLs
     MGL_CTX();
     if (count < 0 || instancecount < 0) return ctx->setError(GL_INVALID_VALUE);
     if (!validIndexType(type)) return ctx->setError(GL_INVALID_ENUM);
+    if (ctx->listRecording && instancecount == 1 && mglCompatRecordDraw(ctx, mode, 0, count, type, indices, basevertex)) return;
     DrawParams d;
     d.mode = mode;
     d.count = count;
@@ -4291,6 +4296,10 @@ API void APIENTRY glMultiDrawArrays(GLenum mode, const GLint* first, const GLsiz
     if (drawcount < 0) return ctx->setError(GL_INVALID_VALUE);
     for (int i = 0; i < drawcount; i++)
         if (count[i] < 0) return ctx->setError(GL_INVALID_VALUE);
+    if (ctx->listRecording) {
+        for (int i = 0; i < drawcount; i++) glDrawArrays(mode, first[i], count[i]);
+        return;
+    }
     if (!validateDraw(ctx, mode)) return;
     if (drawcount > 1 && tessBatchable(ctx)) {
         std::vector<DrawParams> ds(drawcount);
@@ -4320,6 +4329,10 @@ API void APIENTRY glMultiDrawElementsBaseVertex(GLenum mode, const GLsizei* coun
     if (!validIndexType(type)) return ctx->setError(GL_INVALID_ENUM);
     for (int i = 0; i < drawcount; i++)
         if (count[i] < 0) return ctx->setError(GL_INVALID_VALUE);
+    if (ctx->listRecording) {
+        for (int i = 0; i < drawcount; i++) glDrawElementsBaseVertex(mode, count[i], type, indices[i], basevertex ? basevertex[i] : 0);
+        return;
+    }
     if (!validateDraw(ctx, mode)) return;
     if (drawcount > 1 && tessBatchable(ctx)) {
         std::vector<DrawParams> ds(drawcount);

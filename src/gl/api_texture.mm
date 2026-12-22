@@ -119,11 +119,13 @@ static void bindTextureUnit(Context* ctx, int unit, GLenum target, GLuint name) 
 
 API void APIENTRY glBindTexture(GLenum target, GLuint texture) {
     MGL_CTX();
+    MGL_RECORD(glBindTexture(target, texture));
     bindTextureUnit(ctx, ctx->activeTexture, target, texture);
 }
 
 API void APIENTRY glActiveTexture(GLenum texture) {
     MGL_CTX();
+    MGL_RECORD(glActiveTexture(texture));
     int u = (int)texture - GL_TEXTURE0;
     if (u < 0 || u >= kMaxTextureUnits) return ctx->setError(GL_INVALID_ENUM);
     ctx->activeTexture = u;
@@ -861,6 +863,7 @@ static void texParam(Context* ctx, Texture* t, GLenum pname, const double* v, in
 #define TEXPARAM_IMPL(Name, Type, IsInt, count)                                           \
     API void APIENTRY glTexParameter##Name(GLenum target, GLenum pname, Type param) {   \
         MGL_CTX();                                                                        \
+        MGL_RECORD(glTexParameter##Name(target, pname, param));                           \
         Texture* t = paramTexForTarget(ctx, target);                                           \
         if (!t) return;                                                                   \
         if (pname == GL_TEXTURE_BORDER_COLOR || pname == GL_TEXTURE_SWIZZLE_RGBA)         \
@@ -889,6 +892,11 @@ static void texParamVec(Context* ctx, Texture* t, GLenum pname, const double* v,
 #define TEXPARAMV_IMPL(Name, Type, IsInt, Norm, IntBorder)                                          \
     API void APIENTRY glTexParameter##Name(GLenum target, GLenum pname, const Type* params) {     \
         MGL_CTX();                                                                                  \
+        if (ctx->listRecording) {                                                                   \
+            Type p[4] = {params[0], 0, 0, 0};                                                       \
+            if (pname == GL_TEXTURE_BORDER_COLOR || pname == GL_TEXTURE_SWIZZLE_RGBA) memcpy(p, params, sizeof p); \
+            MGL_RECORD(glTexParameter##Name(target, pname, p));                                     \
+        }                                                                                           \
         Texture* t = paramTexForTarget(ctx, target);                                                     \
         if (!t) return;                                                                             \
         double v[4];                                                                                \
@@ -1695,16 +1703,19 @@ static void copyTexImage(Context* ctx, GLenum target, GLint level, GLenum intern
 API void APIENTRY glCopyTexImage2D(GLenum target, GLint level, GLenum internalformat, GLint x, GLint y, GLsizei width, GLsizei height,
                                    GLint border) {
     MGL_CTX();
+    MGL_RECORD(glCopyTexImage2D(target, level, internalformat, x, y, width, height, border));
     copyTexImage(ctx, target, level, internalformat, x, y, width, height, border, 2);
 }
 
 API void APIENTRY glCopyTexImage1D(GLenum target, GLint level, GLenum internalformat, GLint x, GLint y, GLsizei width, GLint border) {
     MGL_CTX();
+    MGL_RECORD(glCopyTexImage1D(target, level, internalformat, x, y, width, border));
     copyTexImage(ctx, target, level, internalformat, x, y, width, 1, border, 1);
 }
 
 API void APIENTRY glCopyTexSubImage1D(GLenum target, GLint level, GLint xoffset, GLint x, GLint y, GLsizei width) {
     MGL_CTX();
+    MGL_RECORD(glCopyTexSubImage1D(target, level, xoffset, x, y, width));
     if (target != GL_TEXTURE_1D) return ctx->setError(GL_INVALID_ENUM);
     Texture* t = texForTarget(ctx, target);
     if (t) copySubImageChecked(ctx, t, target, 1, false, level, xoffset, 0, 0, x, y, width, 1);
@@ -1713,6 +1724,7 @@ API void APIENTRY glCopyTexSubImage1D(GLenum target, GLint level, GLint xoffset,
 API void APIENTRY glCopyTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint x, GLint y, GLsizei width,
                                       GLsizei height) {
     MGL_CTX();
+    MGL_RECORD(glCopyTexSubImage2D(target, level, xoffset, yoffset, x, y, width, height));
     if (!(target == GL_TEXTURE_2D || target == GL_TEXTURE_1D_ARRAY || target == GL_TEXTURE_RECTANGLE || isCubeFace(target)))
         return ctx->setError(GL_INVALID_ENUM);
     Texture* t = texForTarget(ctx, target);
@@ -1722,6 +1734,7 @@ API void APIENTRY glCopyTexSubImage2D(GLenum target, GLint level, GLint xoffset,
 API void APIENTRY glCopyTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLint x, GLint y,
                                       GLsizei width, GLsizei height) {
     MGL_CTX();
+    MGL_RECORD(glCopyTexSubImage3D(target, level, xoffset, yoffset, zoffset, x, y, width, height));
     if (!(target == GL_TEXTURE_3D || target == GL_TEXTURE_2D_ARRAY || target == GL_TEXTURE_CUBE_MAP_ARRAY)) return ctx->setError(GL_INVALID_ENUM);
     Texture* t = texForTarget(ctx, target);
     if (t) copySubImageChecked(ctx, t, target, 3, false, level, xoffset, yoffset, zoffset, x, y, width, height);

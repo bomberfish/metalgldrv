@@ -662,7 +662,7 @@ public:
     NameSpace<VertexArray> vaos;
     NameSpace<ProgramPipelineObj> pipelines;
     NameSpace<ArbProgram> arbPrograms;  // ARB_vertex_program / ARB_fragment_program
-    // Display lists (compat) live here too in the future.
+    std::shared_ptr<struct DisplayLists> displayLists;  // compat.mm, made on first use
     ShaderObj* shader(GLuint n) { return dynamic_cast<ShaderObj*>(shaderPrograms.get(n)); }
     ProgramObj* program(GLuint n) { return dynamic_cast<ProgramObj*>(shaderPrograms.get(n)); }
 };
