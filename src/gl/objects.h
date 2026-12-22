@@ -82,7 +82,7 @@ public:
     uint8_t* cpu = nullptr;      // contents of mtl (shared storage)
     GLsizeiptr size = 0;
     GLenum usage = GL_STATIC_DRAW;
-    GLbitfield storageFlags = 0;  // glBufferStorage flags (0 = mutable)
+    GLbitfield storageFlags = 0;  // BUFFER_STORAGE_FLAGS
     bool immutable = false;
     // GL_APPLE_flush_buffer_range (glBufferParameteriAPPLE), for glMapBuffer: when off, mapping doesn't wait
     // for the GPU (serializedModify) / only ranges flushed with glFlushMappedBufferRangeAPPLE are written
@@ -535,6 +535,8 @@ public:
 // ---------------------------------------------------------------------------
 // Name spaces
 // ---------------------------------------------------------------------------
+// The names of one object type. Every method locks, so contexts of a share group on different threads can look names
+// up while another one creates or deletes objects; `ShareGroup::mutex` still covers compound operations.
 template <typename T>
 class NameSpace {
 public:

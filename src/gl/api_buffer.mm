@@ -38,6 +38,22 @@ static bool allocStorage(Buffer* b, GLsizeiptr size) {
     return true;
 }
 
+// Ends a mapping, dropping writes not applied yet.
+static void dropMapping(Buffer* b) {
+    free(b->mapShadow);
+    b->mapShadow = nullptr;
+    b->mapped = false;
+    b->mapPointer = nullptr;
+    b->mapAccess = 0;
+    b->mapOffset = 0;
+    b->mapLength = 0;
+}
+
+// Whether [offset, offset + length) lies in `size` bytes (offset + length may overflow).
+static bool rangeOk(GLintptr offset, GLsizeiptr length, GLsizeiptr size) {
+    return offset >= 0 && length >= 0 && offset <= size && length <= size - offset;
+}
+
 static bool busy(Context* ctx, Buffer* b) { return b->lastUse && !ctx->dev->isComplete(b->lastUse); }
 
 // Make GPU writes visible to the CPU.
@@ -55,7 +71,8 @@ void writeBuffer(Context* ctx, Buffer* b, GLintptr offset, GLsizeiptr size, cons
     }
     const GLsizeiptr kRenameLimit = 256 * 1024;
     bool gpuWritePending = b->lastGpuWrite && !ctx->dev->isComplete(b->lastGpuWrite);
-    if (!b->immutable && b->size <= kRenameLimit && !gpuWritePending) {
+    bool mappedDirectly = b->mapped && !b->mapShadow;  // the application holds a pointer into this storage
+    if (!b->immutable && b->size <= kRenameLimit && !gpuWritePending && !mappedDirectly) {
         // Rename: new storage with old contents + update. In-flight work keeps the old buffer.
         id<MTLBuffer> old = b->mtl;
         uint8_t* oldCpu = b->cpu;
@@ -174,10 +191,7 @@ API void APIENTRY glDeleteBuffers(GLsizei n, const GLuint* buffers) {
         if (!buffers[i]) continue;
         Buffer* b = ctx->share->buffers.get(buffers[i]);
         if (b) {
-            if (b->mapped) {
-                b->mapped = false;
-                b->mapPointer = nullptr;
-            }
+            dropMapping(b);
             ctx->unbindDeletedBuffer(b);
         }
         ctx->share->buffers.remove(buffers[i]);
@@ -331,13 +345,11 @@ static void bufferData(Context* ctx, Buffer* b, GLsizeiptr size, const void* dat
     if (size < 0) return ctx->setError(GL_INVALID_VALUE);
     if (!validUsage(usage)) return ctx->setError(GL_INVALID_ENUM);
     if (b->immutable) return ctx->setError(GL_INVALID_OPERATION, "buffer storage is immutable");
-    if (b->mapped) {
-        b->mapped = false;
-        b->mapPointer = nullptr;
-    }
+    dropMapping(b);
     if (!allocStorage(b, size)) return ctx->setError(GL_OUT_OF_MEMORY);
     if (data) memcpy(b->cpu, data, size);
     b->usage = usage;
+    b->storageFlags = GL_MAP_READ_BIT | GL_MAP_WRITE_BIT | GL_DYNAMIC_STORAGE_BIT;  // GL 4.6 table 6.3
 }
 
 static void bufferStorage(Context* ctx, Buffer* b, GLsizeiptr size, const void* data, GLbitfield flags) {
@@ -349,6 +361,7 @@ static void bufferStorage(Context* ctx, Buffer* b, GLsizeiptr size, const void* 
     if ((flags & GL_MAP_PERSISTENT_BIT) && !(flags & (GL_MAP_READ_BIT | GL_MAP_WRITE_BIT))) return ctx->setError(GL_INVALID_VALUE);
     if ((flags & GL_MAP_COHERENT_BIT) && !(flags & GL_MAP_PERSISTENT_BIT)) return ctx->setError(GL_INVALID_VALUE);
     if (b->immutable) return ctx->setError(GL_INVALID_OPERATION);
+    dropMapping(b);
     if (flags & GL_SPARSE_STORAGE_BIT_ARB) {
         // ARB_sparse_buffer: no pages are committed yet, so `data` has nowhere to go.
         if (!sparseBufferStorage(ctx, b, size, flags)) return;
@@ -362,7 +375,7 @@ static void bufferStorage(Context* ctx, Buffer* b, GLsizeiptr size, const void* 
 }
 
 static void bufferSubData(Context* ctx, Buffer* b, GLintptr offset, GLsizeiptr size, const void* data) {
-    if (offset < 0 || size < 0 || offset + size > b->size) return ctx->setError(GL_INVALID_VALUE);
+    if (!rangeOk(offset, size, b->size)) return ctx->setError(GL_INVALID_VALUE);
     // Updating a non-persistently mapped range is an error; the rest of the buffer stays writable.
     if (b->mapped && !(b->mapAccess & GL_MAP_PERSISTENT_BIT) && offset < b->mapOffset + b->mapLength && b->mapOffset < offset + size)
         return ctx->setError(GL_INVALID_OPERATION, "buffer %u range [%lld, +%lld) is mapped", b->name, (long long)offset, (long long)size);
@@ -415,17 +428,15 @@ API void APIENTRY glNamedBufferSubData(GLuint buffer, GLintptr offset, GLsizeipt
 static void* mapRange(Context* ctx, Buffer* b, GLintptr offset, GLsizeiptr length, GLbitfield access) {
     const GLbitfield valid = GL_MAP_READ_BIT | GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT |
                              GL_MAP_FLUSH_EXPLICIT_BIT | GL_MAP_UNSYNCHRONIZED_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
-    if (offset < 0 || length < 0 || offset + length > b->size || (access & ~valid)) return ctx->setError(GL_INVALID_VALUE), nullptr;
+    if (!rangeOk(offset, length, b->size) || (access & ~valid)) return ctx->setError(GL_INVALID_VALUE), nullptr;
     if (length == 0) return ctx->setError(GL_INVALID_OPERATION), nullptr;  // GL 4.6 6.3.1
     if (!(access & (GL_MAP_READ_BIT | GL_MAP_WRITE_BIT))) return ctx->setError(GL_INVALID_OPERATION), nullptr;
     if ((access & GL_MAP_READ_BIT) && (access & (GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT | GL_MAP_UNSYNCHRONIZED_BIT)))
         return ctx->setError(GL_INVALID_OPERATION), nullptr;
     if ((access & GL_MAP_FLUSH_EXPLICIT_BIT) && !(access & GL_MAP_WRITE_BIT)) return ctx->setError(GL_INVALID_OPERATION), nullptr;
     if (b->mapped) return ctx->setError(GL_INVALID_OPERATION), nullptr;
-    if (b->immutable) {
-        GLbitfield need = access & (GL_MAP_READ_BIT | GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT);
-        if ((need & b->storageFlags) != need) return ctx->setError(GL_INVALID_OPERATION), nullptr;
-    }
+    GLbitfield need = access & (GL_MAP_READ_BIT | GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT);
+    if ((need & b->storageFlags) != need) return ctx->setError(GL_INVALID_OPERATION), nullptr;
     b->mapped = true;
     b->mapAccess = access;
     b->mapOffset = offset;
@@ -439,8 +450,10 @@ static void* mapRange(Context* ctx, Buffer* b, GLintptr offset, GLsizeiptr lengt
     }
     if ((access & GL_MAP_INVALIDATE_BUFFER_BIT) && !b->immutable && busy(ctx, b)) {
         // Orphan: fresh storage, contents undefined.
-        GLsizeiptr sz = b->size;
-        allocStorage(b, sz);
+        if (!allocStorage(b, b->size)) {
+            dropMapping(b);
+            return ctx->setError(GL_OUT_OF_MEMORY), nullptr;
+        }
         b->mapPointer = b->cpu + offset;
         return b->mapPointer;
     }
@@ -460,8 +473,11 @@ static void* mapRange(Context* ctx, Buffer* b, GLintptr offset, GLsizeiptr lengt
         return b->mapPointer;
     }
     // Busy: stage writes in a shadow and apply on unmap/flush.
-    free(b->mapShadow);
     b->mapShadow = (uint8_t*)malloc(length);
+    if (!b->mapShadow) {
+        dropMapping(b);
+        return ctx->setError(GL_OUT_OF_MEMORY), nullptr;
+    }
     if (!(access & (GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT))) {
         syncBufferForCpuRead(ctx, b);
         memcpy(b->mapShadow, b->cpu + offset, length);
@@ -476,22 +492,14 @@ static GLboolean unmap(Context* ctx, Buffer* b) {
         return GL_FALSE;
     }
     if (b->mapAccess & GL_MAP_WRITE_BIT) b->contentVersion++;
-    if (b->mapShadow) {
-        if (!(b->mapAccess & GL_MAP_FLUSH_EXPLICIT_BIT)) writeBuffer(ctx, b, b->mapOffset, b->mapLength, b->mapShadow);
-        free(b->mapShadow);
-        b->mapShadow = nullptr;
-    }
-    b->mapped = false;
-    b->mapPointer = nullptr;
-    b->mapAccess = 0;
-    b->mapOffset = 0;
-    b->mapLength = 0;
+    if (b->mapShadow && !(b->mapAccess & GL_MAP_FLUSH_EXPLICIT_BIT)) writeBuffer(ctx, b, b->mapOffset, b->mapLength, b->mapShadow);
+    dropMapping(b);
     return GL_TRUE;
 }
 
 static void flushRange(Context* ctx, Buffer* b, GLintptr offset, GLsizeiptr length) {
     if (!b->mapped || !(b->mapAccess & GL_MAP_FLUSH_EXPLICIT_BIT)) return ctx->setError(GL_INVALID_OPERATION);
-    if (offset < 0 || length < 0 || offset + length > b->mapLength) return ctx->setError(GL_INVALID_VALUE);
+    if (!rangeOk(offset, length, b->mapLength)) return ctx->setError(GL_INVALID_VALUE);
     if (b->mapShadow) writeBuffer(ctx, b, b->mapOffset + offset, length, b->mapShadow + offset);
 }
 
@@ -574,7 +582,7 @@ API void APIENTRY glFlushMappedNamedBufferRange(GLuint buffer, GLintptr offset, 
 
 // --- copies / clears / reads ---
 static void copySubData(Context* ctx, Buffer* src, Buffer* dst, GLintptr ro, GLintptr wo, GLsizeiptr size) {
-    if (ro < 0 || wo < 0 || size < 0 || ro + size > src->size || wo + size > dst->size) return ctx->setError(GL_INVALID_VALUE);
+    if (!rangeOk(ro, size, src->size) || !rangeOk(wo, size, dst->size)) return ctx->setError(GL_INVALID_VALUE);
     if ((src->mapped && !(src->mapAccess & GL_MAP_PERSISTENT_BIT)) || (dst->mapped && !(dst->mapAccess & GL_MAP_PERSISTENT_BIT)))
         return ctx->setError(GL_INVALID_OPERATION);
     if (src == dst && ((ro <= wo && wo < ro + size) || (wo <= ro && ro < wo + size))) return ctx->setError(GL_INVALID_VALUE);
@@ -608,7 +616,7 @@ API void APIENTRY glCopyNamedBufferSubData(GLuint rb, GLuint wb, GLintptr ro, GL
 }
 
 static void getSubData(Context* ctx, Buffer* b, GLintptr offset, GLsizeiptr size, void* data) {
-    if (offset < 0 || size < 0 || offset + size > b->size) return ctx->setError(GL_INVALID_VALUE);
+    if (!rangeOk(offset, size, b->size)) return ctx->setError(GL_INVALID_VALUE);
     if (b->mapped && !(b->mapAccess & GL_MAP_PERSISTENT_BIT)) return ctx->setError(GL_INVALID_OPERATION);
     readBuffer(ctx, b, offset, size, data);
 }
@@ -638,7 +646,7 @@ void clearBufferRange(Context* ctx, Buffer* b, GLenum internalformat, GLintptr o
                                 : f->kind == FmtKind::UInt || f->kind == FmtKind::Unorm ? (f->rBits == 8 ? GL_UNSIGNED_BYTE : f->rBits == 16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT)
                                 : (f->rBits == 8 ? GL_BYTE : f->rBits == 16 ? GL_SHORT : GL_INT));
     if (texel <= 0) texel = f->bytesPerPixel;
-    if (offset < 0 || size < 0 || offset + size > b->size) return ctx->setError(GL_INVALID_VALUE);
+    if (!rangeOk(offset, size, b->size)) return ctx->setError(GL_INVALID_VALUE);
     if (offset % texel || size % texel) return ctx->setError(GL_INVALID_VALUE);
     if (b->mapped && !(b->mapAccess & GL_MAP_PERSISTENT_BIT)) return ctx->setError(GL_INVALID_OPERATION);
     uint8_t pattern[16] = {};
@@ -713,7 +721,7 @@ API void APIENTRY glInvalidateBufferSubData(GLuint buffer, GLintptr offset, GLsi
     MGL_CTX();
     Buffer* b = lookupBuffer(ctx, buffer);
     if (!b) return ctx->setError(GL_INVALID_VALUE);
-    if (offset < 0 || length < 0 || offset + length > b->size) return ctx->setError(GL_INVALID_VALUE);
+    if (!rangeOk(offset, length, b->size)) return ctx->setError(GL_INVALID_VALUE);
 }
 
 // --- queries ---
