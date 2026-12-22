@@ -30,7 +30,7 @@ run() {  # name caselist surface [run.sh options...]
         > "tests/cts/results/receipt-$name.log" 2>&1
     python3 tests/cts/save_report.py "tests/cts/results/receipt-$name" "$name" --surface "$surface $*" || echo "save failed for $name"
 }
-ninja -C build metalgldrv > /dev/null
+ninja -C build metalgldrv > /dev/null || { echo "the driver does not build; not running with the old one" >&2; exit 1; }
 # The GL 4.6 rows of the Khronos runner's first-config table (glcKhronosMustpassGl.hpp):
 # 64x64 seed 1, 113x47 seed 2, and FBO rgba8888d24s8 at 64 x default and default x 64, seed 3.
 run KHR-GL46 gl46 pbuffer

@@ -74,7 +74,8 @@ fi
 # 5. Configure + build glcts. libpng's headers must match the library it links (Homebrew's): CMake can find an
 # older png.h first (Mono.framework ships 1.4), and then every test that loads a reference image fails
 # ("Runtime check failed: 'png_ptr'").
-PNG_INC=$(brew --prefix libpng 2>/dev/null)/include
+PNG_INC=
+if PNG_PREFIX=$(brew --prefix libpng 2>/dev/null); then PNG_INC="$PNG_PREFIX/include"; fi
 cmake -G Ninja -S "$CTS_DIR" -B "$CTS_BUILD" \
     ${PNG_INC:+-DPNG_PNG_INCLUDE_DIR="$PNG_INC"} \
     -DDEQP_TARGET=metalgl \

@@ -472,7 +472,9 @@ def main():
             for c, st, det, bt in crashes:
                 f.write(f"==== {st}: {c}\n{det}\n{bt}\n\n")
         print(f"backtraces: {os.path.join(a.outdir, 'crashes.txt')}")
-    return 0
+    # Exit status 1 when a case failed or crashed (warnings and unsupported cases are no failures).
+    failed = crashes or any(st in ("Fail", "InternalError", "ResourceError", "Crash", "Timeout") for st, _ in results.values())
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
