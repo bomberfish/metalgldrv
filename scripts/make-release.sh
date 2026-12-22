@@ -9,6 +9,7 @@
 #   libmetalgldrv.dylib                       the same dylib on its own, for manual installs
 #   libmetalgldrv-macos-universal.dSYM.zip    the debug symbols, for symbolicating crash logs
 #   metalgldrv-fabric-<version>.jar           the Fabric mod with that dylib (mods/fabric/build.sh)
+#   50-metalgldrv.conf                        the NotProton plug-in (mods/notproton), for manual installs
 # The asset names carry no version, so releases/latest/download/<name> always finds them.
 # Tag the release commit first: the driver reports git describe (e.g. v0.1.0) as its version.
 #
@@ -40,6 +41,7 @@ cp "$REPO/LICENCE" "$stage/lib/LICENCE"
 mkdir -p "$OUT"
 rm -f "$OUT/$NAME.zip" "$OUT/$NAME.zip.sha256" "$OUT/$NAME.dSYM.zip" "$OUT/libmetalgldrv.dylib"
 cp "$stage/lib/libmetalgldrv.dylib" "$OUT/libmetalgldrv.dylib"
+cp "$REPO/mods/notproton/50-metalgldrv.conf" "$OUT/50-metalgldrv.conf"
 (cd "$stage/lib" && zip -q -X "$OUT/$NAME.zip" libmetalgldrv.dylib VERSION LICENCE)
 (cd "$stage/dsym" && zip -q -r -X "$OUT/$NAME.dSYM.zip" libmetalgldrv.dylib.dSYM)
 (cd "$OUT" && shasum -a 256 "$NAME.zip" > "$NAME.zip.sha256")

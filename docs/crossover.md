@@ -143,24 +143,27 @@ only where Wine's loader is signed to allow `DYLD_*` variables: NotProton's
 runners are, CrossOver.app's isn't. Drivers before 0.1.1 only handle the linked
 case.
 
-NotProton plug-ins (`~/.config/notproton/features.d/*.conf`) use this:
-`scripts/notproton-install.sh` installs the driver without touching the runner and
-writes descriptors for a per-game "metalgldrv" switch in the Developer section of
-a game's Compatibility panel. It injects the driver and sets
-`METALGLDRV_HOOK_NSOPENGL=1`. Switches that appear under it set
-`METALGLDRV_USE_METALFX=1`, `METALGLDRV_STRICT=1`, `METALGLDRV_TURBOHAX=1` or
-`METALGLDRV_SPEEDDEMON=1`; turn on one profile at a time. The runner stays
-unpatched, so other games keep Apple's OpenGL and runner updates don't undo it.
-The main switch's key, `NOTPROTON_METALGLDRV`, is the one the `metalgldrv` branch
-of [bomberfish/NotProton](https://github.com/bomberfish/NotProton/tree/metalgldrv) uses. `--plugin` / `--patch` force either
-way; `--uninstall` removes only the descriptors the script wrote. Other
-`METALGLDRV_*` launch options don't reach the game through plug-ins; use
-`metalgldrv.conf` for those. The driver is tested with NotProton's Rosetta build
-(x86_64 Wine), not FEX.
+The NotProton plug-in ([mods/notproton](../mods/notproton/README.md), NotProton 1.3 and later) does this
+per game. `scripts/notproton-install.sh` installs the driver and the plug-in's conf without touching the
+runner, so other games keep Apple's OpenGL and runner updates don't undo it; `--patch` patches the runner
+instead, and `--uninstall` undoes either. How the driver gets in depends on the compatibility tool:
 
-`tests/wine/run.sh RUNNER` builds a small Windows OpenGL program (Homebrew LLVM, no
-SDK), runs it in a clone of the runner with the driver injected, and checks for a
-4.6 core context that renders.
+* **Rosetta** (x86_64 Wine): `DYLD_INSERT_LIBRARIES`, as above.
+* **FEX** (arm64 Wine): this Wine's loader drops `DYLD_*` variables. NotProton's patched `ntdll.dll` loads
+  `npload.so` from the prefix, which `dlopen`s the libraries in `NOTPROTON_PLUGIN_LIBS`. That happens
+  before `winemac.so` loads, so the same rebinding works. The driver's arm64 code runs, without Rosetta.
+* **Native** macOS games: `DYLD_INSERT_LIBRARIES` into the game itself (replacement mode, as with
+  `METALGLDRV_HOOK_NSOPENGL=1` anywhere).
+
+CrossOver 27.0.0.41428 (NotProton 1.3's runner) no longer has the `winemac.so` check that stopped core and
+compatibility contexts sharing, so the log's "share check not found" is expected there. Its win32u keeps one
+internal context per profile: contexts of the same profile share (DOOM (2016)'s do), and it refuses to share
+a core context with a compatibility one. It also creates core 3.3 contexts without `CX_FWD_COMPAT_GL_CTX=1`.
+
+`tests/wine/run.sh [--arch arm64] RUNNER` builds a small Windows OpenGL program (Homebrew LLVM, no
+SDK), runs it in a clone of the runner with the driver loaded either way, and checks for a 4.6 core context
+that renders and for 4.3 compatibility contexts that share. `tests/notproton/run.sh NOTPROTON_SRC` checks the
+plug-in's conf with NotProton's own readers, and the installer.
 
 ## Known risks / limitations
 
