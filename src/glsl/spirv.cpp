@@ -148,6 +148,7 @@ enum class CK : uint8_t { Loop, Sel, Switch };
 struct Ctx {
     CK k;
     uint32_t merge = 0, cont = 0, header = 0, fallthrough = 0;
+    bool breaksFromSwitch = false;  // Loop: left from inside a switch, through breakFlag()
 };
 
 class Decompiler {
@@ -182,6 +183,7 @@ private:
     std::vector<Ctx> cs_;
     std::string out_;
     int indent_ = 1;
+    int emitted_ = 0;  // blocks written so far: invalid control flow could go on forever
 
     // ---- module access ----
     uint32_t opAt(size_t o) const { return W[o] & 0xffff; }
@@ -242,6 +244,14 @@ private:
         if (!isStruct(t)) return false;
         for (uint32_t i = 0; i + 2 < len(t); i++)
             if (mdeco(t, i).builtin >= 0) return true;
+        return false;
+    }
+    // GLSL has no layout qualifiers on struct members: a block member of struct type passes its own on to the matrices.
+    bool holdsRowMajor(uint32_t t) {
+        while (isArrayT(t)) t = in(t)[2];
+        if (!isStruct(t)) return false;
+        for (uint32_t i = 0; i + 2 < len(t); i++)
+            if (mdeco(t, i).rowMajor || holdsRowMajor(in(t)[2 + i])) return true;
         return false;
     }
     bool isBlockStruct(uint32_t t) { return isStruct(t) && (deco(t).block || deco(t).bufferBlock); }
@@ -539,6 +549,7 @@ private:
         }
     }
     std::string zeroOf(uint32_t t) {
+        if (op(t) == OpTypeArray && arrayLen(t) > 65536) fail("null constant of a huge array");
         switch (op(t)) {
             case OpTypeBool:
             case OpTypeInt:
@@ -568,7 +579,6 @@ private:
         return (o == OpConstantComposite || o == OpSpecConstantComposite) && (isArrayT(typeOf(id)) || isStruct(typeOf(id)));
     }
     std::string constExpr(uint32_t id) {
-        uint32_t t = typeOf(id);
         if (globalConst(id)) {
             neededConsts_.insert(id);
             return "_" + num(id);
@@ -577,6 +587,8 @@ private:
     }
     std::string constValue(uint32_t id) {
         uint32_t t = typeOf(id);
+        for (uint32_t i = 3; i < len(id) && (op(id) == OpConstantComposite || op(id) == OpSpecConstantComposite); i++)
+            if (has(in(id)[i]) && def_[in(id)[i]] >= def_[id]) fail("constant used before its definition");
         switch (op(id)) {
             case OpConstantComposite:
             case OpSpecConstantComposite: {
@@ -679,8 +691,18 @@ private:
         }
     }
     void useBuiltin(int b, uint32_t type, uint32_t storage) {
-        if (b == BuiltInClipDistance || b == BuiltInCullDistance) usedBuiltins_[b * 2 + (storage == StorageClassOutput)] = type;
-        else usedBuiltins_[b * 2 + (storage == StorageClassOutput)] = type;
+        usedBuiltins_[b * 2 + (storage == StorageClassOutput)] = type;
+    }
+
+    // Member types and offsets of a block, independent of the module's ids.
+    std::string blockSignature(uint32_t st) {
+        std::string s = "{";
+        for (uint32_t i = 0; i + 2 < len(st); i++) {
+            uint32_t m = in(st)[2 + i], e = m;
+            while (isArrayT(e)) e = in(e)[2];
+            s += num(mdeco(st, i).offset) + ":" + (isStruct(e) ? blockSignature(e) + typeDims(m) : typeName(m)) + ";";
+        }
+        return s + "}";
     }
 
     // ---- pointers ----
@@ -776,6 +798,7 @@ private:
         if (it == blk_.end()) fail("branch to unknown block %" + num(label));
         return it->second;
     }
+    static std::string breakFlag(const Ctx& loop) { return "_brk" + num(loop.header); }
     void phiCopies(uint32_t from, uint32_t to);
     int classify(uint32_t to, int* level);
     uint32_t jump(uint32_t to);
@@ -812,7 +835,24 @@ std::string Decompiler::globalName(uint32_t id) {
             while (isArrayT(st)) st = in(st)[2];
             bool ssbo = sc == StorageClassStorageBuffer || deco(st).bufferBlock;
             std::string base = ssbo ? "_sb" : "_ub";
-            return d.binding >= 0 ? base + num(d.binding) : base + "n" + num(id);
+            if (d.binding < 0) return base + "n" + num(id);
+            // Blocks of separately compiled stages match by binding. Several blocks on one binding (views of a buffer
+            // as different types) are told apart by their members.
+            base += num(d.binding);
+            int alike = 0;
+            bool shared = false;
+            for (size_t o : globalsOrder_) {
+                if (opAt(o) != OpVariable || W[o + 2] == id || deco(W[o + 2]).binding != d.binding) continue;
+                uint32_t sc2 = W[o + 3], st2 = in(W[o + 1])[3];
+                while (isArrayT(st2)) st2 = in(st2)[2];
+                if (!isStruct(st2) || (sc2 != StorageClassUniform && sc2 != StorageClassStorageBuffer)) continue;
+                if ((sc2 == StorageClassStorageBuffer || deco(st2).bufferBlock) != ssbo) continue;
+                shared = true;
+                if (W[o + 2] < id && blockSignature(st2) == blockSignature(st)) alike++;
+            }
+            if (!shared) return base;
+            base += "_" + num((int64_t)(std::hash<std::string>{}(blockSignature(st)) & 0xffffffff));
+            return alike ? base + "_" + num(alike) : base;
         }
         case StorageClassInput: return "_i" + num(id);
         case StorageClassOutput: return "_o" + num(id);
@@ -892,7 +932,9 @@ std::string Decompiler::valueExpr(uint32_t opc, uint32_t rt, const uint32_t* a, 
             std::string x = asInt(a[0], true), y = asInt(a[1], true), it = intName(rt, true);
             std::string r = "(" + x + " % " + y + ")";
             if (comps(rt) == 1) return R + "((" + r + " != 0 && ((" + r + " < 0) != (" + y + " < 0))) ? " + r + " + " + y + " : " + r + ")";
-            return R + "(" + r + ")";
+            std::string zero = it + "(0)";
+            return R + "(" + r + " + " + y + " * " + it + "(notEqual(" + r + ", " + zero + ")) * " + it + "(notEqual(lessThan(" + r + ", " + zero +
+                   "), lessThan(" + y + ", " + zero + "))))";
         }
         case OpFMod: return "mod(" + A(0) + ", " + val(a[1], typeOf(a[0])) + ")";
         case OpFRem: return "(" + A(0) + " - " + A(1) + " * trunc(" + A(0) + " / " + A(1) + "))";
@@ -941,9 +983,10 @@ std::string Decompiler::valueExpr(uint32_t opc, uint32_t rt, const uint32_t* a, 
         case OpFOrdGreaterThanEqual: return vecfn(">=", "greaterThanEqual", A(0), A(1));
         case OpFOrdNotEqual: {
             if (comps(rt) == 1) return "(" + A(0) + " < " + A(1) + " || " + A(0) + " > " + A(1) + ")";
-            return "notEqual(" + A(0) + ", " + A(1) + ")";
+            return "notEqual(lessThan(" + A(0) + ", " + A(1) + "), greaterThan(" + A(0) + ", " + A(1) + "))";  // never both
         }
-        case OpFUnordEqual: return comps(rt) == 1 ? "(!(" + A(0) + " < " + A(1) + " || " + A(0) + " > " + A(1) + "))" : "equal(" + A(0) + ", " + A(1) + ")";
+        case OpFUnordEqual: return comps(rt) == 1 ? "(!(" + A(0) + " < " + A(1) + " || " + A(0) + " > " + A(1) + "))"
+                                                      : "equal(lessThan(" + A(0) + ", " + A(1) + "), greaterThan(" + A(0) + ", " + A(1) + "))";
         case OpFUnordLessThan: return comps(rt) == 1 ? "(!(" + A(0) + " >= " + A(1) + "))" : "not(greaterThanEqual(" + A(0) + ", " + A(1) + "))";
         case OpFUnordGreaterThan: return comps(rt) == 1 ? "(!(" + A(0) + " <= " + A(1) + "))" : "not(lessThanEqual(" + A(0) + ", " + A(1) + "))";
         case OpFUnordLessThanEqual: return comps(rt) == 1 ? "(!(" + A(0) + " > " + A(1) + "))" : "not(greaterThan(" + A(0) + ", " + A(1) + "))";
@@ -973,7 +1016,9 @@ std::string Decompiler::valueExpr(uint32_t opc, uint32_t rt, const uint32_t* a, 
         }
         case OpBitcast: {
             uint32_t ft = typeOf(a[0]);
-            if (isFloatT(rt) && widthOf(rt) == 32 && isIntT(ft)) return (isSignedT(ft) ? "intBitsToFloat(" : "uintBitsToFloat(") + A(0) + ")";
+            if (isIntT(rt) && isIntT(ft) && widthOf(rt) != widthOf(ft))  // int64 <-> two ints
+                return R + (widthOf(rt) == 64 ? "(packUint2x32(uvec2(" : "(unpackUint2x32(uint64_t(") + A(0) + ")))";
+            if (isFloatT(rt) && widthOf(rt) == 32 && isIntT(ft) && widthOf(ft) == 32) return (isSignedT(ft) ? "intBitsToFloat(" : "uintBitsToFloat(") + A(0) + ")";
             if (isIntT(rt) && isFloatT(ft) && widthOf(ft) == 32) return conv((isSignedT(rt) ? "floatBitsToInt(" : "floatBitsToUint(") + A(0) + ")", rt, R);
             if (isFloatT(rt) && widthOf(rt) == 64 && isIntT(ft) && comps(ft) == 2 && comps(rt) == 1) return "packDouble2x32(" + asInt(a[0], false) + ")";
             if (isIntT(rt) && comps(rt) == 2 && isFloatT(ft) && widthOf(ft) == 64 && comps(ft) == 1) return R + "(unpackDouble2x32(" + A(0) + "))";
@@ -1290,6 +1335,13 @@ void Decompiler::emitImage(size_t o) {
             std::string coord = ex(w[4]);
             uint32_t ct = typeOf(w[4]);
             int cn = comps(ct);
+            // The coordinate may have more components than the lookup takes (glslang passes GLSL's vec3 P of a
+            // sampler2DShadow, reference included, next to the reference).
+            int need = (dim == Dim1D ? 1 : dim == Dim3D || dim == DimCube ? 3 : 2) + (arrayed ? 1 : 0) + (proj ? 1 : 0);
+            if (cn > need) {
+                coord = paren(coord) + "." + std::string("xyzw").substr(0, need);
+                cn = need;
+            }
             std::string extra;
             if (dref) {
                 std::string d = ex(w[5]);
@@ -1778,7 +1830,8 @@ void Decompiler::phiCopies(uint32_t from, uint32_t to) {
 }
 
 // What a branch to `to` means at this point: 0 inline the block, 1 fall through (stop), 2 break,
-// 3 continue (back edge), 4 run the continue construct of loop `*level` then continue.
+// 3 continue (back edge), 4 run the continue construct of loop `*level` then continue, 5 break out of loop `*level`
+// from inside a switch.
 int Decompiler::classify(uint32_t to, int* level) {
     for (int i = (int)cs_.size() - 1; i >= 0; i--) {
         const Ctx& c = cs_[i];
@@ -1799,7 +1852,7 @@ int Decompiler::classify(uint32_t to, int* level) {
         if (to == c.header) return 3;
         if (to == c.merge) {
             for (int j = i + 1; j < (int)cs_.size(); j++)
-                if (cs_[j].k == CK::Switch) fail("breaking out of a loop from inside a switch is not supported");
+                if (cs_[j].k == CK::Switch) return 5;
             return 2;
         }
         if (to == c.cont) return 4;
@@ -1817,6 +1870,11 @@ uint32_t Decompiler::jump(uint32_t to) {
         case 2: line("break;"); return 0;
         case 3: line("continue;"); return 0;
         case 4: emitContinue(level); return 0;
+        case 5:
+            cs_[level].breaksFromSwitch = true;
+            line(breakFlag(cs_[level]) + " = true;");
+            line("break;");
+            return 0;
     }
     return 0;
 }
@@ -1837,11 +1895,14 @@ void Decompiler::emitChain(uint32_t label) {
         const Block& b = block(label);
         if (b.merge && opAt(b.merge) == OpLoopMerge) {
             uint32_t M = W[b.merge + 1], C = W[b.merge + 2];
+            size_t loopPos = out_.size();
             line("for (;;) {");
             indent_++;
             cs_.push_back(Ctx{CK::Loop, M, C, label, 0});
             uint32_t next = emitBlock(label);
             if (next) emitChain(next);
+            if (cs_.back().breaksFromSwitch)
+                out_.insert(loopPos, std::string((size_t)(indent_ - 1) * 4, ' ') + "bool " + breakFlag(cs_.back()) + " = false;\n");
             cs_.pop_back();
             indent_--;
             line("}");
@@ -1855,6 +1916,7 @@ void Decompiler::emitChain(uint32_t label) {
 // Emits the instructions and terminator of one block; returns the next block to inline (if any).
 uint32_t Decompiler::emitBlock(uint32_t label) {
     const Block& b = block(label);
+    if (++emitted_ > 100000) fail("control flow too large or not structured");
     if (!b.term) fail("block %" + num(label) + " has no terminator");
     for (size_t o = b.first; o < b.term; o += lenAt(o)) emitInsn(o);
     const uint32_t* w = &W[b.term];
@@ -1945,6 +2007,10 @@ uint32_t Decompiler::emitBlock(uint32_t label) {
                 if (y == M) return true;
                 return block(x).order < block(y).order;
             });
+            // The targets' phis get this block's values here: a case that is fallen into keeps what the previous case set.
+            for (uint32_t L : targets)
+                if (L != M) phiCopies(label, L);
+            size_t outer = cs_.size();
             cs_.push_back(Ctx{CK::Switch, M});
             line("switch (" + ex(sel) + ") {");
             for (size_t i = 0; i < targets.size(); i++) {
@@ -1954,12 +2020,21 @@ uint32_t Decompiler::emitBlock(uint32_t label) {
                 line("{");
                 indent_++;
                 cs_.back().fallthrough = (i + 1 < targets.size() && targets[i + 1] != M) ? targets[i + 1] : 0;
-                arm(label, L);
+                if (L == M) arm(label, L);
+                else if (uint32_t l = jump(L)) emitChain(l);
                 indent_--;
                 line("}");
             }
             line("}");
             cs_.pop_back();
+            // a break out of the loop around this switch: leave the switch first, then the loop (or the next switch)
+            for (size_t i = outer; i-- > 0;) {
+                if (cs_[i].k == CK::Sel) continue;
+                size_t l = i;
+                while (l > 0 && cs_[l].k != CK::Loop) l--;
+                if (cs_[l].k == CK::Loop && cs_[l].breaksFromSwitch) line("if (" + breakFlag(cs_[l]) + ") break;");
+                break;
+            }
             return jump(M);
         }
         default: fail("unsupported terminator");
@@ -2106,7 +2181,11 @@ std::string Decompiler::declareGlobals() {
         for (uint32_t i = 2; i < lenAt(o); i++) s += "    " + decl(W[o + i], "m" + num(i - 2)) + ";\n";
         s += "};\n";
     }
-    // constants that need a name
+    // constants that need a name, and those their values use
+    for (size_t n = 0; n != neededConsts_.size();) {
+        n = neededConsts_.size();
+        for (uint32_t id : std::vector<uint32_t>(neededConsts_.begin(), neededConsts_.end())) constValue(id);
+    }
     for (size_t o : globalsOrder_) {
         uint32_t opc = opAt(o);
         if (!isConstOp(opc) || opc == OpUndef) continue;
@@ -2234,7 +2313,7 @@ std::string Decompiler::declareGlobals() {
                     const Deco& md = mdeco(st, i - 2);
                     std::vector<std::string> ML;
                     if (md.offset >= 0) ML.push_back("offset = " + num(md.offset));
-                    if (md.rowMajor) ML.push_back("row_major");
+                    if (md.rowMajor || holdsRowMajor(in(st)[i])) ML.push_back("row_major");
                     else if (md.colMajor) ML.push_back("column_major");
                     b += "    " + layoutStr(ML) + memq(md) + decl(in(st)[i], "m" + num(i - 2)) + ";\n";
                 }
@@ -2376,7 +2455,6 @@ std::string Decompiler::run() {
         if (op(v) == OpVariable) ptrOf(v);
     std::string functions;
     for (uint32_t f : order) {
-        if (f != ep_.fn && f == ep_.fn) continue;
         functions += emitFunction(f, f == ep_.fn) + "\n";
     }
 
