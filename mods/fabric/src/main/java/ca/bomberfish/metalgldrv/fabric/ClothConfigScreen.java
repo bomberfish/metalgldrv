@@ -175,7 +175,7 @@ final class ClothConfigScreen {
                                  String... tooltip) throws Exception {
         Object b = call(entries, "startBooleanToggle", text(name), value);
         call(b, "setDefaultValue", def);
-        call(b, "setSaveConsumer", save);
+        call(b, "setSaveConsumer", ifChanged(value, save));
         finish(b, restart, tooltip);
         return call(b, "build");
     }
@@ -184,11 +184,19 @@ final class ClothConfigScreen {
                                    Consumer<String> save, String... tooltip) throws Exception {
         Object b = call(entries, "startSelector", text(name), values, value);
         call(b, "setDefaultValue", (Object) def);
-        call(b, "setSaveConsumer", save);
+        call(b, "setSaveConsumer", ifChanged(value, save));
         Function<Object, Object> names = v -> text(String.valueOf(v));
         call(b, "setNameProvider", names);
         finish(b, restart, tooltip);
         return call(b, "build");
+    }
+
+    // Cloth Config saves every entry: those left alone keep what the file says, which the screen may only show
+    // approximately (METALGLDRV_RENDER_SCALE=0.6, METALGLDRV_HITCH_MS=50).
+    private static <T> Consumer<T> ifChanged(T shown, Consumer<T> save) {
+        return v -> {
+            if (!v.equals(shown)) save.accept(v);
+        };
     }
 
     private static void finish(Object builder, boolean restart, String... tooltip) throws Exception {
