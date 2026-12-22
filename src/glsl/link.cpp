@@ -530,7 +530,10 @@ void Linker::assignFragOutputs() {
     // them all to location 0 with BindFragDataLocation; an unwritten one that collides is inactive and dropped.
     std::vector<const Variable*> order = outs;
     std::stable_partition(order.begin(), order.end(), [&](const Variable* v) { return sc.used.count(v) > 0; });
-    std::set<std::pair<int, int>> taken;
+    std::map<std::pair<int, int>, uint32_t> taken;  // (location, index) -> components
+    auto components = [](const Variable* v) {
+        return ((1u << v->type.stripArrays().vec) - 1) << std::max(0, v->q.layout.component);
+    };
     std::set<const Variable*> unassigned;
     for (auto* v : order) {
         int loc = -1, idx = 0;
@@ -544,10 +547,11 @@ void Linker::assignFragOutputs() {
         if (loc < 0) { unassigned.insert(v); continue; }
         int n = v->type.isArray() ? v->type.dims[0] : 1;
         bool clash = false;
-        for (int i = 0; i < n; i++) clash |= taken.count({loc + i, idx}) > 0;
+        for (int i = 0; i < n; i++)
+            if (auto t = taken.find({loc + i, idx}); t != taken.end()) clash |= (t->second & components(v)) != 0;
         if (clash && bound && !sc.used.count(v)) continue;
         if (clash) error("fragment output '" + v->name + "' location overlaps another output");
-        for (int i = 0; i < n; i++) taken.insert({loc + i, idx});
+        for (int i = 0; i < n; i++) taken[{loc + i, idx}] |= components(v);
         prog_->fragOutputs[v->name] = {loc, idx};
     }
     std::vector<const Variable*> pending;  // declaration order
@@ -561,7 +565,7 @@ void Linker::assignFragOutputs() {
             for (int i = 0; i < n; i++) if (taken.count({loc + i, 0})) free = false;
             if (free) break;
         }
-        for (int i = 0; i < n; i++) taken.insert({loc + i, 0});
+        for (int i = 0; i < n; i++) taken[{loc + i, 0}] = 0xf;
         prog_->fragOutputs[v->name] = {loc, 0};
     }
     for (auto* v : outs) {

@@ -3842,6 +3842,7 @@ inline uint mgl_pdc_mask(constant MGLPdc& P, float4 fc, uint layer) {
     if (biByKind.count(BuiltinVar::SampleMask)) copyIn += "    g.bi_gl_SampleMask[0] = -1;\n";
     bool color0Float = false;
     std::string color0;
+    std::set<std::string> colorDecls;      // outputs with layout(component) share a location
     std::vector<std::string> colorFields;  // Out members taken from the lane that shaded the coarse fragment
     for (auto* v : sc_->globals) {
         if (v->q.storage != Storage::Out || v->builtin != BuiltinVar::None) continue;
@@ -3861,7 +3862,19 @@ inline uint mgl_pdc_mask(constant MGLPdc& P, float4 fc, uint layer) {
             if (K.source1FromLocation1 && l == 1 && x == 0) l = 0, x = 1;  // the second blend source
             std::string fn = "mgl_c" + std::to_string(l) + (x ? "_1" : "");
             std::string vt = vecName(et.base == BT::Double ? BT::Float : et.base, 4);
-            outS += "    " + vt + " " + fn + " [[color(" + std::to_string(l) + ")" + (x ? ", index(1)" : "") + "]];\n";
+            const bool first = colorDecls.insert(fn).second;
+            anyOut = true;
+            if (first) outS += "    " + vt + " " + fn + " [[color(" + std::to_string(l) + ")" + (x ? ", index(1)" : "") + "]];\n";
+            const int comp = std::max(0, v->q.layout.component);
+            if (comp || !first) {
+                if (first) {
+                    copyOut += "    o." + fn + " = " + vt + "(0, 0, 0, 1);\n";
+                    colorFields.push_back("o." + fn);
+                }
+                copyOut += "    o." + fn + "." + std::string(kSwz + comp, et.vec) + " = " + a + ";\n";
+                if (loc + i == 0 && idx == 0 && et.base == BT::Float) { color0Float = true; color0 = "o." + fn; }
+                continue;
+            }
             std::string val = a;
             if (et.vec == 1) val = vt + "(" + a + ", 0, 0, 1)";
             else if (et.vec == 2) val = vt + "(" + a + ", 0, 1)";
@@ -3869,7 +3882,6 @@ inline uint mgl_pdc_mask(constant MGLPdc& P, float4 fc, uint layer) {
             copyOut += "    o." + fn + " = " + val + ";\n";
             colorFields.push_back("o." + fn);
             if (loc + i == 0 && idx == 0 && et.base == BT::Float) { color0Float = true; color0 = "o." + fn; }
-            anyOut = true;
         }
     }
     if (biByKind.count(BuiltinVar::FragColor)) {

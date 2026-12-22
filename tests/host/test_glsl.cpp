@@ -261,3 +261,21 @@ void main() {
                                        "out vec4 o; void main() { o = vec4(atomicCounterAddARB(c, 2u) + atomicCounterCompSwapARB(c, 1u, 2u)); }"));
     CHECK_GL();
 }
+
+// layout(component): several fragment outputs fill one color.
+TEST(glsl_fragment_output_components) {
+    GLuint p = link({{GL_VERTEX_SHADER, kFullscreen}, {GL_FRAGMENT_SHADER, R"(#version 460
+layout(location = 0, component = 3) out float a;
+layout(location = 0, component = 1) out vec2 gb;
+layout(location = 0, component = 0) out float r;
+void main() { r = 1; gb = vec2(0, 1); a = 0.5; })"}});
+    CHECK(p != 0);
+    glUseProgram(p);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    CHECK_PIXEL(10, 10, 255, 0, 255, 128);
+    glDeleteProgram(p);
+    CHECK_EQ(link({{GL_VERTEX_SHADER, kFullscreen}, {GL_FRAGMENT_SHADER, "#version 460\nlayout(location = 0) out vec2 a; layout(location = 0, component = 1) out "
+                                                                        "float b; void main() { a = vec2(1); b = 1; }"}}), 0);
+    CHECK_GL();
+}
