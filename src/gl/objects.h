@@ -6,8 +6,10 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <os/lock.h>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include "glapi.h"
 #include "glsl/glsl.h"
@@ -537,42 +539,58 @@ template <typename T>
 class NameSpace {
 public:
     GLuint genName() {
+        std::lock_guard<Lock> g(lock_);
         while (objects_.count(next_) || reserved_.count(next_)) next_++;
-        reserved_.insert({next_, true});
+        reserved_.insert(next_);
         return next_++;
     }
     T* get(GLuint name) const {
+        std::lock_guard<Lock> g(lock_);
         auto it = objects_.find(name);
         return it == objects_.end() ? nullptr : it->second.get();
     }
-    bool isName(GLuint name) const { return objects_.count(name) || reserved_.count(name); }
-    bool isReservedOnly(GLuint name) const { return reserved_.count(name) && !objects_.count(name); }
+    bool isName(GLuint name) const {
+        std::lock_guard<Lock> g(lock_);
+        return objects_.count(name) || reserved_.count(name);
+    }
+    bool isReservedOnly(GLuint name) const {
+        std::lock_guard<Lock> g(lock_);
+        return reserved_.count(name) && !objects_.count(name);
+    }
     T* create(GLuint name, T* obj) {
         obj->name = name;
-        reserved_.erase(name);
-        objects_[name] = Ref<T>(obj);
-        return obj;
+        Ref<T> r(obj);
+        {
+            std::lock_guard<Lock> g(lock_);
+            reserved_.erase(name);
+            objects_[name].swap(r);
+        }
+        return obj;  // an object replaced goes away here, outside the lock
     }
     void reserve(GLuint name) {
-        if (!objects_.count(name)) reserved_[name] = true;
+        std::lock_guard<Lock> g(lock_);
+        if (!objects_.count(name)) reserved_.insert(name);
     }
     Ref<T> remove(GLuint name) {
+        std::lock_guard<Lock> g(lock_);
         reserved_.erase(name);
         auto it = objects_.find(name);
         if (it == objects_.end()) return Ref<T>();
-        Ref<T> r = it->second;
+        Ref<T> r = std::move(it->second);
         objects_.erase(it);
         if (r) r->deleted = true;
         return r;
     }
-    template <typename F>
-    void forEach(F f) {
-        for (auto& [n, o] : objects_) f(o.get());
-    }
 
 private:
+    struct Lock {
+        os_unfair_lock l = OS_UNFAIR_LOCK_INIT;
+        void lock() { os_unfair_lock_lock(&l); }
+        void unlock() { os_unfair_lock_unlock(&l); }
+    };
+    mutable Lock lock_;
     std::unordered_map<GLuint, Ref<T>> objects_;
-    std::unordered_map<GLuint, bool> reserved_;
+    std::unordered_set<GLuint> reserved_;
     GLuint next_ = 1;
 };
 
