@@ -232,3 +232,62 @@ TEST(bitmap_takes_no_names) {
     CHECK_PIXEL(35, 35, 255, 255, 255, 255);
     CHECK_GL();
 }
+
+// Vertex arrays in client memory with transform feedback and a geometry shader, whose vertices the driver fetches itself.
+TEST(client_arrays_with_transform_feedback_and_geometry_shader) {
+    const char* vs = "#version 150 compatibility\nin vec2 p; in vec4 c; out vec4 col;\n"
+                     "void main() { col = c; gl_Position = vec4(p, 0, 1); }";
+    const char* gs = "#version 150 compatibility\nlayout(triangles) in; layout(triangle_strip, max_vertices = 3) out;\n"
+                     "in vec4 col[]; out vec4 fc;\nvoid main() { for (int i = 0; i < 3; i++) { fc = col[i]; gl_Position = gl_in[i].gl_Position; EmitVertex(); } }";
+    const char* fs = "#version 150 compatibility\nin vec4 fc; void main() { gl_FragColor = fc; }";
+    const char* captured = "col";
+    // the first vertex isn't used; only the arrays' last elements end the memory
+    const float pos[] = {9, 9, -1, -1, 3, -1, -1, 3};
+    const GLubyte color[] = {9, 9, 9, 9, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255};
+    const GLushort idx[] = {1, 2, 3};
+    for (int geometry = 0; geometry < 2; geometry++) {
+        GLuint p = glCreateProgram();
+        std::vector<std::pair<GLenum, const char*>> stages = {{GL_VERTEX_SHADER, vs}};
+        if (geometry) stages.insert(stages.end(), {{GL_GEOMETRY_SHADER, gs}, {GL_FRAGMENT_SHADER, fs}});
+        for (auto& [stage, src] : stages) {
+            GLuint s = glCreateShader(stage);
+            glShaderSource(s, 1, &src, nullptr);
+            glCompileShader(s);
+            glAttachShader(p, s);
+            glDeleteShader(s);
+        }
+        glBindAttribLocation(p, 0, "p");
+        glBindAttribLocation(p, 1, "c");
+        if (!geometry) glTransformFeedbackVaryings(p, 1, &captured, GL_INTERLEAVED_ATTRIBS);
+        glLinkProgram(p);
+        glUseProgram(p);
+        glEnableVertexAttribArray(0);
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, pos);
+        glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, 0, color);
+        glClear(GL_COLOR_BUFFER_BIT);
+        if (geometry) {
+            glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, idx);
+            CHECK_PIXEL(10, 10, 0, 255, 0, 255);
+        } else {
+            GLuint b;
+            glGenBuffers(1, &b);
+            glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, b);
+            glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, 48, nullptr, GL_STREAM_READ);
+            glEnable(GL_RASTERIZER_DISCARD);
+            glBeginTransformFeedback(GL_TRIANGLES);
+            glDrawArrays(GL_TRIANGLES, 1, 3);
+            glEndTransformFeedback();
+            glDisable(GL_RASTERIZER_DISCARD);
+            float r[12] = {};
+            glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 48, r);
+            for (int i = 0; i < 3; i++) CHECK(r[4 * i] == 0 && r[4 * i + 1] == 1 && r[4 * i + 3] == 1);
+            glDeleteBuffers(1, &b);
+        }
+        glDisableVertexAttribArray(0);
+        glDisableVertexAttribArray(1);
+        glUseProgram(0);
+        glDeleteProgram(p);
+    }
+    CHECK_GL();
+}

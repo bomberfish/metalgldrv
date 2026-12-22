@@ -3824,6 +3824,75 @@ static bool tessBatchable(Context* ctx) {
     return envFlagCached("METALGLDRV_TESS_BATCH", true);
 }
 
+// Emulated vertex processing (geometry and tessellation shaders, transform feedback) reads vertices from buffers. If any of
+// the vertex arrays the draws use is in client memory: a vertex array object with those copied into buffers.
+static Ref<VertexArray> clientArraysInBuffers(Context* ctx, const DrawParams* draws, int count) {
+    VertexArray* vao = ctx->vao.get();
+    uint32_t bindings = 0;
+    for (const VertexAttrib& va : vao->attribs)
+        if (va.enabled && va.clientPointer && !(vao->bindings[va.binding].buffer && vao->bindings[va.binding].buffer->mtl)) bindings |= 1u << va.binding;
+    if (!bindings) return nullptr;
+    const bool restart = ctx->primitiveRestart || ctx->primitiveRestartFixed;
+    int64_t lo = INT64_MAX, hi = -1, instanceEnd = 0, baseInstance = INT64_MAX;
+    for (int i = 0; i < count; i++) {
+        const DrawParams& d = draws[i];
+        if (d.count <= 0 || d.instances <= 0) continue;
+        baseInstance = std::min<int64_t>(baseInstance, d.baseInstance);
+        instanceEnd = std::max<int64_t>(instanceEnd, (int64_t)d.baseInstance + d.instances);
+        if (!d.indexed) {
+            lo = std::min<int64_t>(lo, d.first);
+            hi = std::max<int64_t>(hi, (int64_t)d.first + d.count - 1);
+            continue;
+        }
+        const uint8_t* src = (const uint8_t*)d.indices;
+        if (Buffer* ib = vao->elementBuffer.get()) {
+            if (!ib->mtl || (size_t)d.indices + (size_t)d.count * indexSize(d.indexType) > (size_t)ib->size) continue;
+            if (ib->lastGpuWrite && !ctx->dev->isComplete(ib->lastGpuWrite)) ctx->waitForResource(ib->lastGpuWrite);
+            src = ib->cpu ? ib->cpu + (size_t)d.indices : bufferBytes(ctx, ib, (size_t)d.indices, (size_t)d.count * indexSize(d.indexType));
+        }
+        if (!src) continue;
+        const uint32_t restartIdx = !ctx->primitiveRestartFixed ? ctx->primitiveRestartIndex
+                                    : d.indexType == GL_UNSIGNED_BYTE ? 0xff : d.indexType == GL_UNSIGNED_SHORT ? 0xffff : 0xffffffffu;
+        for (GLsizei k = 0; k < d.count; k++) {
+            const uint32_t v = readIndex(src, d.indexType, k);
+            if (restart && v == restartIdx) continue;
+            lo = std::min<int64_t>(lo, (int64_t)v + d.baseVertex);
+            hi = std::max<int64_t>(hi, (int64_t)v + d.baseVertex);
+        }
+    }
+    lo = std::max<int64_t>(lo, 0);
+    Ref<VertexArray> copy = new VertexArray();
+    copy->name = vao->name;
+    copy->elementBuffer = vao->elementBuffer;
+    for (int i = 0; i < kMaxVertexAttribs; i++) copy->attribs[i] = vao->attribs[i];
+    for (int b = 0; b < kMaxVertexBindings; b++) {
+        VertexBinding& vb = copy->bindings[b];
+        vb = vao->bindings[b];
+        if (!(bindings & (1u << b))) continue;
+        const uint8_t* src = nullptr;
+        size_t end = 0;  // of the last vertex: the application's memory may end there, not a stride later
+        for (VertexAttrib& va : copy->attribs) {
+            if (!va.enabled || va.binding != (GLuint)b || !va.clientPointer) continue;
+            src = (const uint8_t*)va.clientPointer;
+            va.clientPointer = nullptr;
+            end = std::max<size_t>(end, va.relativeOffset + vertexElementBytes(va.type, va.size));
+        }
+        // elements [from, to); the ones before `from` aren't read
+        const int64_t from = vb.divisor ? baseInstance : lo;
+        const int64_t to = vb.divisor ? baseInstance + (instanceEnd - baseInstance + vb.divisor - 1) / vb.divisor : hi + 1;
+        if (!src || to <= from) continue;
+        Ref<Buffer> buf = new Buffer();
+        buf->size = (GLsizeiptr)((to - 1) * vb.stride + end);
+        buf->mtl = ctx->dev->newBufferRecycled((size_t)buf->size);
+        if (!buf->mtl) continue;
+        buf->cpu = (uint8_t*)bufferContents(buf->mtl);
+        memcpy(buf->cpu + from * vb.stride, src + from * vb.stride, (size_t)((to - from - 1) * vb.stride) + end);
+        vb.buffer = buf;
+        vb.offset = 0;
+    }
+    return copy;
+}
+
 static void executeDrawImpl(Context* ctx, const DrawParams& d, const DrawParams* batch, int batchCount) {
     MGL_STAT("draw");
     ProgramObj* prog = mglPipelineDrawProgram(ctx);
@@ -3900,6 +3969,16 @@ static void executeDrawImpl(Context* ctx, const DrawParams& d, const DrawParams*
     }
     bool xfbActive = ctx->xfb && ctx->xfb->active && !ctx->xfb->paused;
     bool primQueries = mglQueryPrimitivesActive(ctx);
+    struct SavedVao {
+        Context* c;
+        Ref<VertexArray> vao;
+        ~SavedVao() { if (vao) c->vao = vao; }
+    } savedVao{ctx, nullptr};
+    if ((vk.kind != glsl::PipelineKind::Classic || xfbActive) && ctx->vao && !d.indirect)
+        if (Ref<VertexArray> v = clientArraysInBuffers(ctx, batch ? batch : &d, batch ? batchCount : 1)) {
+            savedVao.vao = ctx->vao;
+            ctx->vao = v;
+        }
     if (vk.kind != glsl::PipelineKind::Classic) {
         // GS / tessellation: counted capture pass for transform feedback and primitive queries,
         // then the rasterizing mesh pipeline.
