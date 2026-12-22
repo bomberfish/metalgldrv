@@ -9,6 +9,7 @@
 #include <cmath>
 #include <functional>
 #include <map>
+#include <type_traits>
 #include <unordered_map>
 #include "gl/gltypes.h"
 #include "gl/pipeline.h"
@@ -117,6 +118,7 @@ struct TexEnv {
     GLenum opRGB[4] = {GL_SRC_COLOR, GL_SRC_COLOR, GL_SRC_ALPHA, GL_SRC_COLOR}, opA[4] = {GL_SRC_ALPHA, GL_SRC_ALPHA, GL_SRC_ALPHA, GL_SRC_ALPHA};
     float scaleRGB = 1, scaleA = 1;
     float lodBias = 0;
+    bool coordReplace = false;  // glTexEnvi(GL_POINT_SPRITE, GL_COORD_REPLACE, ...)
 };
 
 struct TexGen {
@@ -155,6 +157,38 @@ struct EvalMap {
     float u1 = 0, u2 = 1, v1 = 0, v2 = 1;
     int uorder = 1, vorder = 1;
     std::vector<float> pts;  // uorder x vorder points of the target's dimension, u-major
+};
+
+// What glPushAttrib saved.
+struct SavedAttribs {
+    GLbitfield mask = 0;
+    std::vector<uint8_t> plain;  // forEachAttrib's fields, one after the other
+    bool framebufferSRGB = false;
+    // GL_COLOR_BUFFER_BIT, GL_PIXEL_MODE_BIT: the framebuffers whose draw / read buffers these are
+    Ref<Framebuffer> drawFb, readFb;
+    GLenum drawBuffers[kMaxDrawBuffers] = {}, readBuffer = GL_NONE;
+    // GL_TEXTURE_BIT: the bindings other than texture 0, and the parameters of those textures and of every texture 0
+    struct Tex {
+        int unit, target;  // unit -1: texture 0
+        Ref<Texture> tex;
+        SamplerState sampler;
+        GLenum depthMode;
+    };
+    std::vector<Tex> textures;
+};
+
+// What glPushClientAttrib saved.
+struct SavedClientState {
+    GLbitfield mask = 0;
+    PixelStore pack, unpack;
+    Ref<Buffer> packBuffer, unpackBuffer, arrayBuffer, elementBuffer;
+    GLuint clientActiveTexture = 0;
+    Ref<VertexArray> vao;
+    std::vector<VertexAttrib> attribs;
+    std::vector<VertexBinding> bindings;
+    std::vector<ClientArray> arrays;
+    bool primitiveRestart = false, primitiveRestartFixed = false;
+    GLuint primitiveRestartIndex = 0;
 };
 
 }  // namespace
@@ -237,12 +271,9 @@ struct mgl::CompatState {
     GLuint listBase = 0;
     int callDepth = 0;
 
-    // attribute stack (coarse)
-    struct Saved {
-        GLbitfield mask;
-        Context* snapshot;  // shallow copies of POD state
-    };
-    std::vector<std::pair<GLbitfield, std::vector<uint8_t>>> attribStack;
+    std::vector<SavedAttribs> attribStack;         // glPushAttrib
+    std::vector<SavedClientState> clientStack;     // glPushClientAttrib
+    uint32_t inertCaps = 0;  // capabilities that are accepted and have no effect (inertCap)
 
     // generated fixed-function programs
     std::unordered_map<std::string, Ref<ProgramObj>> ffPrograms;
@@ -326,6 +357,18 @@ static int texTargetBit(GLenum cap) {
     }
 }
 
+// Capabilities that are accepted and have no effect: their bit in CompatState::inertCaps, or 0.
+static uint32_t inertCap(GLenum cap) {
+    switch (cap) {
+    case GL_POINT_SMOOTH: return 1;
+    case GL_LINE_STIPPLE: return 2;
+    case GL_POLYGON_STIPPLE: return 4;
+    case GL_INDEX_LOGIC_OP: return 8;
+    case GL_VERTEX_PROGRAM_TWO_SIDE: return 16;
+    default: return 0;
+    }
+}
+
 bool mglCompatCap(Context* ctx, GLenum cap, bool v) {
     CompatState* cs = compat(ctx);
     if (int bit = texTargetBit(cap)) {
@@ -362,10 +405,11 @@ bool mglCompatCap(Context* ctx, GLenum cap, bool v) {
         cs->texGen[std::min<int>(ctx->activeTexture, 7)].enabled[cap - GL_TEXTURE_GEN_S] = v;
         return true;
     case GL_AUTO_NORMAL: cs->autoNormal = v; return true;
-    case GL_POINT_SMOOTH: case GL_LINE_STIPPLE: case GL_POLYGON_STIPPLE: case GL_INDEX_LOGIC_OP: case GL_VERTEX_PROGRAM_TWO_SIDE:
-        return true;  // accepted, no effect
-    default: return false;
+    default: break;
     }
+    const uint32_t inert = inertCap(cap);
+    cs->inertCaps = v ? cs->inertCaps | inert : cs->inertCaps & ~inert;
+    return inert != 0;
 }
 
 bool mglCompatIsEnabled(Context* ctx, GLenum cap, bool* out) {
@@ -412,8 +456,11 @@ bool mglCompatIsEnabled(Context* ctx, GLenum cap, bool* out) {
     case GL_TEXTURE_GEN_S: case GL_TEXTURE_GEN_T: case GL_TEXTURE_GEN_R: case GL_TEXTURE_GEN_Q:
         *out = cs->texGen[std::min<int>(ctx->activeTexture, 7)].enabled[cap - GL_TEXTURE_GEN_S];
         return true;
-    default: return false;
+    case GL_INDEX_ARRAY: case GL_EDGE_FLAG_ARRAY: *out = false; return true;  // no such arrays: enabling them has no effect
+    default: break;
     }
+    *out = cs->inertCaps & inertCap(cap);
+    return inertCap(cap) != 0;
 }
 
 bool mglCompatGet(Context* ctx, GLenum pname, double* out, int* n, bool* isFloat) {
@@ -520,6 +567,7 @@ bool mglCompatGet(Context* ctx, GLenum pname, double* out, int* n, bool* isFloat
     case GL_LIST_BASE: return one(cs->listBase, false);
     case GL_LIST_INDEX: return one(cs->compilingList, false);
     case GL_LIST_MODE: return one(cs->listMode, false);
+    case GL_CLIENT_ATTRIB_STACK_DEPTH: return one((double)cs->clientStack.size(), false);
     case GL_ATTRIB_STACK_DEPTH: return one((double)cs->attribStack.size(), false);
     case GL_VERTEX_ARRAY_SIZE: return one(clientArrays(ctx)[CA_VERTEX].size, false);
     case GL_VERTEX_ARRAY_TYPE: return one(clientArrays(ctx)[CA_VERTEX].type, false);
@@ -1528,82 +1576,94 @@ API void APIENTRY glListBase(GLuint base) {
 }
 
 // ---------------------------------------------------------------------------
-// attribute stack (coarse: saves the full fixed-function state blocks)
+// attribute stacks
 // ---------------------------------------------------------------------------
-namespace {
-struct AttribSnapshot {
-    BlendState blend[kMaxDrawBuffers];
-    float blendColor[4], clearColor[4];
-    bool depthTest, depthWrite, stencilTest, cullFace, scissor, dither, polygonOffsetFill, blendOn;
-    GLenum depthFunc, cullMode, frontFace, polygonMode;
-    StencilFace stencil[2];
-    float viewport[4];
-    double depthRange[2];
-    int scissorBox[4];
-    uint32_t scissorEnabled;
-    float polygonOffset[2];
-    float lineWidth, pointSize;
-    GLuint activeTexture;
-    bool lighting, fog, alphaTest, colorMaterial, normalize;
-    GLenum alphaFunc, shadeModel, fogMode;
-    float alphaRef, fogDensity, fogStart, fogEnd, fogColor[4];
-    float color[4];
-    uint32_t texEnabled[8];
-    bool lightsEnabled[8];
-    double clearDepth;
-};
-}  // namespace
+// Calls f(fields...) with the state each attribute group in `mask` covers (GL 4.6 compatibility, tables 23.x), always in
+// the same order: glPushAttrib copies the fields out, glPopAttrib back in. State whose change has consequences is
+// separate (SavedAttribs).
+template <typename F>
+static void forEachAttrib(Context* ctx, CompatState* cs, GLbitfield mask, F f) {
+    if (mask & GL_ENABLE_BIT) {
+        for (auto& b : ctx->blend) f(b.enabled);
+        f(ctx->scissorEnabled, ctx->depthTest, ctx->stencilTest, ctx->cullFace, ctx->polygonOffsetFill, ctx->polygonOffsetLine,
+          ctx->polygonOffsetPoint, ctx->programPointSize, ctx->depthClamp, ctx->multisample, ctx->sampleAlphaToCoverage,
+          ctx->sampleAlphaToOne, ctx->sampleCoverage, ctx->sampleMaskEnabled, ctx->sampleShading, ctx->colorLogicOp, ctx->dither,
+          ctx->lineSmooth, ctx->polygonSmooth, ctx->textureCubeSeamless, ctx->clipDistanceMask, ctx->arbVertexProgram,
+          ctx->arbFragmentProgram);
+        f(cs->lighting, cs->colorMaterial, cs->normalize, cs->rescaleNormal, cs->fog, cs->alphaTest, cs->pointSprite, cs->colorSum,
+          cs->vertexPointSize, cs->texEnabled, cs->map1Enabled, cs->map2Enabled, cs->autoNormal, cs->rasterUnclippedIBM, cs->inertCaps);
+        for (auto& l : cs->lights) f(l.enabled);
+        for (auto& g : cs->texGen) f(g.enabled);
+    }
+    if (mask & GL_COLOR_BUFFER_BIT)
+        f(ctx->blend, ctx->blendColor, ctx->clearColor, ctx->dither, ctx->colorLogicOp, ctx->logicOp, cs->alphaTest, cs->alphaFunc, cs->alphaRef);
+    if (mask & GL_CURRENT_BIT)
+        f(cs->current, ctx->currentAttrib, ctx->currentAttribD, ctx->currentAttribType, cs->rasterPos, cs->rasterColor, cs->rasterSecondary,
+          cs->rasterTex, cs->rasterDistance, cs->rasterValid);
+    if (mask & GL_DEPTH_BUFFER_BIT) f(ctx->depthTest, ctx->depthFunc, ctx->depthWrite, ctx->clearDepth);
+    if (mask & GL_EVAL_BIT)
+        f(cs->map1Enabled, cs->map2Enabled, cs->autoNormal, cs->grid1N, cs->grid2UN, cs->grid2VN, cs->grid1U, cs->grid2U, cs->grid2V);
+    if (mask & GL_FOG_BIT)
+        f(cs->fog, cs->fogMode, cs->fogDensity, cs->fogStart, cs->fogEnd, cs->fogColor, cs->fogIndex, cs->fogCoordSrc, cs->fogDistance, cs->colorSum);
+    if (mask & GL_HINT_BIT) f(ctx->hints);
+    if (mask & GL_LIGHTING_BIT)
+        f(cs->lighting, cs->colorMaterial, cs->colorMaterialFace, cs->colorMaterialMode, cs->lights, cs->material, cs->lightModelAmbient,
+          cs->localViewer, cs->twoSide, cs->specularVector, cs->colorControl, cs->shadeModel, ctx->provokingVertex);
+    if (mask & GL_LINE_BIT) f(ctx->lineWidth, ctx->lineSmooth);
+    if (mask & GL_LIST_BIT) f(cs->listBase);
+    if (mask & GL_MULTISAMPLE_BIT)
+        f(ctx->multisample, ctx->sampleAlphaToCoverage, ctx->sampleAlphaToOne, ctx->sampleCoverage, ctx->sampleCoverageValue,
+          ctx->sampleCoverageInvert, ctx->sampleMaskEnabled, ctx->sampleMaskValue, ctx->sampleShading, ctx->minSampleShading);
+    if (mask & GL_PIXEL_MODE_BIT) f(cs->zoomX, cs->zoomY);
+    if (mask & GL_POINT_BIT) {
+        f(ctx->pointSize, ctx->pointFadeThreshold, ctx->pointSpriteOrigin, ctx->programPointSize, cs->pointSizeMin, cs->pointSizeMax, cs->pointAtt,
+          cs->pointSprite, cs->vertexPointSize);
+        for (auto& e : cs->texEnv) f(e.coordReplace);
+    }
+    if (mask & GL_POLYGON_BIT)
+        f(ctx->cullFace, ctx->cullMode, ctx->frontFace, ctx->polygonMode, ctx->polygonSmooth, ctx->polygonOffsetFill, ctx->polygonOffsetLine,
+          ctx->polygonOffsetPoint, ctx->polygonOffsetFactor, ctx->polygonOffsetUnits, ctx->polygonOffsetClamp);
+    if (mask & GL_SCISSOR_BIT) f(ctx->scissorEnabled, ctx->scissor);
+    if (mask & GL_STENCIL_BUFFER_BIT)
+        f(ctx->stencilTest, ctx->stencil, ctx->clearStencil, ctx->stencilTwoSideEXT, ctx->activeStencilFaceEXT, ctx->extStencilBack);
+    if (mask & GL_TEXTURE_BIT) f(ctx->activeTexture, cs->texEnabled, cs->texEnv, cs->texGen, ctx->textureCubeSeamless);
+    if (mask & GL_TRANSFORM_BIT)
+        f(cs->matrixMode, cs->normalize, cs->rescaleNormal, cs->clipPlanes, ctx->clipDistanceMask, ctx->depthClamp, ctx->clipOrigin, ctx->clipDepthMode);
+    if (mask & GL_VIEWPORT_BIT) f(ctx->viewport, ctx->depthRange);
+}
 
 API void APIENTRY glPushAttrib(GLbitfield mask) {
     MGL_CTX();
     MGL_RECORD(glPushAttrib(mask));
     CompatState* cs = compat(ctx);
     if (cs->attribStack.size() >= 16) return ctx->setError(GL_STACK_OVERFLOW);
-    AttribSnapshot s;
-    memcpy(s.blend, ctx->blend, sizeof s.blend);
-    memcpy(s.blendColor, ctx->blendColor, 16);
-    memcpy(s.clearColor, ctx->clearColor, 16);
-    s.depthTest = ctx->depthTest;
-    s.depthWrite = ctx->depthWrite;
-    s.stencilTest = ctx->stencilTest;
-    s.cullFace = ctx->cullFace;
-    s.dither = ctx->dither;
-    s.polygonOffsetFill = ctx->polygonOffsetFill;
-    s.depthFunc = ctx->depthFunc;
-    s.cullMode = ctx->cullMode;
-    s.frontFace = ctx->frontFace;
-    s.polygonMode = ctx->polygonMode;
-    memcpy(s.stencil, ctx->stencil, sizeof s.stencil);
-    memcpy(s.viewport, ctx->viewport[0], 16);
-    s.depthRange[0] = ctx->depthRange[0][0];
-    s.depthRange[1] = ctx->depthRange[0][1];
-    memcpy(s.scissorBox, ctx->scissor[0], 16);
-    s.scissorEnabled = ctx->scissorEnabled;
-    s.polygonOffset[0] = ctx->polygonOffsetFactor;
-    s.polygonOffset[1] = ctx->polygonOffsetUnits;
-    s.lineWidth = ctx->lineWidth;
-    s.pointSize = ctx->pointSize;
-    s.activeTexture = ctx->activeTexture;
-    s.lighting = cs->lighting;
-    s.fog = cs->fog;
-    s.alphaTest = cs->alphaTest;
-    s.colorMaterial = cs->colorMaterial;
-    s.normalize = cs->normalize;
-    s.alphaFunc = cs->alphaFunc;
-    s.shadeModel = cs->shadeModel;
-    s.fogMode = cs->fogMode;
-    s.alphaRef = cs->alphaRef;
-    s.fogDensity = cs->fogDensity;
-    s.fogStart = cs->fogStart;
-    s.fogEnd = cs->fogEnd;
-    memcpy(s.fogColor, cs->fogColor, 16);
-    memcpy(s.color, cs->current[CA_COLOR], 16);
-    memcpy(s.texEnabled, cs->texEnabled, sizeof s.texEnabled);
-    for (int i = 0; i < 8; i++) s.lightsEnabled[i] = cs->lights[i].enabled;
-    s.clearDepth = ctx->clearDepth;
-    std::vector<uint8_t> bytes(sizeof s);
-    memcpy(bytes.data(), &s, sizeof s);
-    cs->attribStack.push_back({mask, std::move(bytes)});
+    SavedAttribs& s = cs->attribStack.emplace_back();
+    s.mask = mask;
+    s.plain.reserve(8192);
+    forEachAttrib(ctx, cs, mask, [&](auto&... field) {
+        (s.plain.insert(s.plain.end(), (const uint8_t*)&field, (const uint8_t*)&field + sizeof field), ...);
+        static_assert((std::is_trivially_copyable_v<std::remove_reference_t<decltype(field)>> && ...));
+    });
+    s.framebufferSRGB = ctx->framebufferSRGB;
+    if ((mask & GL_COLOR_BUFFER_BIT) && ctx->drawFb) {
+        s.drawFb = ctx->drawFb;
+        memcpy(s.drawBuffers, ctx->drawFb->drawBuffers, sizeof s.drawBuffers);
+    }
+    if ((mask & GL_PIXEL_MODE_BIT) && ctx->readFb) {
+        s.readFb = ctx->readFb;
+        s.readBuffer = ctx->readFb->readBuffer;
+    }
+    if (mask & GL_TEXTURE_BIT) {
+        for (int t = 0; t < kNumTexTargets; t++) {
+            Texture* d = ctx->defaultTextures[t].get();
+            if (d) s.textures.push_back({-1, t, d, d->sampler, d->depthMode});
+        }
+        for (int u = 0; u < kMaxTextureUnits; u++)
+            for (int t = 0; t < kNumTexTargets; t++) {
+                Texture* x = ctx->textures[u][t].get();
+                if (x && x != ctx->defaultTextures[t].get()) s.textures.push_back({u, t, x, x->sampler, x->depthMode});
+            }
+    }
 }
 
 API void APIENTRY glPopAttrib(void) {
@@ -1612,80 +1672,87 @@ API void APIENTRY glPopAttrib(void) {
     CompatState* cs = compat(ctx);
     if (cs->attribStack.empty()) return ctx->setError(GL_STACK_UNDERFLOW);
     ListPause pause(ctx);
-    auto [mask, bytes] = cs->attribStack.back();
+    SavedAttribs s = std::move(cs->attribStack.back());
     cs->attribStack.pop_back();
-    AttribSnapshot s;
-    memcpy(&s, bytes.data(), sizeof s);
-    if (mask & (GL_COLOR_BUFFER_BIT | GL_ENABLE_BIT)) {
-        memcpy(ctx->blend, s.blend, sizeof s.blend);
-        memcpy(ctx->blendColor, s.blendColor, 16);
-        ctx->dither = s.dither;
-        cs->alphaTest = s.alphaTest;
-        cs->alphaFunc = s.alphaFunc;
-        cs->alphaRef = s.alphaRef;
+    const uint8_t* p = s.plain.data();
+    forEachAttrib(ctx, cs, s.mask, [&](auto&... field) { ((memcpy((void*)&field, p, sizeof field), p += sizeof field), ...); });
+    if ((s.mask & (GL_ENABLE_BIT | GL_COLOR_BUFFER_BIT)) && s.framebufferSRGB != ctx->framebufferSRGB)
+        (s.framebufferSRGB ? glEnable : glDisable)(GL_FRAMEBUFFER_SRGB);
+    if (s.drawFb && s.drawFb == ctx->drawFb && memcmp(s.drawBuffers, s.drawFb->drawBuffers, sizeof s.drawBuffers)) {
+        if (s.drawFb->isDefault) glDrawBuffer(s.drawBuffers[0]);
+        else glDrawBuffers(kMaxDrawBuffers, s.drawBuffers);
     }
-    if (mask & GL_COLOR_BUFFER_BIT) memcpy(ctx->clearColor, s.clearColor, 16);
-    if (mask & (GL_DEPTH_BUFFER_BIT | GL_ENABLE_BIT)) {
-        ctx->depthTest = s.depthTest;
-        ctx->depthWrite = (mask & GL_DEPTH_BUFFER_BIT) ? s.depthWrite : ctx->depthWrite;
-        if (mask & GL_DEPTH_BUFFER_BIT) {
-            ctx->depthFunc = s.depthFunc;
-            ctx->clearDepth = s.clearDepth;
+    if (s.readFb && s.readFb == ctx->readFb && s.readBuffer != s.readFb->readBuffer) glReadBuffer(s.readBuffer);
+    if (s.mask & GL_TEXTURE_BIT) {
+        for (auto& unit : ctx->textures)
+            for (int t = 0; t < kNumTexTargets; t++)
+                if (unit[t] != ctx->defaultTextures[t]) unit[t] = ctx->defaultTextures[t];
+        std::lock_guard<std::recursive_mutex> g(ctx->share->mutex);
+        for (auto& x : s.textures) {
+            if (x.unit >= 0) {
+                if (ctx->share->textures.get(x.tex->name) != x.tex.get()) continue;  // deleted since
+                ctx->textures[x.unit][x.target] = x.tex;
+            }
+            x.tex->sampler = x.sampler;
+            x.tex->depthMode = x.depthMode;
         }
     }
-    if (mask & (GL_STENCIL_BUFFER_BIT | GL_ENABLE_BIT)) {
-        ctx->stencilTest = s.stencilTest;
-        if (mask & GL_STENCIL_BUFFER_BIT) memcpy(ctx->stencil, s.stencil, sizeof s.stencil);
-    }
-    if (mask & (GL_POLYGON_BIT | GL_ENABLE_BIT)) {
-        ctx->cullFace = s.cullFace;
-        ctx->polygonOffsetFill = s.polygonOffsetFill;
-        if (mask & GL_POLYGON_BIT) {
-            ctx->cullMode = s.cullMode;
-            ctx->frontFace = s.frontFace;
-            ctx->polygonMode = s.polygonMode;
-            ctx->polygonOffsetFactor = s.polygonOffset[0];
-            ctx->polygonOffsetUnits = s.polygonOffset[1];
-        }
-    }
-    if (mask & GL_VIEWPORT_BIT) {
-        for (int i = 0; i < kMaxViewports; i++) {
-            memcpy(ctx->viewport[i], s.viewport, 16);
-            ctx->depthRange[i][0] = s.depthRange[0];
-            ctx->depthRange[i][1] = s.depthRange[1];
-        }
-    }
-    if (mask & (GL_SCISSOR_BIT | GL_ENABLE_BIT)) {
-        ctx->scissorEnabled = s.scissorEnabled;
-        if (mask & GL_SCISSOR_BIT)
-            for (int i = 0; i < kMaxViewports; i++) memcpy(ctx->scissor[i], s.scissorBox, 16);
-    }
-    if (mask & GL_LINE_BIT) ctx->lineWidth = s.lineWidth;
-    if (mask & GL_POINT_BIT) ctx->pointSize = s.pointSize;
-    if (mask & (GL_LIGHTING_BIT | GL_ENABLE_BIT)) {
-        cs->lighting = s.lighting;
-        cs->colorMaterial = s.colorMaterial;
-        for (int i = 0; i < 8; i++) cs->lights[i].enabled = s.lightsEnabled[i];
-        if (mask & GL_LIGHTING_BIT) cs->shadeModel = s.shadeModel;
-    }
-    if (mask & (GL_FOG_BIT | GL_ENABLE_BIT)) {
-        cs->fog = s.fog;
-        if (mask & GL_FOG_BIT) {
-            cs->fogMode = s.fogMode;
-            cs->fogDensity = s.fogDensity;
-            cs->fogStart = s.fogStart;
-            cs->fogEnd = s.fogEnd;
-            memcpy(cs->fogColor, s.fogColor, 16);
-        }
-    }
-    if (mask & GL_TRANSFORM_BIT) cs->normalize = s.normalize;
-    if (mask & GL_CURRENT_BIT) memcpy(cs->current[CA_COLOR], s.color, 16);
-    if (mask & (GL_TEXTURE_BIT | GL_ENABLE_BIT)) memcpy(cs->texEnabled, s.texEnabled, sizeof s.texEnabled);
-    if (mask & GL_TEXTURE_BIT) ctx->activeTexture = s.activeTexture;
 }
 
-API void APIENTRY glPushClientAttrib(GLbitfield mask) {}
-API void APIENTRY glPopClientAttrib(void) {}
+API void APIENTRY glPushClientAttrib(GLbitfield mask) {
+    MGL_CTX();
+    CompatState* cs = compat(ctx);
+    if (cs->clientStack.size() >= 16) return ctx->setError(GL_STACK_OVERFLOW);
+    SavedClientState& s = cs->clientStack.emplace_back();
+    s.mask = mask;
+    if (mask & GL_CLIENT_PIXEL_STORE_BIT) {
+        s.pack = ctx->pack;
+        s.unpack = ctx->unpack;
+        s.packBuffer = ctx->pixelPackBuffer;
+        s.unpackBuffer = ctx->pixelUnpackBuffer;
+    }
+    if (mask & GL_CLIENT_VERTEX_ARRAY_BIT) {
+        const VertexArray* vao = ctx->vao.get();
+        s.arrayBuffer = ctx->arrayBuffer;
+        s.elementBuffer = vao->elementBuffer;
+        s.clientActiveTexture = cs->clientActiveTexture;
+        s.vao = ctx->vao;
+        s.attribs.assign(vao->attribs, vao->attribs + kMaxVertexAttribs);
+        s.bindings.assign(vao->bindings, vao->bindings + kMaxVertexBindings);
+        const ClientArray* a = clientArrays(ctx);
+        s.arrays.assign(a, a + CA_COUNT);
+        s.primitiveRestart = ctx->primitiveRestart;
+        s.primitiveRestartFixed = ctx->primitiveRestartFixed;
+        s.primitiveRestartIndex = ctx->primitiveRestartIndex;
+    }
+}
+
+API void APIENTRY glPopClientAttrib(void) {
+    MGL_CTX();
+    CompatState* cs = compat(ctx);
+    if (cs->clientStack.empty()) return ctx->setError(GL_STACK_UNDERFLOW);
+    SavedClientState s = std::move(cs->clientStack.back());
+    cs->clientStack.pop_back();
+    if (s.mask & GL_CLIENT_PIXEL_STORE_BIT) {
+        ctx->pack = s.pack;
+        ctx->unpack = s.unpack;
+        ctx->pixelPackBuffer = s.packBuffer;
+        ctx->pixelUnpackBuffer = s.unpackBuffer;
+    }
+    // A vertex array object deleted since stays unbound, and its state with it.
+    if ((s.mask & GL_CLIENT_VERTEX_ARRAY_BIT) && (s.vao == ctx->defaultVao || ctx->vaos.get(s.vao->name) == s.vao.get())) {
+        ctx->vao = s.vao;
+        ctx->arrayBuffer = s.arrayBuffer;
+        s.vao->elementBuffer = s.elementBuffer;
+        cs->clientActiveTexture = s.clientActiveTexture;
+        std::move(s.attribs.begin(), s.attribs.end(), s.vao->attribs);
+        std::move(s.bindings.begin(), s.bindings.end(), s.vao->bindings);
+        std::move(s.arrays.begin(), s.arrays.end(), clientArrays(ctx));
+        ctx->primitiveRestart = s.primitiveRestart;
+        ctx->primitiveRestartFixed = s.primitiveRestartFixed;
+        ctx->primitiveRestartIndex = s.primitiveRestartIndex;
+    }
+}
 
 // ---------------------------------------------------------------------------
 // fixed-function program generation
