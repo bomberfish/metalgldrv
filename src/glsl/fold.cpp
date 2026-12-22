@@ -111,10 +111,8 @@ CV foldBinary(Op op, const Type& res, const Expr* a, const Expr* b) {
         for (size_t i = 0; i < a->cv->c.size(); i++) {
             const Scalar& x = a->cv->c[i];
             const Scalar& y = b->cv->c[i];
-            if (std::memcmp(&x, &y, sizeof(double)) != 0 || x.b != y.b) {
-                if (ba == BT::Float || ba == BT::Double) { if (x.f != y.f) eq = false; }
-                else eq = false;
-            }
+            if (ba == BT::Float || ba == BT::Double) eq &= x.f == y.f;  // -0 == 0, NaN != NaN
+            else eq &= std::memcmp(&x, &y, sizeof(double)) == 0 && x.b == y.b;
         }
         out->c.push_back(fromB(op == Op::Eq ? eq : !eq));
         return out;
@@ -124,8 +122,17 @@ CV foldBinary(Op op, const Type& res, const Expr* a, const Expr* b) {
         out->c.push_back(fromB(op == Op::LogAnd ? (x && y) : op == Op::LogOr ? (x || y) : (x != y)));
         return out;
     }
-    // linear algebra multiply: skip folding (rare in constant expressions)
-    if (op == Op::Mul && (ta.isMatrix() || tb.isMatrix()) && !(ta.isScalar() || tb.isScalar())) return nullptr;
+    if (op == Op::Mul && (ta.isMatrix() || tb.isMatrix()) && !(ta.isScalar() || tb.isScalar())) {
+        // a vector is a row on the left, a column on the right
+        const int rows = ta.isMatrix() ? ta.vec : 1, inner = ta.isMatrix() ? ta.cols : ta.vec, cols = tb.isMatrix() ? tb.cols : 1;
+        for (int c = 0; c < cols; c++)
+            for (int r = 0; r < rows; r++) {
+                double sum = 0;
+                for (int k = 0; k < inner; k++) sum += cvF(a->cv->c[k * rows + r], ba) * cvF(b->cv->c[c * inner + k], tb.base);
+                out->c.push_back(fromF(res.base, sum));
+            }
+        return out;
+    }
     int na = (int)a->cv->c.size(), nb = (int)b->cv->c.size();
     int n = std::max(na, nb);
     if (op == Op::Shl || op == Op::Shr) n = na;
@@ -156,8 +163,8 @@ CV foldBinary(Op op, const Type& res, const Expr* a, const Expr* b) {
                 case Op::Add: R = (int32_t)((uint32_t)X + (uint32_t)Y); break;
                 case Op::Sub: R = (int32_t)((uint32_t)X - (uint32_t)Y); break;
                 case Op::Mul: R = (int32_t)((uint32_t)X * (uint32_t)Y); break;
-                case Op::Div: R = Y ? X / Y : 0; break;
-                case Op::Mod: R = Y ? X % Y : 0; break;
+                case Op::Div: R = Y ? (int32_t)((int64_t)X / Y) : 0; break;  // INT_MIN / -1 traps on x86
+                case Op::Mod: R = Y ? (int32_t)((int64_t)X % Y) : 0; break;
                 case Op::Shl: R = (int32_t)((uint32_t)X << (cvU(y, bb) & 31)); break;
                 case Op::Shr: R = X >> (cvU(y, bb) & 31); break;
                 case Op::BitAnd: R = X & Y; break;
@@ -339,6 +346,13 @@ CV foldBuiltin(const std::string& name, const Type& ret, const std::vector<Expr*
         {"tan", [](double x) { return std::tan(x); }},
         {"asin", [](double x) { return std::asin(x); }},
         {"acos", [](double x) { return std::acos(x); }},
+        {"sinh", [](double x) { return std::sinh(x); }},
+        {"cosh", [](double x) { return std::cosh(x); }},
+        {"tanh", [](double x) { return std::tanh(x); }},
+        {"asinh", [](double x) { return std::asinh(x); }},
+        {"acosh", [](double x) { return std::acosh(x); }},
+        {"atanh", [](double x) { return std::atanh(x); }},
+        {"atan", [](double x) { return std::atan(x); }},
         {"exp", [](double x) { return std::exp(x); }},
         {"log", [](double x) { return std::log(x); }},
         {"exp2", [](double x) { return std::exp2(x); }},
@@ -372,7 +386,7 @@ CV foldBuiltin(const std::string& name, const Type& ret, const std::vector<Expr*
         for (auto& s : args[0]->cv->c) {
             if (b == BT::Int) {
                 int32_t v = (int32_t)s.i;
-                out->c.push_back(fromI(name == "abs" ? (v < 0 ? -v : v) : (v > 0) - (v < 0)));
+                out->c.push_back(fromI(name == "abs" ? (v < 0 ? -(int64_t)v : v) : (v > 0) - (v < 0)));
             } else {
                 out->c.push_back(fromF(rb, name == "abs" ? std::fabs(s.f) : (double)((s.f > 0) - (s.f < 0))));
             }
@@ -432,6 +446,120 @@ CV foldBuiltin(const std::string& name, const Type& ret, const std::vector<Expr*
         auto& y = args[name == "dot" ? 1 : 0]->cv->c;
         for (size_t i = 0; i < x.size(); i++) s += x[i].f * y[i].f;
         out->c.push_back(fromF(rb, name == "length" ? std::sqrt(s) : s));
+        return out;
+    }
+    // boolean vectors
+    if (name == "any" || name == "all") {
+        bool any = false, all = true;
+        for (auto& s : args[0]->cv->c) any |= s.b, all &= s.b;
+        out->c.push_back(fromB(name == "any" ? any : all));
+        return out;
+    }
+    if (name == "not") return foldUnary(Op::Not, ret, args[0]);
+    static const std::pair<const char*, Op> compare[] = {{"lessThan", Op::Lt}, {"lessThanEqual", Op::Le}, {"greaterThan", Op::Gt},
+                                                         {"greaterThanEqual", Op::Ge}, {"equal", Op::Eq}, {"notEqual", Op::Ne}};
+    for (auto& [cn, op] : compare) {
+        if (name != cn) continue;
+        const BT b0 = args[0]->type.base, b1 = args[1]->type.base;
+        for (int i = 0; i < n; i++) {
+            const Scalar &x = comp(0, i), &y = comp(1, i);
+            if (b0 == BT::Bool) { out->c.push_back(fromB((x.b == y.b) == (op == Op::Eq))); continue; }
+            const double X = cvF(x, b0), Y = cvF(y, b1);  // holds every int and uint
+            out->c.push_back(fromB(op == Op::Lt ? X < Y : op == Op::Le ? X <= Y : op == Op::Gt ? X > Y : op == Op::Ge ? X >= Y : op == Op::Eq ? X == Y : X != Y));
+        }
+        return out;
+    }
+    if (name == "isnan" || name == "isinf") {
+        for (auto& s : args[0]->cv->c) out->c.push_back(fromB(name == "isnan" ? std::isnan(s.f) : std::isinf(s.f)));
+        return out;
+    }
+    // geometry and matrices
+    auto V = [&](int ai, int i) { return cvF(comp(ai, i), args[ai]->type.base); };
+    auto dot = [&](int ai, int bi) {
+        double s = 0;
+        for (size_t i = 0; i < args[ai]->cv->c.size(); i++) s += V(ai, (int)i) * V(bi, (int)i);
+        return s;
+    };
+    if (name == "distance") {
+        double s = 0;
+        for (size_t i = 0; i < args[0]->cv->c.size(); i++) s += (V(0, (int)i) - V(1, (int)i)) * (V(0, (int)i) - V(1, (int)i));
+        out->c.push_back(fromF(rb, std::sqrt(s)));
+        return out;
+    }
+    if (name == "cross") {
+        for (int i = 0; i < 3; i++) {
+            const int j = (i + 1) % 3, k = (i + 2) % 3;
+            out->c.push_back(fromF(rb, V(0, j) * V(1, k) - V(0, k) * V(1, j)));
+        }
+        return out;
+    }
+    if (name == "faceforward") {
+        const double sign = dot(2, 1) < 0 ? 1 : -1;
+        for (int i = 0; i < n; i++) out->c.push_back(fromF(rb, sign * V(0, i)));
+        return out;
+    }
+    if (name == "reflect") {
+        const double d = 2 * dot(1, 0);
+        for (int i = 0; i < n; i++) out->c.push_back(fromF(rb, V(0, i) - d * V(1, i)));
+        return out;
+    }
+    if (name == "refract") {
+        const double eta = V(2, 0), d = dot(1, 0), k = 1 - eta * eta * (1 - d * d);
+        for (int i = 0; i < n; i++) out->c.push_back(fromF(rb, k < 0 ? 0 : eta * V(0, i) - (eta * d + std::sqrt(k)) * V(1, i)));
+        return out;
+    }
+    if (name == "fma") {
+        for (int i = 0; i < n; i++) out->c.push_back(fromF(rb, V(0, i) * V(1, i) + V(2, i)));
+        return out;
+    }
+    if (name == "matrixCompMult") {
+        for (int i = 0; i < n; i++) out->c.push_back(fromF(rb, V(0, i) * V(1, i)));
+        return out;
+    }
+    if (name == "outerProduct" || name == "transpose") {
+        for (int c = 0; c < ret.cols; c++)
+            for (int r = 0; r < ret.vec; r++) out->c.push_back(fromF(rb, name == "transpose" ? V(0, r * ret.cols + c) : V(0, r) * V(1, c)));
+        return out;
+    }
+    if (name == "determinant" || name == "inverse") {
+        // Gauss-Jordan elimination with row pivoting
+        const int m = args[0]->type.vec;
+        double a[4][8] = {}, det = 1;
+        for (int r = 0; r < m; r++) {
+            for (int c = 0; c < m; c++) a[r][c] = V(0, c * m + r);
+            a[r][m + r] = 1;
+        }
+        for (int c = 0; c < m; c++) {
+            int piv = c;
+            for (int r = c + 1; r < m; r++) if (std::fabs(a[r][c]) > std::fabs(a[piv][c])) piv = r;
+            if (piv != c) { std::swap(a[piv], a[c]); det = -det; }
+            const double d = a[c][c];
+            det *= d;
+            if (d == 0) break;
+            for (double& x : a[c]) x /= d;
+            for (int r = 0; r < m; r++) {
+                if (r == c) continue;
+                const double f = a[r][c];
+                for (int k = 0; k < 2 * m; k++) a[r][k] -= f * a[c][k];
+            }
+        }
+        if (name == "determinant") { out->c.push_back(fromF(rb, det)); return out; }
+        if (det == 0) return nullptr;  // undefined: leave it to the GPU
+        for (int c = 0; c < m; c++) for (int r = 0; r < m; r++) out->c.push_back(fromF(rb, a[r][m + c]));
+        return out;
+    }
+    // integers
+    if ((name == "bitCount" || name == "findLSB" || name == "findMSB" || name == "bitfieldReverse") && args.size() == 1) {
+        const bool sg = args[0]->type.base == BT::Int;
+        for (auto& s : args[0]->cv->c) {
+            uint32_t v = (uint32_t)s.u;
+            if (name == "bitCount") out->c.push_back(fromI(__builtin_popcount(v)));
+            else if (name == "findLSB") out->c.push_back(fromI(v ? __builtin_ctz(v) : -1));
+            else if (name == "findMSB") {
+                if (sg && (int32_t)v < 0) v = ~v;
+                out->c.push_back(fromI(v ? 31 - __builtin_clz(v) : -1));
+            } else out->c.push_back(sg ? fromI((int32_t)__builtin_bitreverse32(v)) : fromU(__builtin_bitreverse32(v)));
+        }
         return out;
     }
     if (name == "normalize") {

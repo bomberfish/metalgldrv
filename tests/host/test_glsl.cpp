@@ -279,3 +279,32 @@ void main() { r = 1; gb = vec2(0, 1); a = 0.5; })"}});
                                                                         "float b; void main() { a = vec2(1); b = 1; }"}}), 0);
     CHECK_GL();
 }
+
+// Builtin functions of constants are constant expressions, usable as array sizes.
+TEST(glsl_constant_builtins) {
+    const char* exprs[][2] = {
+        {"int(determinant(mat3(2, 0, 0, 0, 3, 0, 1, 1, 4)))", "24"},
+        {"int((mat2(1, 2, 3, 4) * vec2(5, 6)).y)", "34"},
+        {"int((vec2(5, 6) * mat2(1, 2, 3, 4)).y)", "39"},
+        {"int((mat2(1, 2, 3, 4) * mat2(5, 6, 7, 8))[1][0])", "31"},
+        {"int(transpose(mat3x2(1, 2, 3, 4, 5, 6))[1][2])", "6"},
+        {"int(outerProduct(vec2(1, 2), vec3(3, 4, 5))[2][1])", "10"},
+        {"int(round(4.0 * inverse(mat2(2, 0, 0, 4))[1][1]))", "1"},
+        {"int(cross(vec3(1, 2, 3), vec3(3, 4, 6)).y)", "3"},
+        {"int(distance(vec2(1), vec2(4, 5)))", "5"},
+        {"int(reflect(vec2(1, -3), vec2(0, 1)).y)", "3"},
+        {"int(faceforward(vec2(3), vec2(1), vec2(-1)).x)", "3"},
+        {"(all(lessThan(ivec2(1, 2), ivec2(2, 3))) && any(notEqual(uvec2(1), uvec2(1, 2))) && !any(not(bvec2(true))) ? 7 : 1)", "7"},
+        {"bitCount(0xff0u)", "8"},
+        {"findMSB(-256)", "7"},
+        {"findLSB(16)", "4"},
+        {"int(fma(2.0, 3.0, 4.0))", "10"},
+        {"int(cosh(0.0) + atan(0.0) + 1.0)", "2"},
+    };
+    for (auto& [e, want] : exprs) {
+        auto r = run("const int n = " + std::string(e) + ";\nint a[n];\n",
+                     "    a[0] = 1;\n    r[0] = float(a.length());\n    r[1] = float(a[0]);");
+        if (r[0] != (float)atoi(want)) fprintf(stderr, "%s = %g, expected %s\n", e, r[0], want);
+        CHECK(r[0] == (float)atoi(want));
+    }
+}
