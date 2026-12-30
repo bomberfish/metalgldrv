@@ -48,11 +48,23 @@ public final class Harness {
             System.out.println("prop " + k + "=" + System.getProperty(k));
         // What the Iris mixin would report instead of MC_OS_MAC (null: no spoof).
         System.out.println("shaderos=" + Class.forName("ca.bomberfish.metalgldrv.fabric.ShaderOs").getMethod("define").invoke(null));
+        // What the PreferredGraphicsApi mixin would return for DEFAULT on MC 26.4+ ([Vulkan, OpenGL]).
+        Object[] backends = new Object[] {new FakeBackend("Vulkan"), new FakeBackend("OpenGL")};
+        Class.forName("ca.bomberfish.metalgldrv.fabric.GraphicsBackend")
+            .getMethod("reorderDefault", Object[].class)
+            .invoke(null, (Object) backends);
+        System.out.println("backends=" + ((FakeBackend) backends[0]).getName() + "," + ((FakeBackend) backends[1]).getName());
         String probe = System.getProperty("test.envProbe");
         if (probe != null) {
             System.load(probe);
             for (String var : System.getProperty("test.env", "").split(","))
                 if (!var.isEmpty()) System.out.println("env " + var + "=" + getenv0(var));
         }
+    }
+
+    public static final class FakeBackend {
+        private final String name;
+        FakeBackend(String name) { this.name = name; }
+        public String getName() { return name; }
     }
 }

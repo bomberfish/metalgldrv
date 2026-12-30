@@ -508,7 +508,7 @@ bool isFalse(const std::string& v) {
 
 // Settings of the Java side (and our reports), not environment variables.
 bool isReservedProperty(const std::string& name) {
-    for (const char* r : {"enabled", "force", "version", "activation", "library"})
+    for (const char* r : {"enabled", "force", "version", "activation", "library", "spoof_shader_os", "prefer_opengl"})
         if (strcasecmp(name.c_str(), r) == 0) return true;
     return false;
 }

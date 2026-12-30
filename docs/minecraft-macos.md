@@ -13,8 +13,10 @@ entrypoint. The driver's `JNI_OnLoad` then activates the same replacement as rou
 below. Settings go in `config/metalgldrv.properties`; `enabled=false` there, or
 `-Dmetalgldrv.enabled=false`, turns it off.
 
-The mod covers Minecraft 1.20.2 through 26.3 (LWJGL 3.3.2 to 3.4.3). That includes
-26.3, which opens its window with SDL 3 instead of GLFW. It doesn't cover LWJGL 2
+The mod covers Minecraft 1.20.2 through 26.4.1 (LWJGL 3.3.2 to 3.4.3-mojang). That includes
+26.3+ (which opens its window with SDL 3 instead of GLFW) and 26.4/26.4.1 (where *Graphics API:
+Default* tries Vulkan/MoltenVK first; the mod puts OpenGL first for `Default` while respecting
+explicit *Prefer Vulkan* / `--graphicsBackend vulkan`). It doesn't cover LWJGL 2
 (1.12 and older), NeoForge/Forge (their early loading window comes before mods), or
 Macs without a Metal 4 GPU, where the driver steps aside. VulkanMod, or leftover
 `-Dorg.lwjgl.*.libname` flags, make it stand down with a warning.
@@ -144,8 +146,11 @@ Minecraft 26.3 and later open the window with SDL 3 (LWJGL's `libSDL3.dylib`)
 instead of GLFW. SDL's Cocoa GL backend subclasses `NSOpenGLContext`, which the hooks
 cover. For vsync it points a `CVDisplayLink` at the context's display with
 `CVDisplayLinkSetCurrentCGDisplayFromOpenGLContext`, which the driver also redirects
-in SDL's image: it uses the display of the context's window. `tests/nsgl/sdl_test.mm`
-(`sdltest /path/to/libSDL3.dylib`) runs that path on a hidden window.
+in SDL's image: it uses the display of the context's window. From 26.4 on, `GlBackend`
+calls `SDL_GL_LoadLibrary(null)` (intercepted by the driver's `dlopen` hook), and the
+default graphics API is Vulkan/MoltenVK — with route B (without the Fabric mod), pass
+`--graphicsBackend opengl` or pick *Prefer OpenGL* in Video Settings. `tests/nsgl/sdl_test.mm`
+(`sdltest /path/to/libSDL3.dylib`) runs both SDL load paths on a hidden window.
 
 On a Mac without a Metal 4 GPU the agent logs `not activating (the app keeps Apple's
 OpenGL)` and does nothing.

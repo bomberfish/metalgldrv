@@ -33,7 +33,9 @@ echo "java: $("$JDK/bin/java" -version 2>&1 | head -1) ($(file -b "$JDK/bin/java
 
 # Harness + stand-in Fabric API, Java 17 bytecode like the mod.
 mkdir -p "$WORK/classes"
-"$JDK/bin/javac" --release 17 -d "$WORK/classes" -cp "$JAR" $(find "$HERE/api" -name '*.java') "$HERE/Harness.java"
+API_SOURCES=()
+while IFS= read -r f; do API_SOURCES+=("$f"); done < <(find "$HERE/api" -name '*.java')
+"$JDK/bin/javac" --release 17 -d "$WORK/classes" -cp "$JAR" "${API_SOURCES[@]}" "$HERE/Harness.java"
 clang -arch arm64 -arch x86_64 -shared -o "$WORK/libenvprobe.dylib" -I"$JDK/include" -I"$JDK/include/darwin" "$HERE/envprobe.c"
 CP="$WORK/classes:$JAR"
 # Stand-ins for LWJGL 2 (org.lwjgl.Sys) and LWJGL 3 (org.lwjgl.system.Library in a jar
@@ -260,6 +262,27 @@ CONFIG_TEXT=""
 run "not macOS" -- -Dos.name=Linux
 expect "not macOS \(Linux\), nothing to do"
 expect "prop metalgldrv.activation=null$"
+expect "backends=Vulkan,OpenGL$"
+done_case
+
+# 18/19. MC 26.4+ PreferredGraphicsApi.DEFAULT prefers OpenGL when active unless prefer_opengl=false.
+CONFIG_TEXT=""
+run "26.4+ default prefers OpenGL" --
+expect "prop metalgldrv.activation=jni$"
+expect "using OpenGL \(metalgldrv\) for Default graphics API instead of Vulkan"
+expect "backends=OpenGL,Vulkan$"
+done_case
+CONFIG_TEXT="prefer_opengl=false"
+run "26.4+ prefer_opengl=false in config" --
+expect "prop metalgldrv.activation=jni$"
+expect "backends=Vulkan,OpenGL$"
+reject "using OpenGL \(metalgldrv\) for Default graphics API"
+done_case
+CONFIG_TEXT="prefer_opengl=true"
+run "26.4+ -Dmetalgldrv.prefer_opengl=false overrides config" -- -Dmetalgldrv.prefer_opengl=false -Dtest.env=METALGLDRV_PREFER_OPENGL
+expect "prop metalgldrv.activation=jni$"
+expect "backends=Vulkan,OpenGL$"
+expect "env METALGLDRV_PREFER_OPENGL=null$"
 done_case
 
 echo

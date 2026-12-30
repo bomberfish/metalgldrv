@@ -67,7 +67,14 @@ final class ClothConfigScreen {
         Object general = call(builder, "getOrCreateCategory", text("General"));
         add(general, toggle(entries, "Use metalgldrv", !Bootstrap.isFalse(orDefault(cfg.get("enabled"), "true")), true,
                             v -> cfg.set("enabled", v ? "true" : "false"), true,
-                            "Off: Minecraft uses Apple's OpenGL 4.1."));
+                            "Off: Minecraft uses Apple's OpenGL 4.1 (or Vulkan on 26.4+)."));
+        add(general, toggle(entries, "Use OpenGL for Default API (26.4+)",
+                            !Bootstrap.isFalse(orDefault(cfg.get("prefer_opengl"), "true")), true,
+                            v -> cfg.set("prefer_opengl", v ? "true" : "false"), true,
+                            "Minecraft 26.4+ tries Vulkan (MoltenVK) before OpenGL when",
+                            "Video Settings > Graphics API is set to Default. On: use",
+                            "OpenGL (metalgldrv) instead. Pick Prefer Vulkan in Video",
+                            "Settings to use Vulkan while keeping this on."));
         add(general, selector(entries, "Accuracy / speed profile", PROFILES, currentProfile(cfg), "Default", true, v -> setProfile(cfg, v),
                               "Default: conformant and fast.",
                               "Strict / Super strict: extra accuracy that costs performance.",

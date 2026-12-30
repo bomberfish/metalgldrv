@@ -102,7 +102,7 @@ install(EXPORT metalgldrvTargets NAMESPACE metalgldrv:: DESTINATION ${CMAKE_INST
 configure_package_config_file(cmake/metalgldrvConfig.cmake.in ${CMAKE_BINARY_DIR}/metalgldrvConfig.cmake
   INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/metalgldrv)
 install(FILES ${CMAKE_BINARY_DIR}/metalgldrvConfig.cmake DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/metalgldrv)
-set(MGL_PC_VERSION 0.1.0)
+set(MGL_PC_VERSION 0.1.2)
 configure_file(cmake/metalgldrv.pc.in ${CMAKE_BINARY_DIR}/metalgldrv.pc @ONLY)
 install(FILES ${CMAKE_BINARY_DIR}/metalgldrv.pc DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
 

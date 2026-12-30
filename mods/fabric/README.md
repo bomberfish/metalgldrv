@@ -32,11 +32,15 @@ jar is Java 17 bytecode.
   | 1.21.5, 1.21.11 | 3.3.3 | GLFW (NSGL) |
   | 26.2 | 3.4.1 | GLFW 3.4 (NSGL) |
   | 26.3 | 3.4.3 | SDL 3.4 (Cocoa GL). GLFW 3.5.1 is still bundled |
+  | 26.4, 26.4.1 | 3.4.3-mojang | SDL 3.4 (Cocoa GL; `SDL_GL_LoadLibrary(null)` redirected by `dlopen` hook). Defaults to Vulkan (MoltenVK) unless overridden (see `prefer_opengl`) |
 
-  These LWJGL versions were checked against their sources, LWJGL 3.3.2 through 3.4.3.
+  These LWJGL versions were checked against their sources, LWJGL 3.3.2 through 3.4.3-mojang.
   The checks:
-  * `org.lwjgl.opengl.libname` is honoured on macOS: an absolute path is opened with
-    `dlopen`.
+  * On 1.20.2–26.3, `org.lwjgl.opengl.libname` is honoured on macOS: an absolute path is
+    opened with `dlopen`. On 26.4+, `GlBackend.loadLibrary()` calls `SDL_GL_LoadLibrary(null)`,
+    which opens `/System/Library/Frameworks/OpenGL.framework/Libraries/libGL.dylib`; the
+    driver's `dlopen` hook redirects that to `libmetalgldrv.dylib`, and LWJGL binds its
+    OpenGL function provider to `SDL_GL_GetProcAddress`.
   * GL functions are looked up in that library. LWJGL 3.4 tries its
     `eglGetProcAddress` first, which metalgldrv exports and which returns the same
     pointers.
@@ -83,8 +87,9 @@ The mod refuses to activate while any of the old settings are there (see
 ## Configuration: `config/metalgldrv.properties`
 
 ```properties
-enabled=true        # false: mod off, Minecraft uses Apple's OpenGL
+enabled=true        # false: mod off, Minecraft uses Apple's OpenGL (or Vulkan on 26.4+)
 force=false         # true: activate despite conflicts (see below)
+prefer_opengl=true  # 26.4+: try OpenGL (metalgldrv) before Vulkan for Default Graphics API
 #library=/path/to/libmetalgldrv.dylib   # load this build instead of the bundled one
 
 # Driver settings: any METALGLDRV_<NAME> variable of the driver
@@ -102,6 +107,20 @@ force=false         # true: activate despite conflicts (see below)
   is already set wins over both.
 * **`library=`** loads a local driver build, e.g. `build/libmetalgldrv.dylib`, which
   is handy while working on the driver.
+
+### Minecraft 26.4+ graphics API: `prefer_opengl`
+
+From Minecraft 26.4 on, Mojang's RenderPearl renderer bundles MoltenVK on macOS and makes
+*Video Settings > Graphics API = Default* (`PreferredGraphicsApi.DEFAULT`) try Vulkan before
+OpenGL. Without intervention, Minecraft launches on Vulkan/MoltenVK and never initializes
+OpenGL or metalgldrv.
+
+While metalgldrv is active and `prefer_opengl=true` (the default), a mixin on
+`PreferredGraphicsApi.getBackendsToTry()` moves `GlBackend` ahead of `VulkanBackend` for
+`DEFAULT`. Explicit selections — *Prefer Vulkan* in Video Settings or
+`--graphicsBackend vulkan` — are left alone, so you can switch back to Vulkan without removing
+the mod. Set `prefer_opengl=false` (or `-Dmetalgldrv.prefer_opengl=false`) to leave `DEFAULT`
+untouched as well.
 
 ### Shader packs: `spoof_shader_os`
 

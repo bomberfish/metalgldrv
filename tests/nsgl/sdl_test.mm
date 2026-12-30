@@ -5,11 +5,12 @@
 //
 // Like nsgltest it turns the hooks on (METALGLDRV_HOOK_NSOPENGL=1) before loading
 // libmetalgldrv, then does what Minecraft's GL backend does: SDL_GL_LoadLibrary of the
-// driver, a 3.3 core forward-compatible sRGB context on an SDL window (hidden, never
-// shown), the glGetError identity check between LWJGL's lookup (eglGetProcAddress in
-// LWJGL 3.4) and SDL_GL_GetProcAddress, and vsync'd swaps: SDL waits for its
-// CVDisplayLink, which it points at the context's display through
-// CVDisplayLinkSetCurrentCGDisplayFromOpenGLContext (redirected by the hooks).
+// driver (explicit path for 26.3, then NULL for 26.4+ where SDL opens OpenGL.framework's
+// libGL.dylib and hooked_dlopen redirects it to us), a 3.3 core forward-compatible sRGB
+// context on an SDL window (hidden, never shown), the glGetError identity check between
+// LWJGL's lookup (eglGetProcAddress in LWJGL 3.4) and SDL_GL_GetProcAddress, and vsync'd
+// swaps: SDL waits for its CVDisplayLink, which it points at the context's display
+// through CVDisplayLinkSetCurrentCGDisplayFromOpenGLContext (redirected by the hooks).
 #define GL_SILENCE_DEPRECATION 1
 #import <Foundation/Foundation.h>
 #include <OpenGL/gl3.h>
@@ -59,6 +60,7 @@ int main(int argc, char** argv) {
     SDLFN(void, SDL_Quit, void);
     SDLFN(const char*, SDL_GetError, void);
     SDLFN(bool, SDL_GL_LoadLibrary, const char*);
+    SDLFN(void, SDL_GL_UnloadLibrary, void);
     SDLFN(void*, SDL_GL_GetProcAddress, const char*);
     SDLFN(bool, SDL_GL_SetAttribute, int, int);
     SDLFN(void*, SDL_CreateWindow, const char*, int, int, uint64_t);
@@ -76,8 +78,18 @@ int main(int argc, char** argv) {
     }
     @autoreleasepool {
         CHECK(SDL_Init(SDL_INIT_VIDEO));
+        // Minecraft 26.3 path: explicit dylib path from org.lwjgl.opengl.libname.
         bool loaded = SDL_GL_LoadLibrary(MGL_DYLIB_PATH);
-        if (!loaded) printf("  SDL_GL_LoadLibrary: %s\n", SDL_GetError());
+        if (!loaded) printf("  SDL_GL_LoadLibrary(path): %s\n", SDL_GetError());
+        CHECK(loaded);
+        if (loaded) {
+            CHECK(SDL_GL_GetProcAddress("glGetError") == dlsym(drv, "glGetError"));
+            if (SDL_GL_UnloadLibrary) SDL_GL_UnloadLibrary();
+        }
+        // Minecraft 26.4+ path: NULL -> SDL dlopen()s OpenGL.framework/Libraries/libGL.dylib,
+        // which hooked_dlopen redirects to libmetalgldrv.
+        loaded = SDL_GL_LoadLibrary(nullptr);
+        if (!loaded) printf("  SDL_GL_LoadLibrary(NULL): %s\n", SDL_GetError());
         CHECK(loaded);
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);

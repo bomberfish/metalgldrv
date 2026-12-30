@@ -76,6 +76,7 @@ final class Bootstrap {
         if ("agent".equals(activation) || "jni".equals(activation)) {
             Log.info("metalgldrv is already active (" + activation + ", " + System.getProperty("metalgldrv.library") + "); not loading the bundled copy");
             ShaderOs.configure(setting(cfg, "spoof_shader_os"));
+            GraphicsBackend.configure(setting(cfg, "prefer_opengl"));
             return;
         }
 
@@ -129,6 +130,7 @@ final class Bootstrap {
             if ("jni".equals(activation)) {
                 Log.info("metalgldrv " + version + " active: " + lib + "; " + GL_LIBNAME + "=" + System.getProperty(GL_LIBNAME));
                 ShaderOs.configure(setting(cfg, "spoof_shader_os"));
+                GraphicsBackend.configure(setting(cfg, "prefer_opengl"));
             } else if (activation == null) {
                 Log.warn("loaded " + lib + " but it did not report back (no JNI_OnLoad? an older driver?); Minecraft may use Apple's OpenGL");
             } else {
@@ -165,6 +167,12 @@ final class Bootstrap {
         "# define changes; Minecraft and other mods still see macOS. -Dmetalgldrv.spoof_shader_os=...",
         "# overrides.",
         "spoof_shader_os=windows",
+        "#",
+        "# Minecraft 26.4+: Video Settings > Graphics API = Default tries Vulkan (MoltenVK on macOS)",
+        "# before OpenGL, so metalgldrv would never run. prefer_opengl=true (default) tries OpenGL",
+        "# first for Default while leaving Prefer Vulkan and --graphicsBackend vulkan alone.",
+        "# -Dmetalgldrv.prefer_opengl=false overrides.",
+        "prefer_opengl=true",
         "#",
         "# library=/path/to/libmetalgldrv.dylib loads that driver instead of the bundled one.",
         "#library=",
