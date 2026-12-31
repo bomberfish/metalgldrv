@@ -3549,6 +3549,7 @@ void Emitter::emitClassicVS(std::string& o) {
     fragInputsAvailable_ = ro.names;
     haveVsOutputs_ = true;
     out_.entryPoints.push_back({"mgl_vs", Stage::Vertex, EntryPoint::Vertex});
+    out_.entryPoints.back().usesDrawID = si.bi.count(BuiltinVar::DrawID);
 }
 
 void Emitter::emitFS(std::string& o, bool meshInput) {

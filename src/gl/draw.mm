@@ -3660,8 +3660,6 @@ static bool programHasSideEffects(const glsl::Reflection& r) {
     return false;
 }
 
-// batch: all sub-draws of a multi-draw that tessBatchable() accepted (`d` is the first), drawn
-// in one emulation pass.
 // The variant of a program pipeline's fragment program `f`, for draws whose other stages use `vk`.
 static glsl::VariantKey fragmentVariantKey(Context* ctx, const glsl::VariantKey& vk, ProgramObj* f) {
     glsl::VariantKey k;
@@ -3679,6 +3677,7 @@ static glsl::VariantKey fragmentVariantKey(Context* ctx, const glsl::VariantKey&
     return k;
 }
 
+// batch: sub-draws sharing a tessellation emulation pass or classic indexed draw state.
 static void executeDrawImpl(Context* ctx, const DrawParams& d, const DrawParams* batch, int batchCount);
 static void executeDraw(Context* ctx, const DrawParams& d, const DrawParams* batch = nullptr, int batchCount = 0) {
     executeDrawImpl(ctx, d, batch, batchCount);
@@ -3818,6 +3817,30 @@ static bool tessBatchable(Context* ctx) {
     return envFlagCached("METALGLDRV_TESS_BATCH", true);
 }
 
+// Sodium draws many sections of the same region with one multi-draw. Keep separate Metal
+// draws (in particular, gl_PrimitiveID restarts), but bind the pipeline, arguments, uniforms
+// and vertex buffers just once. Fall back when a draw needs its own pass, CPU vertex copy,
+// index conversion, query accounting or image writeback.
+static bool classicBatchable(Context* ctx, GLenum mode, GLenum type, const GLsizei* counts, const void* const* offsets, int n) {
+    if (mode != GL_TRIANGLES || type == GL_UNSIGNED_BYTE || !ctx->program || !ctx->vao) return false;
+    auto& r = ctx->program->refl;
+    if (r.stageMask != ((1u << (int)glsl::Stage::Vertex) | (1u << (int)glsl::Stage::Fragment)) ||
+        r.vsMeshPassthrough || r.postDepthCoverage || r.writesPrimitiveShadingRate || programHasSideEffects(r)) return false;
+    if (ctx->primitiveRestart || ctx->primitiveRestartFixed || ctx->statsQueriesActive || mglQueryPrimitivesActive(ctx) ||
+        (ctx->xfb && ctx->xfb->active) || ctx->tessSeg.open || (ctx->drawFb && ctx->drawFb->tessHint)) return false;
+    Buffer* ib = ctx->vao->elementBuffer.get();
+    if (!ib || !ib->mtl) return false;
+    bool rotate = r.usesFlatShading && ctx->provokingVertex == GL_LAST_VERTEX_CONVENTION;
+    if (rotate && (!ib->cpu || (ib->mapped && (ib->mapAccess & GL_MAP_WRITE_BIT)))) return false;
+    size_t isz = indexSize(type), size = (size_t)ib->size;
+    for (int i = 0; i < n; i++) {
+        if (!counts[i]) continue;
+        size_t off = (size_t)offsets[i];
+        if (off > size || (size_t)counts[i] > (size - off) / isz || counts[i] % 3 || off % (rotate ? 3 * isz : isz)) return false;
+    }
+    return true;
+}
+
 // Emulated vertex processing (geometry and tessellation shaders, transform feedback) reads vertices from buffers. If any of
 // the vertex arrays the draws use is in client memory: a vertex array object with those copied into buffers.
 static Ref<VertexArray> clientArraysInBuffers(Context* ctx, const DrawParams* draws, int count) {
@@ -3897,6 +3920,16 @@ static void executeDrawImpl(Context* ctx, const DrawParams& d, const DrawParams*
     if (!ctx->coreProfile && !(prog && prog->composite)) prog = mglCompatPrepareDraw(ctx, prog, d.mode);
     if (!prog) return;
     if (!prog->program) return;  // last successfully linked executable
+    // Compatibility arrays are installed by mglCompatPrepareDraw. A client pointer can
+    // require a different vertex upload (and index range) for every sub-draw.
+    if (batch && !(prog->refl.stageMask & (1u << (int)glsl::Stage::TessEval))) {
+        for (const auto& a : ctx->vao->attribs) {
+            if (!a.enabled || !a.clientPointer) continue;
+            if (compatDraw.c) mglCompatFinishDraw(compatDraw.c);
+            for (int i = 0; i < batchCount; i++) executeDraw(ctx, batch[i]);
+            return;
+        }
+    }
     if (!mglCheckDrawConditional(ctx)) return;
     // What it samples, for tessellation segments that might run alongside it (tessNeedsMtl). Draws that end up in a
     // segment count too, which only costs an occasional wait.
@@ -4220,6 +4253,32 @@ static void executeDrawImpl(Context* ctx, const DrawParams& d, const DrawParams*
     if (fsrAddr) [(mixedFs ? ctx->renderArgTableFS : table) setAddress:fsrAddr atIndex:glsl::kBufFsr];
     mglQueryNotifyDraw(ctx, d.mode, d.indirect ? 0 : d.count, d.instances);
 
+    if (batch) {
+        // classicBatchable checked the offsets and the common triangle alignment. Metal
+        // supplies base_vertex and vertex_id even for manual fetch. Only gl_DrawID needs
+        // new system uniforms, with the original ordinal including skipped zero counts.
+        const bool drawID = var->entry(glsl::EntryPoint::Vertex)->usesDrawID;
+        const size_t isz = indexSize(d.indexType);
+        const uint64_t base = ctx->vao->elementBuffer->gpuAddress();
+        for (int i = 0; i < batchCount; i++) {
+            const DrawParams& sub = batch[i];
+            if (i) {
+                if (rotate) {
+                    if (!rotatedWholeBuffer(ctx, sub, ii)) return;
+                } else {
+                    ii.addr = base + (size_t)sub.indices;
+                    ii.count = sub.count;
+                    ii.length = isz * sub.count;
+                }
+                if (drawID) [table setAddress:buildSys(ctx, prog, sub.drawID, sub.baseVertex, 0, 0) atIndex:glsl::kBufSys];
+                MGL_STAT("draw");
+                if (g_profilePasses) ctx->passDraws_++;
+            }
+            [e drawIndexedPrimitives:ii.prim indexCount:ii.count indexType:ii.type indexBuffer:ii.addr indexBufferLength:ii.length
+                       instanceCount:1 baseVertex:sub.baseVertex baseInstance:0];
+        }
+        return;
+    }
     if (d.indirect) {
         uint64_t ind = d.indirect->gpuAddress() + d.indirectOffset;
         d.indirect->lastUse = ctx->serial();
@@ -4406,21 +4465,12 @@ API void APIENTRY glMultiDrawElementsBaseVertex(GLenum mode, const GLsizei* coun
         return;
     }
     if (!validateDraw(ctx, mode)) return;
-    if (drawcount > 1 && tessBatchable(ctx)) {
-        std::vector<DrawParams> ds(drawcount);
-        for (int i = 0; i < drawcount; i++) {
-            ds[i].mode = mode;
-            ds[i].count = count[i];
-            ds[i].indexed = true;
-            ds[i].indexType = type;
-            ds[i].indices = indices[i];
-            ds[i].baseVertex = basevertex ? basevertex[i] : 0;
-            ds[i].drawID = i;
-        }
-        executeDraw(ctx, ds[0], ds.data(), drawcount);
-        return;
-    }
+    bool classic = drawcount > 1 && classicBatchable(ctx, mode, type, count, indices, drawcount);
+    bool batch = classic || (drawcount > 1 && tessBatchable(ctx));
+    std::vector<DrawParams> ds;
+    if (batch) ds.reserve(drawcount);
     for (int i = 0; i < drawcount; i++) {
+        if (classic && !count[i]) continue;
         DrawParams d;
         d.mode = mode;
         d.count = count[i];
@@ -4429,8 +4479,10 @@ API void APIENTRY glMultiDrawElementsBaseVertex(GLenum mode, const GLsizei* coun
         d.indices = indices[i];
         d.baseVertex = basevertex ? basevertex[i] : 0;
         d.drawID = i;
-        executeDraw(ctx, d);
+        if (batch) ds.push_back(d);
+        else executeDraw(ctx, d);
     }
+    if (!ds.empty()) executeDraw(ctx, ds[0], ds.data(), (int)ds.size());
 }
 
 API void APIENTRY glMultiDrawElements(GLenum mode, const GLsizei* count, GLenum type, const void* const* indices, GLsizei drawcount) {

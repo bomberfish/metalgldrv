@@ -885,6 +885,48 @@ TEST(vertex_format_packed_bgra) {
     CHECK_GL();
 }
 
+// A region multi-draw has empty sections, base vertices, and offsets into a shared quad index buffer.
+// The flat value must come from the *last* vertex of each triangle, with the original draw ordinal.
+TEST(multidraw_indexed_sections) {
+    GLuint p = compileProgram(R"(#version 460
+        layout(location=0) in vec2 pos;
+        flat out ivec3 v;
+        void main() {
+            gl_Position = vec4(pos, 0, 1);
+            v = ivec3(gl_DrawID, gl_BaseVertex, gl_VertexID);
+        })", R"(#version 460
+        flat in ivec3 v;
+        out vec4 c;
+        void main() {
+            c = v == ivec3(1,0,2) ? vec4(1,0,0,1) :
+                v == ivec3(3,3,4) ? vec4(0,1,0,1) : vec4(0,0,1,1);
+        })");
+    glUseProgram(p);
+    const float xy[] = {-1,-1, 0,-1, -1,1,  0,-1, 1,-1, 0,1};
+    const uint32_t idx[] = {0, 1, 2,  2, 0, 1};
+    GLuint vao, b[2];
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(2, b);
+    glBindBuffer(GL_ARRAY_BUFFER, b[0]);
+    glBufferData(GL_ARRAY_BUFFER, sizeof xy, xy, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+    glEnableVertexAttribArray(0);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b[1]);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof idx, idx, GL_STATIC_DRAW);
+    const GLsizei counts[] = {0, 3, 0, 3};
+    const GLint bases[] = {0, 0, 0, 3};
+    const void* offsets[] = {nullptr, nullptr, nullptr, (void*)(3 * sizeof(uint32_t))};
+    glClear(GL_COLOR_BUFFER_BIT);
+    glMultiDrawElementsBaseVertex(GL_TRIANGLES, counts, GL_UNSIGNED_INT, offsets, 4, bases);
+    CHECK_PIXEL(5, 5, 255, 0, 0, 255);
+    CHECK_PIXEL(37, 5, 0, 255, 0, 255);
+    glDeleteBuffers(2, b);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(p);
+    CHECK_GL();
+}
+
 // Flat shading reorders indices (GL's provoking vertex is the last one) and caches the result: draws that differ
 // only in base vertex, in the kind of primitive restart or in the buffer object must not share an entry.
 TEST(flat_shading_index_cache_key) {

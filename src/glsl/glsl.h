@@ -459,6 +459,7 @@ struct EntryPoint {
     // the compatibility alpha test, coarse shading's discards, gl_FragDepth). With Reflection::fsOutputOnly, a pipeline
     // without color writes may leave it out.
     bool colorOnly = false;
+    bool usesDrawID = false;  // classic vertex function needs a different MGLSys per sub-draw
 };
 
 struct MSLOutput {
