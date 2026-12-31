@@ -2,7 +2,11 @@
 // include resolution) with the draw calls Minecraft 26 + Sodium + Iris issue, for reproducing driver problems with
 // real shaders. Run it under MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1.
 //
-//   packreplay PREFIX... [--frames N] [--regions N] [--uniform NAME=V]
+//   packreplay PREFIX... [--frames N] [--regions N] [--uniform NAME=V] [--quads N] [--stream-mib N] [--reloads N]
+//
+// --quads fixes the size of each nonempty terrain draw (1..250). Use small draws to isolate submission cost.
+// --stream-mib updates the used part of a larger index buffer each frame, as when rebuilding chunks.
+// --reloads measures recompiling and linking the same sources in fresh GL objects, without file I/O or draws.
 //
 // For each PREFIX, PREFIX.vert, PREFIX.frag and the optional PREFIX.tesc / .tese / .geom are linked; every active
 // attribute gets per-vertex data (float or integer as declared), the projection matrices (the compatibility matrix
@@ -53,7 +57,7 @@ GLuint compile(GLenum type, const std::string& src, const std::string& path) {
     if (!ok) {
         std::vector<char> log(1 << 16);
         glGetShaderInfoLog(s, (GLsizei)log.size(), nullptr, log.data());
-        fprintf(stderr, "%s: compile failed: %s\n", path.c_str(), log.data());
+        fprintf(stderr, "%s: stage 0x%x compile failed: %s\n", path.c_str(), type, log.data());
         exit(1);
     }
     return s;
@@ -62,32 +66,46 @@ GLuint compile(GLenum type, const std::string& src, const std::string& path) {
 struct Program {
     std::string prefix;
     GLuint prog = 0, vao = 0, fbo = 0;
-    bool tess = false;
     int probeAttachment = -1;
 };
 
-Program setup(const std::string& prefix, const std::vector<std::pair<std::string, float>>& floatUniforms) {
-    Program P;
-    P.prefix = prefix;
-    P.prog = glCreateProgram();
+using Sources = std::vector<std::pair<GLenum, std::string>>;
+
+Sources readStages(const std::string& prefix) {
+    Sources result;
     const struct { const char* ext; GLenum type; } stages[] = {{".vert", GL_VERTEX_SHADER}, {".tesc", GL_TESS_CONTROL_SHADER},
                                                                {".tese", GL_TESS_EVALUATION_SHADER}, {".geom", GL_GEOMETRY_SHADER},
                                                                {".frag", GL_FRAGMENT_SHADER}};
     for (auto& st : stages) {
         std::string src = readFile(prefix + st.ext);
-        if (src.empty()) continue;
-        if (st.type == GL_TESS_EVALUATION_SHADER) P.tess = true;
-        glAttachShader(P.prog, compile(st.type, src, prefix + st.ext));
+        if (!src.empty()) result.emplace_back(st.type, std::move(src));
     }
-    glLinkProgram(P.prog);
+    return result;
+}
+
+GLuint linkProgram(const std::string& prefix, const Sources& sources) {
+    GLuint prog = glCreateProgram();
+    for (auto& [type, src] : sources) {
+        GLuint s = compile(type, src, prefix);
+        glAttachShader(prog, s);
+        glDeleteShader(s);
+    }
+    glLinkProgram(prog);
     GLint ok = 0;
-    glGetProgramiv(P.prog, GL_LINK_STATUS, &ok);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
     if (!ok) {
         std::vector<char> log(1 << 16);
-        glGetProgramInfoLog(P.prog, (GLsizei)log.size(), nullptr, log.data());
+        glGetProgramInfoLog(prog, (GLsizei)log.size(), nullptr, log.data());
         fprintf(stderr, "%s: link failed: %s\n", prefix.c_str(), log.data());
         exit(1);
     }
+    return prog;
+}
+
+Program setup(const std::string& prefix, const std::vector<std::pair<std::string, float>>& floatUniforms) {
+    Program P;
+    P.prefix = prefix;
+    P.prog = linkProgram(prefix, readStages(prefix));
     glUseProgram(P.prog);
     // uniforms
     const float ortho[16] = {2.0f / 64, 0, 0, 0, 0, 2.0f / 64, 0, 0, 0, 0, -2.0f / 64, 0, -1, -1, 0, 1};
@@ -207,12 +225,15 @@ Program setup(const std::string& prefix, const std::vector<std::pair<std::string
 
 int main(int argc, char** argv) {
     std::vector<std::string> prefixes;
-    int frames = 3, regions = 40;
+    int frames = 3, regions = 40, quads = 0, streamMiB = 0, reloads = 0;
     std::vector<std::pair<std::string, float>> floatUniforms;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "--frames" && i + 1 < argc) frames = atoi(argv[++i]);
         else if (a == "--regions" && i + 1 < argc) regions = atoi(argv[++i]);  // Sodium multi-draws per pass (~3000 triangles each)
+        else if (a == "--quads" && i + 1 < argc) quads = atoi(argv[++i]);
+        else if (a == "--stream-mib" && i + 1 < argc) streamMiB = atoi(argv[++i]);
+        else if (a == "--reloads" && i + 1 < argc) reloads = atoi(argv[++i]);
         else if (a == "--uniform" && i + 1 < argc) {
             std::string v = argv[++i];
             size_t eq = v.find('=');
@@ -225,8 +246,8 @@ int main(int argc, char** argv) {
             prefixes.push_back(a);
         }
     }
-    if (prefixes.empty()) {
-        fprintf(stderr, "usage: packreplay PREFIX... [--frames N] [--regions N] [--uniform NAME=V]\n");
+    if (prefixes.empty() || frames < 1 || regions < 0 || quads < 0 || quads > 250 || streamMiB < 0 || reloads < 0) {
+        fprintf(stderr, "usage: packreplay PREFIX... [--frames N] [--regions N] [--uniform NAME=V] [--quads N] [--stream-mib N] [--reloads N]\n");
         return 2;
     }
     setenv("METALGLDRV_IMPLICIT_PATCHES", "1", 1);
@@ -250,6 +271,17 @@ int main(int argc, char** argv) {
     glOrtho(0, 64, 0, 64, -64, 64);
     glMatrixMode(GL_MODELVIEW);
     glLoadIdentity();
+
+    if (reloads) {
+        std::vector<Sources> sources;
+        for (auto& p : prefixes) sources.push_back(readStages(p));
+        for (int r = 0; r <= reloads; r++) {
+            auto start = std::chrono::steady_clock::now();
+            for (size_t i = 0; i < prefixes.size(); i++) glDeleteProgram(linkProgram(prefixes[i], sources[i]));
+            double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+            printf("packreplay: %zu programs, %s %d: %.3f ms\n", sources.size(), r ? "reload" : "initial", r, ms);
+        }
+    }
 
     // shared resources: SSBOs, index buffers, indirect commands, shadow FBO
     std::vector<GLuint> ssbos(16);
@@ -302,7 +334,8 @@ int main(int argc, char** argv) {
         glBindVertexArray(P.vao);
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ib32);
     }
-    glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)(idx32.size() * 4), idx32.data(), GL_STATIC_DRAW);
+    if (streamMiB) glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)streamMiB << 20, nullptr, GL_DYNAMIC_DRAW);
+    else glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)(idx32.size() * 4), idx32.data(), GL_STATIC_DRAW);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ib16);
     glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)(idx16.size() * 2), idx16.data(), GL_STATIC_DRAW);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ib8);
@@ -317,7 +350,7 @@ int main(int argc, char** argv) {
             const void* offs[7];
             GLint bv[7];
             for (int s = 0; s < 7; s++) {
-                int q = (c * 7 + s) % 5 == 4 ? 0 : 50 + (c * 37 + s * 11) % 200;
+                int q = (c * 7 + s) % 5 == 4 ? 0 : quads ? quads : 50 + (c * 37 + s * 11) % 200;
                 counts[s] = q * 6;
                 offs[s] = (const void*)(uintptr_t)(((c + s) % 3) * 6 * 4);  // index offset: whole quads
                 bv[s] = ((c * 7 + s) * 4 * 3) % (kVerts - 4 * 260);
@@ -325,10 +358,11 @@ int main(int argc, char** argv) {
             glMultiDrawElementsBaseVertex(GL_TRIANGLES, counts, GL_UNSIGNED_INT, offs, 7, bv);
         }
     };
-    std::vector<double> frameMs;
+    std::vector<double> frameMs, submitMs;
     mglTestMaxGpuSeconds();
     for (int f = 0; f < frames; f++) {
         auto t0 = std::chrono::steady_clock::now();
+        if (streamMiB) glNamedBufferSubData(ib32, 0, (GLsizeiptr)(idx32.size() * 4), idx32.data());
         for (auto& P : progs) {
             glUseProgram(P.prog);
             glBindVertexArray(P.vao);
@@ -352,6 +386,7 @@ int main(int argc, char** argv) {
             glDrawArrays(GL_TRIANGLES, 300, 600);
             glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ib32);
         }
+        submitMs.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
         glFinish();
         frameMs.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
         if (GLenum e = glGetError()) fprintf(stderr, "frame %d: GL error 0x%x\n", f, e);
@@ -369,6 +404,8 @@ int main(int argc, char** argv) {
         printf("packreplay %s: %d frames done, %ld pixels shaded\n", P.prefix.c_str(), frames, shaded);
     }
     std::sort(frameMs.begin(), frameMs.end());
+    std::sort(submitMs.begin(), submitMs.end());
+    printf("packreplay: median submission before glFinish %.3f ms\n", submitMs[submitMs.size() / 2]);
     printf("packreplay: %d regions per pass, frame median %.1f ms (max %.1f), longest command buffer %.1f ms on the GPU\n", regions,
            frameMs[frameMs.size() / 2], frameMs.back(), mglTestMaxGpuSeconds() * 1000);
     eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
