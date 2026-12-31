@@ -927,6 +927,42 @@ TEST(multidraw_indexed_sections) {
     CHECK_GL();
 }
 
+// Cross a rotation page boundary at nonzero phase. The final partial page ends
+// at the end of the buffer. Change just one primitive with the first draw pending.
+TEST(flat_index_pages) {
+    GLuint p = compileProgram(R"(#version 330
+        flat out int id;
+        void main() {
+            id = gl_VertexID;
+            gl_Position = vec4(id % 3 == 1 ? 3 : -1, id % 3 == 2 ? 3 : -1, 0, 1);
+        })", R"(#version 330
+        flat in int id;
+        out vec4 c;
+        void main() { c = id == 5 ? vec4(1,0,0,1) : id == 4 ? vec4(0,1,0,1) : vec4(0,0,1,1); })");
+    glUseProgram(p);
+    GLuint vao, b;
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &b);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b);
+    const size_t first = 1 + 1023 * 3;
+    const uint16_t idx[] = {0, 1, 2, 3, 4, 5}, replacement[] = {5, 3, 4};
+    const size_t off = first * sizeof(uint16_t);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, off + sizeof idx, nullptr, GL_DYNAMIC_DRAW);
+    glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, off, sizeof idx, idx);
+    glViewport(0, 0, 32, 64);
+    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, (void*)off);
+    glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, off + 6, sizeof replacement, replacement);
+    glViewport(32, 0, 32, 64);
+    glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, (void*)(off + 6));
+    CHECK_PIXEL(5, 5, 255, 0, 0, 255);
+    CHECK_PIXEL(37, 5, 0, 255, 0, 255);
+    glDeleteBuffers(1, &b);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(p);
+    CHECK_GL();
+}
+
 // Flat shading reorders indices (GL's provoking vertex is the last one) and caches the result: draws that differ
 // only in base vertex, in the kind of primitive restart or in the buffer object must not share an entry.
 TEST(flat_shading_index_cache_key) {

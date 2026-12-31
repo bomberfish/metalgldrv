@@ -3251,12 +3251,11 @@ static bool segmentDraw(Context* ctx, ProgramObj* prog, ProgramVariant* var, Pro
     return true;
 }
 
-// Fast path for indexed triangle/line lists from a buffer: rotate the whole index buffer
-// once (per content version) and draw from the same offset in the rotated copy. This
-// serves every draw into a shared index buffer (Sodium) with one allocation. Buffers without a
-// CPU copy (sparse) would need a readback and a copy as large as the whole buffer (1 GB of
-// mostly uncommitted virtual range in the sparse buffer CTS): they rotate the drawn range only.
-static bool rotatedWholeBuffer(Context* ctx, const DrawParams& d, IndexInfo& out) {
+// Flat-shaded triangle/line lists (Sodium terrain): a small update to a large index
+// arena invalidates the derived indices. Rotate just the pages the draws actually use,
+// directly into the copy. Pages start on a primitive boundary relative to the draw's
+// phase, so a triangle is never split and overlapping draws can reuse the same work.
+static bool rotatedIndexBuffer(Context* ctx, const DrawParams& d, IndexInfo& out) {
     Buffer* ib = d.indexed && ctx->vao ? ctx->vao->elementBuffer.get() : nullptr;
     if (!ib || !ib->cpu || (d.mode != GL_TRIANGLES && d.mode != GL_LINES)) return false;
     if (d.indexType != GL_UNSIGNED_SHORT && d.indexType != GL_UNSIGNED_INT) return false;
@@ -3264,36 +3263,51 @@ static bool rotatedWholeBuffer(Context* ctx, const DrawParams& d, IndexInfo& out
     if (ib->mapped && (ib->mapAccess & GL_MAP_PERSISTENT_BIT) && (ib->mapAccess & GL_MAP_WRITE_BIT)) return false;
     size_t isz = indexSize(d.indexType);
     size_t off = (size_t)d.indices;
-    if (off % isz || off + (size_t)d.count * isz > (size_t)ib->size) return false;
+    size_t size = (size_t)ib->size;
+    if (off % isz || off > size || (size_t)d.count > (size - off) / isz) return false;
     uint32_t vpp = d.mode == GL_TRIANGLES ? 3 : 2;
     uint32_t phase = (uint32_t)((off / isz) % vpp);
     uint32_t layout = (uint32_t)isz | vpp << 8 | phase << 16;
+    constexpr size_t pagePrims = 1024;
+    const size_t prims = (size / isz - phase) / vpp;
     if (!ib->rotated || ib->rotatedVersion != ib->contentVersion || ib->rotatedGpuWrite != ib->lastGpuWrite ||
-        ib->rotatedLayout != layout || ib->rotated.length < (NSUInteger)ib->size) {
+        ib->rotatedLayout != layout) {
         if (ib->lastGpuWrite && !ctx->dev->isComplete(ib->lastGpuWrite)) ctx->waitForResource(ib->lastGpuWrite);
-        if (ib->rotated) ctx->dev->releaseAfter(ib->rotated, ib->rotatedLastUse);
-        ib->rotated = ctx->dev->newBuffer((size_t)ib->size);
+        // A previous version may still be in flight. Never overwrite its pages.
+        if (ib->rotated && (ib->rotated.length != size || !ctx->dev->isComplete(ib->rotatedLastUse))) {
+            ctx->dev->releaseAfter(ib->rotated, ib->rotatedLastUse);
+            ib->rotated = nil;
+        }
+        if (!ib->rotated) ib->rotated = ctx->dev->newBuffer(size);
         if (!ib->rotated) return false;
-        uint8_t* dst = (uint8_t*)bufferContents(ib->rotated);
-        memcpy(dst, ib->cpu, (size_t)ib->size);
-        size_t n = (size_t)ib->size / isz;
-        auto rot = [&](auto* v) {
-            for (size_t i = phase; i + vpp <= n; i += vpp) {
-                if (vpp == 3) {
-                    auto a = v[i], b = v[i + 1], c = v[i + 2];
-                    v[i] = c;  // rotation keeps the winding
-                    v[i + 1] = a;
-                    v[i + 2] = b;
-                } else {
-                    std::swap(v[i], v[i + 1]);
-                }
-            }
-        };
-        if (isz == 2) rot((uint16_t*)dst);
-        else rot((uint32_t*)dst);
+        ib->rotatedPages.assign((prims + pagePrims - 1) / pagePrims, 0);
         ib->rotatedVersion = ib->contentVersion;
         ib->rotatedGpuWrite = ib->lastGpuWrite;
         ib->rotatedLayout = layout;
+    }
+    const size_t first = off / isz / vpp, end = first + d.count / vpp;
+    for (size_t page = first / pagePrims; page * pagePrims < end; page++) {
+        if (ib->rotatedPages[page]) continue;
+        size_t lo = phase + page * pagePrims * vpp;
+        size_t hi = phase + std::min((page + 1) * pagePrims, prims) * vpp;
+        auto rotate = [&](const auto* src, auto* dst) {
+            if (vpp == 3) {
+                for (size_t i = lo; i < hi; i += 3) {
+                    dst[i] = src[i + 2];  // keeps the winding
+                    dst[i + 1] = src[i];
+                    dst[i + 2] = src[i + 1];
+                }
+            } else {
+                for (size_t i = lo; i < hi; i += 2) {
+                    dst[i] = src[i + 1];
+                    dst[i + 1] = src[i];
+                }
+            }
+        };
+        void* dst = bufferContents(ib->rotated);
+        if (isz == 2) rotate((const uint16_t*)ib->cpu, (uint16_t*)dst);
+        else rotate((const uint32_t*)ib->cpu, (uint32_t*)dst);
+        ib->rotatedPages[page] = 1;
     }
     ib->rotatedLastUse = ctx->serial();
     out = IndexInfo();
@@ -4118,7 +4132,7 @@ static void executeDrawImpl(Context* ctx, const DrawParams& d, const DrawParams*
                 const VertexBinding& vb = ctx->vao->bindings[va.binding];
                 if (va.clientPointer || (vb.stride & 3) || (vb.offset & 3) || (va.relativeOffset & 3)) needRange = true;
             }
-        if (needRange || !rotatedWholeBuffer(ctx, d, ii))
+        if (needRange || !rotatedIndexBuffer(ctx, d, ii))
             if (!prepareRotatedIndices(ctx, d, ii, &minIdx, &maxIdx)) return;
     } else if (!d.indirect && !prepareIndices(ctx, d, ii, &minIdx, &maxIdx)) {
         return;
@@ -4264,7 +4278,7 @@ static void executeDrawImpl(Context* ctx, const DrawParams& d, const DrawParams*
             const DrawParams& sub = batch[i];
             if (i) {
                 if (rotate) {
-                    if (!rotatedWholeBuffer(ctx, sub, ii)) return;
+                    if (!rotatedIndexBuffer(ctx, sub, ii)) return;
                 } else {
                     ii.addr = base + (size_t)sub.indices;
                     ii.count = sub.count;
