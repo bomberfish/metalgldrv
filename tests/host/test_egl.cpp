@@ -290,3 +290,46 @@ TEST(egl_fence_handles_and_errors) {
     CHECK(!eglDestroySync(display(), fence));
     CHECK_EQ(eglGetError(), EGL_BAD_PARAMETER);
 }
+
+// Both contexts may populate a program's variant and pipeline caches on
+// first use. They have different VAOs, argument buffers and render targets.
+TEST(egl_shared_program_first_draw) {
+    EGLContext peer = eglCreateContext(display(), config(), eglGetCurrentContext(), nullptr);
+    EGLSurface surface = makePbuffer();
+    CHECK(peer != EGL_NO_CONTEXT && surface != EGL_NO_SURFACE);
+    if (!peer || !surface) return;
+    GLuint p = compileProgram(
+        "#version 330\nlayout(location=1) in vec4 a; out vec4 v; void main() { v = a; "
+        "gl_Position = vec4(gl_VertexID == 1 ? 3 : -1, gl_VertexID == 2 ? 3 : -1, 0, 1); }",
+        "#version 330\nin vec4 v; out vec4 c; void main() { c = v; }");
+    std::atomic<int> ready{0};
+    auto draw = [&](bool red, uint8_t* pixel) {
+        GLuint vao;
+        glGenVertexArrays(1, &vao);
+        glBindVertexArray(vao);
+        glVertexAttrib4f(1, red, !red, 0, 1);
+        glUseProgram(p);
+        ++ready;
+        while (ready.load() < 2) std::this_thread::yield();
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glReadPixels(1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+        glUseProgram(0);
+        glDeleteVertexArrays(1, &vao);
+    };
+    uint8_t a[4] = {}, b[4] = {};
+    std::thread other([&] {
+        eglBindAPI(EGL_OPENGL_API);
+        if (eglMakeCurrent(display(), surface, surface, peer)) {
+            draw(false, b);
+            eglMakeCurrent(display(), EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        } else ++ready;
+    });
+    draw(true, a);
+    other.join();
+    CHECK(a[0] == 255 && a[1] == 0);
+    CHECK(b[0] == 0 && b[1] == 255);
+    glDeleteProgram(p);
+    CHECK_GL();
+    CHECK(eglDestroySurface(display(), surface));
+    CHECK(eglDestroyContext(display(), peer));
+}

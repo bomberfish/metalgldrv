@@ -74,7 +74,27 @@ void setupLinkedProgram(ProgramObj* p) {
     for (auto& b : r.uniformBlocks) p->blockBindings.push_back(b.binding);
     p->storageBindings.clear();
     for (auto& b : r.storageBlocks) p->storageBindings.push_back(b.binding);
-    p->variants.clear();
+    // These depend only on reflection. Populate them before the first draw,
+    // which can be concurrent in different contexts of the share group.
+    auto& as = p->attribShapes;
+    as = {};
+    as.shapes.reserve(r.attributes.size());
+    for (const auto& a : r.attributes) {
+        TypeShape ts = typeShape(a.type);
+        as.shapes.push_back(ts);
+        if (a.location < 0 || ts.base != BaseType::Double || ts.rows <= 2) continue;
+        int count = std::max(1, a.locationsUsed);
+        for (int k = 0; k < count && a.location + k < kMaxVertexAttribs; k++) as.wideMask |= 1u << (a.location + k);
+        if (a.location + count > 15) as.wideAt15 = true;
+    }
+    p->setupCompatUniforms();
+    const uint32_t fs = 1u << (int)glsl::Stage::Fragment;
+    p->fragmentWritesMemory = false;
+    for (const auto& b : r.storageBlocks) p->fragmentWritesMemory |= (b.stageMask & fs) != 0;
+    for (const auto& a : r.atomicCounterBuffers) p->fragmentWritesMemory |= (a.stageMask & fs) != 0;
+    for (const auto& sl : r.slots)
+        if (sl.kind == glsl::SlotKind::Image && sl.index < r.uniforms.size())
+            p->fragmentWritesMemory |= (r.uniforms[sl.index].stageMask & fs) != 0;
 }
 }  // namespace mgl
 
@@ -730,6 +750,7 @@ API void APIENTRY glLinkProgram(GLuint program) {
     p->program = std::move(candidate.program);
     p->refl = std::move(candidate.refl);
     setupLinkedProgram(p);
+    p->recentVariant.store(nullptr, std::memory_order_release);
     p->variants = std::move(candidate.variants);
     if (ctx->program.get() == p)
         for (int st = 0; st < (int)glsl::Stage::Count; st++) resetSubroutineSelection(ctx, st, p);

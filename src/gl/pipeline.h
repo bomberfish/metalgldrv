@@ -33,6 +33,9 @@ struct ProgramVariant {
             if (e.name == name) return &e;
         return nullptr;
     }
+    // The library and entries are immutable after publication. Its Metal
+    // pipeline caches are shared by every context using the program.
+    mutable std::mutex pipelineMutex;
     id<MTLComputePipelineState> compute = nil;
     std::unordered_map<std::string, id<MTLComputePipelineState>> computeByName;  // multi-kernel variants
     // Render pipelines built from this variant (PipelineCache::renderPipeline), keyed by the
@@ -43,7 +46,7 @@ struct ProgramVariant {
     mutable id<MTLRenderPipelineState> lastPipeline = nil;
     // VariantKey::tessMetal: the mgl_tcs kernel for classic encoders (executeTessMetal)
     id<MTLComputePipelineState> classicTcs = nil;
-    bool classicTcsTried = false;
+    std::once_flag classicTcsOnce;
 };
 
 #pragma pack(push, 1)

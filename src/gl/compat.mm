@@ -2251,13 +2251,11 @@ static const struct { const char* prefix; uint32_t kind; } kUniformKinds[] = {
     {"gl_Point.", GU_POINT}, {"gl_Front", GU_MATERIAL}, {"gl_Back", GU_MATERIAL}, {"gl_Light", GU_LIGHT}, {"gl_Fog.", GU_FOG},
 };
 
-static ProgramObj::CompatUniforms& compatUniforms(ProgramObj* p) {
-    ProgramObj::CompatUniforms& cu = p->compatUniforms;
-    if (cu.of == p->linkGeneration) return cu;
-    cu = ProgramObj::CompatUniforms();
-    cu.of = p->linkGeneration;
-    for (size_t i = 0; i < p->refl.uniforms.size(); i++) {
-        const auto& u = p->refl.uniforms[i];
+void ProgramObj::setupCompatUniforms() {
+    auto& cu = compatUniforms;
+    cu = CompatUniforms();
+    for (size_t i = 0; i < refl.uniforms.size(); i++) {
+        const auto& u = refl.uniforms[i];
         if (u.blockIndex >= 0 || (u.name.compare(0, 3, "gl_") != 0 && u.name.compare(0, 4, "mgl_") != 0)) continue;
         cu.index[u.name] = (int)i;
         // "gl_TextureMatrix[0]" also reachable as "gl_TextureMatrix"
@@ -2268,11 +2266,10 @@ static ProgramObj::CompatUniforms& compatUniforms(ProgramObj* p) {
         size_t br = u.name.find('[');
         if (br != std::string::npos && u.name.find("].", br) != std::string::npos) cu.lights |= (uint8_t)(1u << (atoi(u.name.c_str() + br + 1) & 7));
     }
-    return cu;
 }
 
 static int findUniform(ProgramObj* p, const std::string& name) {
-    const auto& index = compatUniforms(p).index;
+    const auto& index = p->compatUniforms.index;
     auto it = index.find(name);
     return it == index.end() ? -1 : it->second;
 }
@@ -2306,7 +2303,7 @@ static void writeMat(ProgramObj* p, const std::string& name, const Mat4& m, int 
 }
 
 static void feedUniforms(Context* ctx, CompatState* cs, ProgramObj* p) {
-    const ProgramObj::CompatUniforms& cu = compatUniforms(p);
+    const ProgramObj::CompatUniforms& cu = p->compatUniforms;
     if (cu.kinds & GU_MATRIX) {
         const Mat4& mv = cs->modelview.back();
         const Mat4& pr = cs->projection.back();

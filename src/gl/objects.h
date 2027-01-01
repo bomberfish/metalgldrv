@@ -500,7 +500,6 @@ public:
     glsl::Reflection refl;
     // refl.attributes' shapes and the locations holding a dvec3 / dvec4, for `program` (setupVertexInput, every draw)
     struct AttribShapes {
-        std::shared_ptr<const glsl::LinkedProgram> of;
         std::vector<TypeShape> shapes;
         uint32_t wideMask = 0;
         bool wideAt15 = false;  // one reaches location 15 (wantManualFetch)
@@ -508,25 +507,30 @@ public:
 
     // default uniform block storage (MSL layout as reported by reflection)
     std::vector<uint8_t> uniformData;
-    // The gl_* uniforms (compat.mm): index by name, and which kinds there are, for linkGeneration `of`.
+    // The gl_* uniforms (compat.mm): index by name, and which kinds there are, for the current executable.
     struct CompatUniforms {
-        uint32_t of = ~0u;
         std::unordered_map<std::string, int> index;
         uint32_t kinds = 0;
         uint8_t lights = 0;  // gl_LightSource / gl_*LightProduct elements used
     } compatUniforms;
+    void setupCompatUniforms();
     // location -> (uniform index, array element)
     struct Loc { int uniform; int element; };
     std::vector<Loc> locations;
     // current values of sampler/image uniforms (texture unit per element)
     std::vector<GLuint64> uniformHandles;
     std::vector<int> samplerUnits;  // indexed by slot
-    int8_t fragmentWritesMemory = -1;  // the fragment stage uses images, storage blocks or atomic counters (-1: not known yet)
+    bool fragmentWritesMemory = false;  // the fragment stage uses images, storage blocks or atomic counters
     std::vector<int> blockBindings; // uniform block index -> binding point
     std::vector<int> storageBindings;
 
-    // compiled pipeline variants
+    // Contexts can use the same linked executable on different threads.
+    // Serialize misses per program. Entries live until the next successful link.
+    std::mutex variantMutex;
     VariantCache<std::shared_ptr<ProgramVariant>> variants;
+    // Rehash preserves pointers to nodes. A published key and value are
+    // immutable, so repeated draws can bypass the mutex and the hash.
+    std::atomic<const decltype(variants)::value_type*> recentVariant{nullptr};
 
     // Program pipeline composite (separable programs per stage feeding a multi-pass pipeline):
     // a draw-only program whose variants are generated from the stage programs, each stage

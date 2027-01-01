@@ -1059,32 +1059,13 @@ static bool wantManualFetch(Context* ctx) {
     return manual;
 }
 
-// refl.attributes' shapes and the locations holding a dvec3 / dvec4 (computed once per linked program)
-static const ProgramObj::AttribShapes& attribShapes(ProgramObj* prog) {
-    ProgramObj::AttribShapes& as = prog->attribShapes;
-    if (as.of != prog->program || as.shapes.size() != prog->refl.attributes.size()) {
-        as.of = prog->program;
-        as.shapes.clear();
-        as.wideMask = 0;
-        as.wideAt15 = false;
-        for (const auto& a : prog->refl.attributes) {
-            TypeShape ts = typeShape(a.type);
-            as.shapes.push_back(ts);
-            if (a.location < 0 || ts.base != BaseType::Double || ts.rows <= 2) continue;
-            for (int k = 0; k < std::max(1, a.locationsUsed) && a.location + k < kMaxVertexAttribs; k++) as.wideMask |= 1u << (a.location + k);
-            if (a.location + std::max(1, a.locationsUsed) > 15) as.wideAt15 = true;
-        }
-    }
-    return as;
-}
-
 // stage_in carries the upper half of a dvec3/dvec4 in Metal attribute 16 + L, which
 // doesn't exist for L = 15 (Metal has 31 attributes): such programs fetch in the shader.
 static bool wantManualFetch(Context* ctx, ProgramObj* prog) {
     if (wantManualFetch(ctx)) return true;
     VertexArray* vao = ctx->vao.get();
     if (!vao) return false;
-    if (!attribShapes(prog).wideAt15) return false;
+    if (!prog->attribShapes.wideAt15) return false;
     for (int l = 0; l < kMaxVertexAttribs; l++)
         if (vao->attribs[l].enabled && vao->attribs[l].clientPointer) return false;
     return true;
@@ -1163,7 +1144,7 @@ static bool setupVertexInput(Context* ctx, ProgramObj* prog, RenderPipelineKey& 
     uint32_t clientBindings = 0;    // bindings with a client-side array
     uint32_t repackBindings = 0;    // bindings with an attribute offset that isn't 4-aligned, or an attribute in convertAttribs
     uint32_t convertAttribs = 0;    // converted to floats on the CPU (client-side arrays; buffers use manual fetch)
-    const ProgramObj::AttribShapes& as = attribShapes(prog);
+    const ProgramObj::AttribShapes& as = prog->attribShapes;
     const uint32_t wideMask = as.wideMask;
     for (size_t ai = 0; ai < prog->refl.attributes.size(); ai++) {
         const auto& a = prog->refl.attributes[ai];
@@ -2336,6 +2317,8 @@ ProgramObj* mglPipelineDrawProgram(Context* ctx) {
     r.usesFlatShading = fs && fs->refl.usesFlatShading;
     r.multipass = glsl::multipassInfo(lp);
     c->refl = std::move(r);
+    c->attribShapes = vs->attribShapes;
+    c->fragmentWritesMemory = fs && fs->fragmentWritesMemory;
     pp->composite = c;
     pp->compositeKey = key;
     return c.get();
@@ -3135,25 +3118,6 @@ extern "C" __attribute__((visibility("default"))) void mglTestEnvChanged(void) {
 
 // The VS / TCS of `prog` read what draws may write (textures, images, storage buffers, atomic counters): their
 // pre-pass waits for the previous tessellation segment (Context::TessSegment).
-// The fragment stage may write memory (images, storage blocks, atomic counters): a later pre-pass can't tell what.
-static bool fragmentWritesMemory(ProgramObj* prog) {
-    if (prog->composite) {  // program pipeline: the fragment stage's program
-        ProgramObj* fs = prog->stagePrograms[(int)glsl::Stage::Fragment].get();
-        return fs && fs != prog && fragmentWritesMemory(fs);
-    }
-    if (prog->fragmentWritesMemory < 0) {
-        const uint32_t fs = 1u << (int)glsl::Stage::Fragment;
-        const glsl::Reflection& r = prog->refl;
-        bool w = false;
-        for (const auto& b : r.storageBlocks) w |= (b.stageMask & fs) != 0;
-        for (const auto& a : r.atomicCounterBuffers) w |= (a.stageMask & fs) != 0;
-        for (const auto& sl : r.slots)
-            if (sl.kind == glsl::SlotKind::Image && sl.index < r.uniforms.size()) w |= (r.uniforms[sl.index].stageMask & fs) != 0;
-        prog->fragmentWritesMemory = w;
-    }
-    return prog->fragmentWritesMemory != 0;
-}
-
 // Whether the VS / TCS pre-pass of a tessellated draw must wait for the render passes of earlier segments: it reads
 // storage blocks, atomic counters or images (anything a fragment shader may have written), or samples a texture that
 // one of those passes rendered to (Context::tessUnwaitedTargets) or after a fragment shader that writes memory.
@@ -3284,10 +3248,9 @@ static bool executeTessMetal(Context* ctx, ProgramObj* prog, const DrawParams& d
     vk.primitive = GL_PATCHES;
     ProgramVariant* var = ctx->pipelines_->variant(prog, vk);
     if (!var || !var->ok) return false;
-    if (!var->classicTcsTried) {
+    std::call_once(var->classicTcsOnce, [&] {
         var->classicTcs = var->entry("mgl_tcs") ? ctx->pipelines_->classicComputePipeline(var, "mgl_tcs") : nil;
-        var->classicTcsTried = true;
-    }
+    });
     id<MTLComputePipelineState> tcs = var->classicTcs;
     if (!tcs) return false;
     const glsl::EntryPoint* k = var->entry("mgl_tcs");
@@ -3351,7 +3314,7 @@ static bool executeTessMetal(Context* ctx, ProgramObj* prog, const DrawParams& d
         if (!pso) return false;
         MGL_STAT("draw:tess-metal");
         g_tessMetalDraws++;
-        if (fragmentWritesMemory(prog)) ctx->tessUnwaitedMemory = true;
+        if (prog->fragmentWritesMemory) ctx->tessUnwaitedMemory = true;
         seg.tessDraws++;
         if (ctx->drawFb) ctx->drawFb->tessHint = true;
         if (prevWrites) ctx->tessPrepWaitForPrevious();
@@ -3462,7 +3425,7 @@ static bool segmentDraw(Context* ctx, ProgramObj* prog, ProgramVariant* var, Pro
     if (!pso) return true;
     MGL_STAT("draw:tess-segment");
     g_segmentDraws++;
-    if (fragmentWritesMemory(mixedFs && fsProg ? fsProg : prog)) ctx->tessUnwaitedMemory = true;
+    if ((mixedFs && fsProg ? fsProg : prog)->fragmentWritesMemory) ctx->tessUnwaitedMemory = true;
     __unsafe_unretained id<MTLRenderCommandEncoder> e = seg.render;  // owned by the segment
     if (ctx->enc.pipeline != pso) {
         ctx->keepPipeline(pso);

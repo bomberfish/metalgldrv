@@ -49,8 +49,15 @@ glsl::LinkResult PipelineCache::linkProgram(const glsl::LinkInput& input) {
 }
 
 ProgramVariant* PipelineCache::variant(ProgramObj* prog, const glsl::VariantKey& key) {
+    auto* recent = prog->recentVariant.load(std::memory_order_acquire);
+    if (recent && recent->first == key) return recent->second.get();
+    std::lock_guard lock(prog->variantMutex);
+    auto publish = [&](auto it) {
+        prog->recentVariant.store(&*it, std::memory_order_release);
+        return it->second.get();
+    };
     auto it = prog->variants.find(key);
-    if (it != prog->variants.end()) return it->second.get();
+    if (it != prog->variants.end()) return publish(it);
     auto v = std::make_shared<ProgramVariant>();
     auto t0 = std::chrono::steady_clock::now();
     double genMs = 0;
@@ -71,8 +78,7 @@ ProgramVariant* PipelineCache::variant(ProgramObj* prog, const glsl::VariantKey&
                 v->entries = library.entries;
                 v->lib = library.lib;
                 v->ok = true;
-                prog->variants.emplace(key, v);
-                return v.get();
+                return publish(prog->variants.emplace(key, std::move(v)).first);
             }
             break;
         }
@@ -159,9 +165,7 @@ ProgramVariant* PipelineCache::variant(ProgramObj* prog, const glsl::VariantKey&
         hitchCompile("MSL generation", genMs);
         hitchCompile("Metal library compile", total - genMs);
     }
-    ProgramVariant* r = v.get();
-    prog->variants.emplace(key, std::move(v));
-    return r;
+    return publish(prog->variants.emplace(key, std::move(v)).first);
 }
 
 // A fragment stage that only computes color outputs changes nothing without color writes (a depth-only pass: shadow
@@ -375,6 +379,7 @@ id<MTLRenderPipelineState> PipelineCache::renderPipeline(const RenderPipelineKey
     norm.variant = nullptr;
     norm.fsVariant = nullptr;
     const ProgramVariant* v = keyIn.variant;
+    std::lock_guard lock(v->pipelineMutex);
     if (v->lastPipeline && !memcmp(&norm, v->lastKey.get(), sizeof norm)) {
         lastKey_ = norm;
         lastKeyIn_ = keyIn;
@@ -434,6 +439,7 @@ static id<MTLComputePipelineState> newComputePipeline(Device* dev, ProgramVarian
 }
 
 id<MTLComputePipelineState> PipelineCache::computePipeline(ProgramVariant* v, const std::string& name) {
+    std::lock_guard lock(v->pipelineMutex);
     auto it = v->computeByName.find(name);
     if (it != v->computeByName.end()) return it->second;
     const glsl::EntryPoint* cs = v->entry(name);
@@ -445,6 +451,7 @@ id<MTLComputePipelineState> PipelineCache::computePipeline(ProgramVariant* v, co
 
 id<MTLComputePipelineState> PipelineCache::classicComputePipeline(ProgramVariant* v, const std::string& name) {
     std::string k = "classic:" + name;
+    std::lock_guard lock(v->pipelineMutex);
     auto it = v->computeByName.find(k);
     if (it != v->computeByName.end()) return it->second;
     const glsl::EntryPoint* cs = v->entry(name);
@@ -465,6 +472,7 @@ id<MTLComputePipelineState> PipelineCache::classicComputePipeline(ProgramVariant
 }
 
 id<MTLComputePipelineState> PipelineCache::computePipeline(ProgramVariant* v) {
+    std::lock_guard lock(v->pipelineMutex);
     if (v->compute) return v->compute;
     const glsl::EntryPoint* cs = v->entry(glsl::EntryPoint::Kernel);
     if (!cs) return nil;
