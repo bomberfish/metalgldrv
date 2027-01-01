@@ -34,7 +34,7 @@ add_custom_target(mgl_version
   BYPRODUCTS ${GEN_DIR}/mgl_version.h
   COMMENT "Driver version from git describe")
 add_custom_command(
-  OUTPUT ${GEN_DIR}/glapi.h ${GEN_DIR}/gl_stubs.cpp ${GEN_DIR}/gl_procs.cpp
+  OUTPUT ${GEN_DIR}/glapi.h ${GEN_DIR}/gl_ext_dsa.inc ${GEN_DIR}/gl_stubs.cpp ${GEN_DIR}/gl_procs.cpp
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/gen_glapi.py ${CMAKE_SOURCE_DIR}/registry/gl.xml ${GEN_DIR}
   DEPENDS ${CMAKE_SOURCE_DIR}/scripts/gen_glapi.py ${CMAKE_SOURCE_DIR}/registry/gl.xml
   COMMENT "Generating GL API surface")

@@ -7,6 +7,7 @@ Outputs (into OUTDIR):
                    advertise or that apps commonly probe.
   gl_stubs.cpp   - weak default definitions of every command. A strong
                    definition anywhere in the driver overrides the stub at link.
+  gl_ext_dsa.inc - EXT direct state access adapters included by api_texture.mm.
   gl_procs.cpp   - sorted name->address table used by *GetProcAddress.
 """
 import sys
@@ -21,6 +22,62 @@ EXT_PREFIXES = ("GL_ARB_", "GL_KHR_", "GL_EXT_", "GL_NV_", "GL_AMD_", "GL_ATI_",
 
 def text_of(elem):
     return "".join(elem.itertext())
+
+
+def ext_dsa_wrappers(root, commands, seen, outdir):
+    """EXT DSA predates core DSA. Reuse GL validation and storage through
+    scoped bindings, or a named core command with the same signature."""
+    ext = root.find("./extensions/extension[@name='GL_EXT_direct_state_access']")
+    names = sorted({c.get("name") for c in ext.findall("require/command")})
+    wrappers = ["// Generated EXT_direct_state_access forwarding definitions."]
+    for name in names:
+        ret, params = commands[name]
+        args = [p[1] for p in params]
+        base = name[:-3]
+        target = base
+        setup = []
+        if args[:2] == ["texture", "target"] and "Texture" in base:
+            target = base.replace("Texture", "Tex") if base != "glGenerateTextureMipmap" else "glGenerateMipmap"
+            setup = ["ExtTexture binding(ctx, texture, target);", "if (!binding.valid) return;"]
+            args = args[1:]
+        elif args[:1] == ["texunit"] and "MultiTex" in base and base not in ("glMultiTexCoordPointer", "glBindMultiTexture"):
+            target = base.replace("MultiTex", "Tex") if base != "glGenerateMultiTexMipmap" else "glGenerateMipmap"
+            setup = ["ExtUnit binding(ctx, texunit);", "if (!binding.valid) return;"]
+            args = args[1:]
+        elif base == "glNamedCopyBufferSubData":
+            target = "glCopyNamedBufferSubData"
+            setup = ["extBuffer(ctx, readBuffer);", "extBuffer(ctx, writeBuffer);"]
+        elif "NamedBuffer" in base:
+            setup = ["extBuffer(ctx, buffer);"]
+        elif "NamedFramebuffer" in base or base.startswith(("glFramebufferDraw", "glFramebufferRead")):
+            target = base.replace("glFramebuffer", "glNamedFramebuffer")
+            setup = ["extFramebuffer(ctx, framebuffer);"]
+        elif "NamedRenderbuffer" in base:
+            setup = ["extRenderbuffer(ctx, renderbuffer);"]
+        elif base.startswith("glVertexArrayVertexAttrib"):
+            target = base.replace("VertexArrayVertexAttrib", "VertexArrayAttrib")
+        elif base == "glVertexArrayBindVertexBuffer":
+            target = "glVertexArrayVertexBuffer"
+        elif base == "glVertexArrayVertexBindingDivisor":
+            target = "glVertexArrayBindingDivisor"
+        elif not base.startswith(("glProgramUniform", "glEnableVertexArrayAttrib", "glDisableVertexArrayAttrib")):
+            continue
+        if target not in seen:
+            continue
+        other_ret, other_params = commands[target]
+        types = [p[0] for p in params[len(params) - len(args):]]
+        if ret != other_ret or types != [p[0] for p in other_params]:
+            continue
+        plist = ", ".join(p[2] for p in params)
+        wrappers.append(f"API {ret} APIENTRY {name}({plist}) {{")
+        if setup:
+            wrappers.append("    MGL_CTX();" if ret == "void" else "    MGL_CTX_RET(0);")
+            wrappers.append("    ListPause pause(ctx);")
+            wrappers.extend("    " + line for line in setup)
+        wrappers.append(f"    return {target}({', '.join(args)});")
+        wrappers.append("}")
+    with open(os.path.join(outdir, "gl_ext_dsa.inc"), "w") as f:
+        f.write("\n".join(wrappers) + "\n")
 
 
 def main():
@@ -78,6 +135,8 @@ def main():
             if api and api != "gl":
                 continue
             add_require(req)
+
+    ext_dsa_wrappers(root, commands, seen, outdir)
 
     # --- enums --------------------------------------------------------------
     enum_vals = {}

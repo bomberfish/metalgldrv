@@ -1488,3 +1488,53 @@ TEST(multiview_stereo) {
     glDeleteTextures(1, &t);
     CHECK_GL();
 }
+
+TEST(legacy_dsa_bindings) {
+    GLuint names[3], old, f;
+    glGenTextures(3, names);
+    glGenFramebuffers(1, &f);
+    glActiveTexture(GL_TEXTURE3);
+    glBindTexture(GL_TEXTURE_2D, names[0]);
+    const GLubyte green[] = {0, 255, 0, 255};
+    glTextureImage2DEXT(names[1], GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, green);
+    glTextureParameteriEXT(names[1], GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTextureParameteriEXT(names[1], GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    CHECK_EQ(glGetError(), GL_INVALID_OPERATION);
+    GLint v;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &v);
+    CHECK_EQ(v, (int)names[0]);
+    glBindMultiTextureEXT(GL_TEXTURE1, GL_TEXTURE_2D, names[1]);
+    glGetMultiTexParameterivEXT(GL_TEXTURE1, GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &v);
+    CHECK_EQ(v, GL_NEAREST);
+    glTextureStorage2DEXT(names[2], GL_TEXTURE_2D, 1, GL_RGBA8, 1, 1);
+    glTextureSubImage2DEXT(names[2], GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, green);
+    GLubyte pixels[4] = {};
+    glGetTextureImageEXT(names[2], GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    CHECK(!memcmp(pixels, green, sizeof green));
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &v);
+    CHECK_EQ(v, GL_TEXTURE3);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &v);
+    CHECK_EQ(v, (int)names[0]);
+    glNamedFramebufferTextureEXT(f, GL_COLOR_ATTACHMENT0, names[1], 0);
+    CHECK_EQ(glCheckNamedFramebufferStatusEXT(f, GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
+    glFramebufferDrawBufferEXT(f, GL_COLOR_ATTACHMENT0);
+    glGetFramebufferParameterivEXT(f, GL_DRAW_BUFFER0, &v);
+    CHECK_EQ(v, GL_COLOR_ATTACHMENT0);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &v);
+    CHECK_EQ(v, 0);
+    glGenBuffers(1, &old);
+    glBindBuffer(GL_ARRAY_BUFFER, old);
+    GLuint b;
+    glGenBuffers(1, &b);
+    glNamedBufferDataEXT(b, sizeof green, green, GL_DYNAMIC_DRAW);
+    auto* mapped = (GLubyte*)glMapNamedBufferRangeEXT(b, 0, 4, GL_MAP_READ_BIT);
+    CHECK(mapped && !memcmp(mapped, green, sizeof green));
+    CHECK(glUnmapNamedBufferEXT(b));
+    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &v);
+    CHECK_EQ(v, (int)old);
+    glDeleteBuffers(1, &b);
+    glDeleteBuffers(1, &old);
+    glDeleteFramebuffers(1, &f);
+    glDeleteTextures(3, names);
+    CHECK_GL();
+}
