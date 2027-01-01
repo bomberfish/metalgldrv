@@ -927,6 +927,57 @@ TEST(multidraw_indexed_sections) {
     CHECK_GL();
 }
 
+// RenderPearl leaves the shared quad index buffer mapped. Draws in one batch may
+// share a prefix or use disconnected ranges. The next call can see different bytes
+// without any GL buffer update, flush or unmap in between.
+TEST(multidraw_persistent_flat_indices) {
+    GLuint p = compileProgram(R"(#version 460
+        flat out int id;
+        void main() {
+            id = gl_VertexID;
+            float x = -1.0 + 0.5 * (gl_DrawID - 1);
+            gl_Position = vec4(x + (id % 3 == 1 ? 0.5 : 0.0), id % 3 == 2 ? 1 : -1, 0, 1);
+        })", R"(#version 460
+        flat in int id;
+        out vec4 c;
+        void main() { c = id % 3 == 2 ? vec4(1,0,0,1) : vec4(0,1,0,1); })");
+    glUseProgram(p);
+    GLuint vao;
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    auto check = [&](auto element, GLenum type) {
+        using T = decltype(element);
+        GLuint b;
+        glGenBuffers(1, &b);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b);
+        constexpr GLbitfield flags = GL_MAP_PERSISTENT_BIT | GL_MAP_WRITE_BIT | GL_MAP_COHERENT_BIT;
+        const T first[] = {0,1,2, 5,3,4, 0,0,0, 0,0,0, 8,6,7};
+        const T next[]  = {2,0,1, 3,4,5, 0,0,0, 0,0,0, 6,7,8};
+        glBufferStorage(GL_ELEMENT_ARRAY_BUFFER, sizeof first, nullptr, flags);
+        void* data = glMapBufferRange(GL_ELEMENT_ARRAY_BUFFER, 0, sizeof first, flags);
+        CHECK(data != nullptr);
+        const GLsizei counts[] = {0, 3, 6, 3, 3};
+        const GLint bases[] = {0, 3, 0, 3, 0};
+        const void* offsets[] = {nullptr, nullptr, nullptr, (void*)(3 * sizeof(T)), (void*)(12 * sizeof(T))};
+        for (int pass = 0; pass < 2; ++pass) {
+            memcpy(data, pass ? next : first, sizeof first);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glMultiDrawElementsBaseVertex(GL_TRIANGLES, counts, type, offsets, 5, bases);
+            for (int col = 0; col < 4; ++col) {
+                bool red = (col == 0) != (pass != 0);
+                CHECK_PIXEL(16 * col + 3, 5, red ? 255 : 0, red ? 0 : 255, 0, 255);
+            }
+        }
+        glUnmapBuffer(GL_ELEMENT_ARRAY_BUFFER);
+        glDeleteBuffers(1, &b);
+    };
+    check(uint16_t{}, GL_UNSIGNED_SHORT);
+    check(uint32_t{}, GL_UNSIGNED_INT);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(p);
+    CHECK_GL();
+}
+
 // Cross a rotation page boundary at nonzero phase. The final partial page ends
 // at the end of the buffer. Change just one primitive with the first draw pending.
 TEST(flat_index_pages) {
