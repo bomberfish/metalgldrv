@@ -93,3 +93,13 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
   target_compile_definitions(sdltest PRIVATE MGL_DYLIB_PATH="$<TARGET_FILE:metalgldrv>")
   add_dependencies(sdltest metalgldrv)
 endif()
+
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+  add_executable(mglpiglit EXCLUDE_FROM_ALL piglit/runner.cpp host/harness.cpp)
+  target_include_directories(mglpiglit PRIVATE host ${CMAKE_SOURCE_DIR}/include ${CMAKE_BINARY_DIR}/gen)
+  target_link_libraries(mglpiglit PRIVATE metalgldrv)
+  set_target_properties(mglpiglit PROPERTIES BUILD_RPATH "${CMAKE_BINARY_DIR}")
+  add_custom_target(check-bindless
+    COMMAND ${CMAKE_COMMAND} -DRUNNER=$<TARGET_FILE:mglpiglit> -P ${CMAKE_CURRENT_SOURCE_DIR}/piglit/fetch.cmake
+    DEPENDS mglpiglit USES_TERMINAL VERBATIM)
+endif()
