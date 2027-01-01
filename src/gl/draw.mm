@@ -3484,21 +3484,82 @@ static bool segmentDraw(Context* ctx, ProgramObj* prog, ProgramVariant* var, Pro
     return true;
 }
 
+// GL provokes from the last vertex, Metal from the first. Preserve winding and
+// index width. Both the cached pages and transient spans contain whole primitives.
+static void rotateList(const uint8_t* input, uint8_t* output, size_t count, size_t isz, uint32_t vpp) {
+    auto rotate = [&](const auto* src, auto* dst) {
+        if (vpp == 3) {
+            for (size_t i = 0; i < count; i += 3) {
+                dst[i] = src[i + 2];
+                dst[i + 1] = src[i];
+                dst[i + 2] = src[i + 1];
+            }
+        } else {
+            for (size_t i = 0; i < count; i += 2) {
+                dst[i] = src[i + 1];
+                dst[i + 1] = src[i];
+            }
+        }
+    };
+    if (isz == 2) rotate((const uint16_t*)input, (uint16_t*)output);
+    else rotate((const uint32_t*)input, (uint32_t*)output);
+}
+
+// A persistent writer can change the source between GL calls with no version
+// bump. Within one multi-draw, Sodium's sections share prefixes of the same
+// quad list. Rotate their union once, never reading gaps the application may be
+// writing concurrently. classicBatchable validated alignment, bounds and counts.
+struct MappedIndexSpan {
+    size_t begin = 0, end = 0;
+    uint64_t gpu = 0;
+};
+
+static void rotateMapped(Context* ctx, Buffer* ib, MappedIndexSpan& span, IndexInfo& out, size_t off,
+                         size_t isz, uint32_t vpp, const DrawParams* batch, int n) {
+    if (!out.length) return;
+    if (off < span.begin || off + out.length > span.end) {
+        if (!span.gpu && ib->lastGpuWrite && !ctx->dev->isComplete(ib->lastGpuWrite)) ctx->waitForResource(ib->lastGpuWrite);
+        span.begin = off;
+        span.end = off + out.length;
+        for (int i = 1; i < n; i++) {
+            size_t lo = (size_t)batch[i].indices, hi = lo + batch[i].count * isz;
+            if (lo > span.end || hi < span.begin) break;
+            span.begin = std::min(span.begin, lo);
+            span.end = std::max(span.end, hi);
+        }
+        size_t bytes = span.end - span.begin;
+        UploadAlloc u = ctx->upload(bytes, 16);
+        rotateList(ib->cpu + span.begin, u.cpu, bytes / isz, isz, vpp);
+        span.gpu = u.gpu;
+    }
+    out.addr = span.gpu + (off - span.begin);
+}
+
 // Flat-shaded triangle/line lists (Sodium terrain): a small update to a large index
 // arena invalidates the derived indices. Rotate just the pages the draws actually use,
 // directly into the copy. Pages start on a primitive boundary relative to the draw's
 // phase, so a triangle is never split and overlapping draws can reuse the same work.
-static bool rotatedIndexBuffer(Context* ctx, const DrawParams& d, IndexInfo& out) {
+static bool rotatedIndexBuffer(Context* ctx, const DrawParams& d, IndexInfo& out, MappedIndexSpan& span,
+                               const DrawParams* batch, int batchCount) {
     Buffer* ib = d.indexed && ctx->vao ? ctx->vao->elementBuffer.get() : nullptr;
     if (!ib || !ib->cpu || (d.mode != GL_TRIANGLES && d.mode != GL_LINES)) return false;
     if (d.indexType != GL_UNSIGNED_SHORT && d.indexType != GL_UNSIGNED_INT) return false;
     if (ctx->primitiveRestart || ctx->primitiveRestartFixed) return false;
-    if (ib->mapped && (ib->mapAccess & GL_MAP_PERSISTENT_BIT) && (ib->mapAccess & GL_MAP_WRITE_BIT)) return false;
     size_t isz = indexSize(d.indexType);
     size_t off = (size_t)d.indices;
     size_t size = (size_t)ib->size;
     if (off % isz || off > size || (size_t)d.count > (size - off) / isz) return false;
     uint32_t vpp = d.mode == GL_TRIANGLES ? 3 : 2;
+    out = IndexInfo();
+    out.prim = vpp == 2 ? MTLPrimitiveTypeLine : MTLPrimitiveTypeTriangle;
+    out.type = isz == 2 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32;
+    out.count = (uint32_t)(d.count / vpp * vpp);
+    out.generated = true;
+    out.length = out.count * isz;
+    if (ib->mapped && (ib->mapAccess & GL_MAP_WRITE_BIT)) {
+        rotateMapped(ctx, ib, span, out, off, isz, vpp, batch, batchCount);
+        return true;
+    }
     uint32_t phase = (uint32_t)((off / isz) % vpp);
     uint32_t layout = (uint32_t)isz | vpp << 8 | phase << 16;
     constexpr size_t pagePrims = 1024;
@@ -3523,35 +3584,13 @@ static bool rotatedIndexBuffer(Context* ctx, const DrawParams& d, IndexInfo& out
         if (ib->rotatedPages[page]) continue;
         size_t lo = phase + page * pagePrims * vpp;
         size_t hi = phase + std::min((page + 1) * pagePrims, prims) * vpp;
-        auto rotate = [&](const auto* src, auto* dst) {
-            if (vpp == 3) {
-                for (size_t i = lo; i < hi; i += 3) {
-                    dst[i] = src[i + 2];  // keeps the winding
-                    dst[i + 1] = src[i];
-                    dst[i + 2] = src[i + 1];
-                }
-            } else {
-                for (size_t i = lo; i < hi; i += 2) {
-                    dst[i] = src[i + 1];
-                    dst[i + 1] = src[i];
-                }
-            }
-        };
-        void* dst = bufferContents(ib->rotated);
-        if (isz == 2) rotate((const uint16_t*)ib->cpu, (uint16_t*)dst);
-        else rotate((const uint32_t*)ib->cpu, (uint32_t*)dst);
+        rotateList(ib->cpu + lo * isz, (uint8_t*)bufferContents(ib->rotated) + lo * isz, hi - lo, isz, vpp);
         ib->rotatedPages[page] = 1;
     }
     ib->rotatedLastUse = ctx->serial();
-    out = IndexInfo();
-    out.prim = vpp == 2 ? MTLPrimitiveTypeLine : MTLPrimitiveTypeTriangle;
-    out.type = isz == 2 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32;
-    out.count = (uint32_t)(d.count / vpp * vpp);
-    out.generated = true;
     out.addr = ib->rotated.gpuAddress + off;
     out.buffer = ib->rotated;
     out.bufferOffset = off;
-    out.length = out.count * isz;
     return true;
 }
 
@@ -4123,7 +4162,7 @@ static bool classicBatchable(Context* ctx, GLenum mode, GLenum type, const GLsiz
     Buffer* ib = ctx->vao->elementBuffer.get();
     if (!ib || !ib->mtl) return false;
     bool rotate = r.usesFlatShading && ctx->provokingVertex == GL_LAST_VERTEX_CONVENTION;
-    if (rotate && (!ib->cpu || (ib->mapped && (ib->mapAccess & GL_MAP_WRITE_BIT)))) return false;
+    if (rotate && !ib->cpu) return false;
     size_t isz = indexSize(type), size = (size_t)ib->size;
     for (int i = 0; i < n; i++) {
         if (!counts[i]) continue;
@@ -4411,6 +4450,7 @@ static void executeDrawImpl(Context* ctx, const DrawParams& d, const DrawParams*
     // program has flat varyings, rotate every primitive so Metal's first is GL's last.
     bool rotate = (frefl.usesFlatShading || (vk.fsr && refl.writesPrimitiveShadingRate)) && ctx->provokingVertex == GL_LAST_VERTEX_CONVENTION && !d.indirect &&
                   d.mode != GL_POINTS && d.mode != GL_PATCHES;
+    MappedIndexSpan mappedSpan;
     if (rotate) {
         // The vertex range is only needed for CPU-side vertex copies (client arrays / repacks).
         bool needRange = false;
@@ -4421,7 +4461,7 @@ static void executeDrawImpl(Context* ctx, const DrawParams& d, const DrawParams*
                 const VertexBinding& vb = ctx->vao->bindings[va.binding];
                 if (va.clientPointer || (vb.stride & 3) || (vb.offset & 3) || (va.relativeOffset & 3)) needRange = true;
             }
-        if (needRange || !rotatedIndexBuffer(ctx, d, ii))
+        if (needRange || !rotatedIndexBuffer(ctx, d, ii, mappedSpan, batch, batchCount))
             if (!prepareRotatedIndices(ctx, d, ii, &minIdx, &maxIdx)) return;
     } else if (!d.indirect && !prepareIndices(ctx, d, ii, &minIdx, &maxIdx)) {
         return;
@@ -4571,7 +4611,7 @@ static void executeDrawImpl(Context* ctx, const DrawParams& d, const DrawParams*
             const DrawParams& sub = batch[i];
             if (i) {
                 if (rotate) {
-                    if (!rotatedIndexBuffer(ctx, sub, ii)) return;
+                    if (!rotatedIndexBuffer(ctx, sub, ii, mappedSpan, batch + i, batchCount - i)) return;
                 } else {
                     ii.addr = base + (size_t)sub.indices;
                     ii.count = sub.count;
