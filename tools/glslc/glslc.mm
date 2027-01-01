@@ -30,6 +30,8 @@ static bool stageFromName(const std::string& s, Stage& st) {
 
 static const char* slotKindName(SlotKind k) {
     switch (k) {
+        case SlotKind::Handle: return "Handle";
+        case SlotKind::HandleTable: return "HandleTable";
         case SlotKind::DefaultUniforms: return "DefaultUniforms";
         case SlotKind::SystemValues: return "SystemValues";
         case SlotKind::Ubo: return "Ubo";
@@ -173,6 +175,10 @@ int main(int argc, char** argv) {
         else if (a == "--tess-compute") tessCompute = true;  // tessellation pass 1 as the mgl_tcs kernel
         else { fprintf(stderr, "usage: glslc -S <stage> <file> ... [--msl out] [--no-validate] [-q]\n"); return 2; }
     }
+    // Exercise the optional lowering paths offline. Runtime advertising
+    // depends on the GPU and feature switches in gl/api_get.mm.
+    const std::vector<std::string> extensions = {"GL_ARB_bindless_texture", "GL_ARB_fragment_shader_interlock",
+                                                 "GL_OVR_multiview", "GL_OVR_multiview2"};
     LinkInput li;
     li.xfbVaryings = xfbNames;
     li.xfbInterleaved = !xfbSeparate;
@@ -195,6 +201,7 @@ int main(int argc, char** argv) {
             cr = sr.compile;
         } else {
             CompileOptions co;
+            co.deviceExtensions = &extensions;
             co.sparseTexture = true;  // the tool validates on a device that has them
             for (auto& q : quirks) {
                 if (q == "force_glsl_extensions_warn") co.quirks.forceExtensionsWarn = true;
