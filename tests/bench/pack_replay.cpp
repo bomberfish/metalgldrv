@@ -7,6 +7,7 @@
 // --quads fixes the size of each nonempty terrain draw (1..250). Use small draws to isolate submission cost.
 // --stream-mib updates the used part of a larger index buffer each frame, as when rebuilding chunks.
 // --reloads measures recompiling and linking the same sources in fresh GL objects, without file I/O or draws.
+// --uniform accepts one float or a comma-separated vector, e.g. --uniform direction=0,1,0.
 //
 // For each PREFIX, PREFIX.vert, PREFIX.frag and the optional PREFIX.tesc / .tese / .geom are linked; every active
 // attribute gets per-vertex data (float or integer as declared), the projection matrices (the compatibility matrix
@@ -102,7 +103,13 @@ GLuint linkProgram(const std::string& prefix, const Sources& sources) {
     return prog;
 }
 
-Program setup(const std::string& prefix, const std::vector<std::pair<std::string, float>>& floatUniforms) {
+struct Uniform {
+    std::string name;
+    float value[4] = {};
+    int n = 0;
+};
+
+Program setup(const std::string& prefix, const std::vector<Uniform>& uniforms) {
     Program P;
     P.prefix = prefix;
     P.prog = linkProgram(prefix, readStages(prefix));
@@ -142,8 +149,16 @@ Program setup(const std::string& prefix, const std::vector<std::pair<std::string
             glUniform1i(loc, unit++);
         }
     }
-    for (auto& [nm, v] : floatUniforms)
-        if (GLint loc = glGetUniformLocation(P.prog, nm.c_str()); loc >= 0) glUniform1f(loc, v);
+    for (auto& u : uniforms) {
+        GLint loc = glGetUniformLocation(P.prog, u.name.c_str());
+        if (loc < 0) continue;
+        switch (u.n) {
+        case 1: glUniform1fv(loc, 1, u.value); break;
+        case 2: glUniform2fv(loc, 1, u.value); break;
+        case 3: glUniform3fv(loc, 1, u.value); break;
+        case 4: glUniform4fv(loc, 1, u.value); break;
+        }
+    }
     glActiveTexture(GL_TEXTURE0);
     // vertex data for every active attribute: quads over the target
     glGenVertexArrays(1, &P.vao);
@@ -226,7 +241,7 @@ Program setup(const std::string& prefix, const std::vector<std::pair<std::string
 int main(int argc, char** argv) {
     std::vector<std::string> prefixes;
     int frames = 3, regions = 40, quads = 0, streamMiB = 0, reloads = 0;
-    std::vector<std::pair<std::string, float>> floatUniforms;
+    std::vector<Uniform> uniforms;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "--frames" && i + 1 < argc) frames = atoi(argv[++i]);
@@ -237,8 +252,19 @@ int main(int argc, char** argv) {
         else if (a == "--uniform" && i + 1 < argc) {
             std::string v = argv[++i];
             size_t eq = v.find('=');
-            if (eq == std::string::npos) return 2;
-            floatUniforms.push_back({v.substr(0, eq), (float)atof(v.c_str() + eq + 1)});
+            if (!eq || eq == std::string::npos) return 2;
+            Uniform u{v.substr(0, eq)};
+            const char* p = v.c_str() + eq + 1;
+            for (;;) {
+                if (u.n == 4) return 2;
+                char* end;
+                u.value[u.n++] = strtof(p, &end);
+                if (p == end) return 2;
+                if (!*end) break;
+                if (*end != ',') return 2;
+                p = end + 1;
+            }
+            uniforms.push_back(u);
         } else if (a.size() > 2 && a.compare(0, 2, "--") == 0) {
             fprintf(stderr, "unknown option %s\n", a.c_str());
             return 2;
@@ -328,7 +354,7 @@ int main(int argc, char** argv) {
     if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) fprintf(stderr, "depth-only FBO incomplete\n");
 
     std::vector<Program> progs;
-    for (auto& p : prefixes) progs.push_back(setup(p, floatUniforms));
+    for (auto& p : prefixes) progs.push_back(setup(p, uniforms));
     // element buffers are VAO state: give every VAO the uint32 buffer, then fill the others
     for (auto& P : progs) {
         glBindVertexArray(P.vao);
@@ -398,6 +424,9 @@ int main(int argc, char** argv) {
             glBindFramebuffer(GL_READ_FRAMEBUFFER, P.fbo);
             glReadBuffer(GL_COLOR_ATTACHMENT0 + P.probeAttachment);
             glReadPixels(0, 0, kWidth, kHeight, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+            uint64_t hash = 14695981039346656037ull;
+            for (auto b : px) hash = (hash ^ b) * 1099511628211ull;
+            printf("packreplay %s: attachment %d RGBA8 %016llx\n", P.prefix.c_str(), P.probeAttachment, (unsigned long long)hash);
             shaded = 0;
             for (size_t i = 0; i < px.size(); i += 4) shaded += !(px[i] == 0 && px[i + 1] == 255 && px[i + 2] == 0 && px[i + 3] == 0);
         }

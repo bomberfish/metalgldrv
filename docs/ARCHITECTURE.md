@@ -109,6 +109,20 @@ buffer indices: 0 = slots, 1 = `MGLSys` (per-draw system values), 2..17 =
 vertex buffer bindings (stage_in with dynamic strides), 30 = current generic
 attribute values (constant step), 18..21 xfb, 22+ multi-pass scratch.
 
+For indexed triangle multi-draws such as Sodium terrain, `classicBatchable` in
+`draw.mm` checks whether all sections can share those bindings. Metal still
+gets one draw per nonempty section, with its own index range and base vertex.
+Shaders reading `gl_DrawID` get a fresh `MGLSys` with the original section
+number, including skipped draws. Client arrays, primitive restart, storage
+writes and per-draw query accounting use the individual draw path.
+
+Flat shading with GL's last provoking vertex requires reordering each triangle
+or line for Metal. For buffer-backed lists, `rotatedIndexBuffer` fills the
+rotated copy in pages of 1024 primitives as draws touch them. Pages follow
+the primitive boundaries of the draw. Changing the index type, phase, topology
+or buffer contents invalidates the pages. Old storage stays alive until its
+last use on the GPU completes.
+
 ## Pipelines
 `ProgramVariant` = MSL generated for a `glsl::VariantKey` (pipeline kind + data
 the shader must bake in). `RenderPipelineKey` adds vertex formats, attachment
@@ -116,6 +130,24 @@ formats, blend state and sample count; depth/stencil formats are not part of
 Metal 4 pipelines. All compiled through `MTL4Compiler`. Render pipelines are cached
 on the variant they were built from, so they go away with the program (deleted
 or relinked).
+
+Each context also keeps recent successful GLSL compilations and links in
+least-recently-used order. Stage identity includes the source string boundaries
+and shader type. Link identity includes the compiled stages, attribute and
+fragment output bindings, transform feedback configuration and link flags.
+Each cache has a 24 MiB estimated storage budget, with limits of 256 stages and
+128 links. Up to two Metal libraries per link can be reused by exact variant
+key. Uniforms, block bindings and pipeline state caches belong to each new
+program. MSL overrides, compiler option overrides and MSL dumps bypass library
+reuse across programs.
+
+`METALGLDRV_STATS=1` reports `shader-reuse`, `program-link-reuse` and
+`variant-reuse`. To measure the reload cost of a set of assembled shader
+sources, run `build/tests/packreplay PREFIX... --reloads 5`. The harness also
+reports median submission time before `glFinish` and a checksum of the first
+floating-point color output read as RGBA8. Use `--quads 1 --regions 800` to
+stress draw submission or `--stream-mib 32` to update a small region of a
+large index buffer every frame.
 
 ## Compatibility profile (src/gl/compat.mm, arb_program.cpp)
 Fixed-function vertex and fragment processing are GLSL programs generated from the enabled state and cached by it;
