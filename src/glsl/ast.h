@@ -48,6 +48,7 @@ struct Type {
                base == BT::UInt64;
     }
     bool isNumeric() const { return dims.empty() && isNumericBase(); }  // scalar, vector or matrix
+    bool isHandle() const { return base == BT::Sampler || base == BT::Image; }
     bool isOpaque() const { return base == BT::Sampler || base == BT::Image || base == BT::AtomicUint; }
     bool containsOpaque() const;
     bool isStruct() const { return base == BT::Struct && dims.empty(); }
@@ -73,6 +74,7 @@ struct Type {
 enum class Packing : uint8_t { None, Shared, Packed, Std140, Std430 };
 
 struct Layout {
+    int samplerBinding = 0, imageBinding = 0;  // 1 bindless, -1 bound
     int location = -1, component = -1, binding = -1, offset = -1, align = -1, index = -1, set = -1;
     int localSize[3] = {-1, -1, -1};
     int maxVertices = -1, invocations = -1, vertices = -1, stream = -1;

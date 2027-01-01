@@ -612,7 +612,7 @@ void Linker::addUniformEntries(const std::string& name, const Type& t, TL L, uin
                               blockIndex, stageMask, ssbo, topArraySize, topArrayStride, location, usedLocs, nullptr);
         return;
     }
-    if (t.stripArrays().isOpaque()) return;  // reported separately with their slots
+    if (blockIndex < 0 && t.isOpaque()) return;  // default block opaque uniforms have their own slots
     Type et = t.elem();
     bool elemIsAggregate = !t.dims.empty() && (et.base == BT::Struct || !et.dims.empty());
     if (!t.dims.empty() && elemIsAggregate) {
@@ -1112,9 +1112,25 @@ void Linker::assignUniforms() {
                 us[gi].atomicCounterBufferIndex = ai;
             }
         }
+        if ((bt.base == BT::Sampler && v->q.layout.samplerBinding > 0) || (bt.base == BT::Image && v->q.layout.imageBinding > 0)) {
+            ob.handleSlot = slot;
+            for (int gi = 0; gi < groups; gi++) {
+                us[gi].handleSlot = slot + gi * inner;
+                us[gi].handleGroupSize = n;
+            }
+            pushSlots(SlotKind::Handle);
+        }
         for (auto& u : us) refl.uniforms.push_back(u);
         prog_->opaque[lf.path] = ob;
     }
+    for (auto& stage : prog_->stages)
+        for (auto& sh : stage.shaders) {
+            auto it = sh->extensions.find("GL_ARB_bindless_texture");
+            if (it != sh->extensions.end() && it->second != "disable" && prog_->handleTable < 0) {
+                prog_->handleTable = slot++;
+                refl.slots.push_back({SlotKind::HandleTable, 0});
+            }
+        }
     // Image uniform limits per stage and combined (GL 4.6 §7.6.1 / table 23.62).
     {
         enum : int {
@@ -1130,7 +1146,7 @@ void Linker::assignUniforms() {
                                                            "geometry", "fragment", "compute", "task", "mesh"};
         int perStage[(int)Stage::Count] = {}, combined = 0;
         for (auto& lf : leaves) {
-            if (lf.type.stripArrays().base != BT::Image) continue;
+            if (lf.type.stripArrays().base != BT::Image || lf.v->q.layout.imageBinding > 0) continue;
             int n = std::max(1, lf.type.totalArrayElements());
             for (int s = 0; s < (int)Stage::Count; s++)
                 if (lf.mask & (1u << s)) perStage[s] += n, combined += n;

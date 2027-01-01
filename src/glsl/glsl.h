@@ -134,7 +134,7 @@ const std::vector<std::string>& supportedSpirvExtensions();
 //                                            (for runtime-sized arrays .length())
 //   LodBias                                : float (low 32 bits) texture LOD bias of the sampler
 //                                            (Metal sampler states carry no bias; shaders add it)
-enum class SlotKind : uint8_t { DefaultUniforms, SystemValues, Ubo, Ssbo, AtomicCounter, Texture, Sampler, Image, BufferSize, XfbBuffer,
+enum class SlotKind : uint8_t { Handle, HandleTable, DefaultUniforms, SystemValues, Ubo, Ssbo, AtomicCounter, Texture, Sampler, Image, BufferSize, XfbBuffer,
                                 SubroutineIndices /* index = Stage: GPU address of uint[numLocations] selected subroutine indices */,
                                 LodBias /* like Sampler: float (low 32 bits) GL_TEXTURE_LOD_BIAS of the unit's effective sampler */,
                                 SamplerBorder /* integer samplers: GPU address of int4[2] {border color, clamp-to-border axis mask} */,
@@ -173,6 +173,8 @@ struct Uniform {  // GL "active uniform" (default block or block member)
     int matrixStride = 0;
     bool rowMajor = false;
     int location = -1;      // default block only; arrays occupy [location, location+arraySize)
+    int handleGroupSize = 0;
+    int handleSlot = -1;    // bindless handle or index of the unit fallback
     int slot = -1;          // sampler/image uniforms: first argument slot (array elements follow)
     int binding = 0;        // initial texture unit / image unit / atomic counter binding
     int atomicCounterBufferIndex = -1;

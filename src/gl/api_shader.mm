@@ -58,6 +58,7 @@ void setupLinkedProgram(ProgramObj* p) {
         if (u.name.ends_with("[0]")) p->uniformNames.emplace(u.name.substr(0, u.name.size() - 3), (int)i);
     }
     p->resources.reset();
+    p->uniformHandles.clear();
     p->samplerUnits.assign(r.slots.size(), 0);
     // Initial opaque bindings from layout(binding=)
     for (size_t s = 0; s < r.slots.size(); s++) {
@@ -1135,7 +1136,7 @@ API void APIENTRY glGetTransformFeedbackVarying(GLuint program, GLuint index, GL
 // ---------------------------------------------------------------------------
 // uniform setters
 // ---------------------------------------------------------------------------
-enum class SrcKind { Float, Int, UInt, Double, Int64, UInt64 };
+enum class SrcKind { Handle, Float, Int, UInt, Double, Int64, UInt64 };
 
 static void setUniform(Context* ctx, ProgramObj* p, GLint location, GLsizei count, SrcKind kind, int comps, int cols, bool transpose,
                        const void* data) {
@@ -1152,7 +1153,9 @@ static void setUniform(Context* ctx, ProgramObj* p, GLint location, GLsizei coun
     int rows = matrix ? comps / cols : comps;
     // type compatibility
     if (ts.base == BaseType::Sampler || ts.base == BaseType::Image) {
-        if (kind != SrcKind::Int || comps != 1 || matrix) return ctx->setError(GL_INVALID_OPERATION);
+        if (kind == SrcKind::Handle) {
+            if (u.handleSlot < 0) return ctx->setError(GL_INVALID_OPERATION);
+        } else if (kind != SrcKind::Int || comps != 1 || matrix) return ctx->setError(GL_INVALID_OPERATION);
     } else if (ts.base == BaseType::Bool) {
         if (kind == SrcKind::Double || kind == SrcKind::Int64 || kind == SrcKind::UInt64 || matrix || ts.components() != comps)
             return ctx->setError(GL_INVALID_OPERATION);
@@ -1168,10 +1171,21 @@ static void setUniform(Context* ctx, ProgramObj* p, GLint location, GLsizei coun
         return ctx->setError(GL_INVALID_OPERATION, "count > 1 for non-array uniform");
     int n = std::min(count, arraySize - loc.element);
     if (ts.base == BaseType::Sampler || ts.base == BaseType::Image) {
+        if (kind == SrcKind::Handle) {
+            if (p->uniformHandles.empty()) p->uniformHandles.resize(p->refl.slots.size());
+            for (int i = 0; i < n; i++) {
+                int h = u.handleSlot + loc.element + i;
+                p->uniformHandles[h] = ((const GLuint64*)data)[i];
+                p->samplerUnits[h] = -1;
+            }
+            return;
+        }
         const GLint* v = (const GLint*)data;
         int maxUnit = ts.base == BaseType::Sampler ? kMaxTextureUnits : kMaxImageUnits;
         for (int i = 0; i < n; i++)
             if (v[i] < 0 || v[i] >= maxUnit) return ctx->setError(GL_INVALID_VALUE, "sampler unit out of range");
+        if (u.handleSlot >= 0)
+            for (int i = 0; i < n; i++) p->samplerUnits[u.handleSlot + loc.element + i] = 0;
         // update every slot of this uniform/element
         for (size_t s = 0; s < p->refl.slots.size(); s++) {
             const auto& sl = p->refl.slots[s];
@@ -1228,12 +1242,28 @@ static ProgramObj* activeUniformProgram(Context* ctx) {
 static void setUniformOf(Context* ctx, GLuint prog, GLint location, GLsizei count, SrcKind kind, int comps, int cols, bool transpose,
                          const void* data) {
     if (ctx->listRecording) {
-        size_t elem = kind == SrcKind::Double || kind == SrcKind::Int64 || kind == SrcKind::UInt64 ? 8 : 4;
+        size_t elem = kind == SrcKind::Handle || kind == SrcKind::Double || kind == SrcKind::Int64 || kind == SrcKind::UInt64 ? 8 : 4;
         const uint8_t* p = (const uint8_t*)data;
         std::vector<uint8_t> bytes(p, p + (size_t)std::max(count, 0) * comps * elem);
         MGL_RECORD(setUniformOf(ctx, prog, location, count, kind, comps, cols, transpose, bytes.data()));
     }
     setUniform(ctx, prog ? getProgram(ctx, prog) : activeUniformProgram(ctx), location, count, kind, comps, cols, transpose, data);
+}
+
+API void APIENTRY glUniformHandleui64vARB(GLint location, GLsizei count, const GLuint64* values) {
+    MGL_CTX();
+    setUniformOf(ctx, 0, location, count, SrcKind::Handle, 1, 1, false, values);
+}
+API void APIENTRY glUniformHandleui64ARB(GLint location, GLuint64 value) {
+    glUniformHandleui64vARB(location, 1, &value);
+}
+API void APIENTRY glProgramUniformHandleui64vARB(GLuint program, GLint location, GLsizei count, const GLuint64* values) {
+    MGL_CTX();
+    if (!program) return ctx->setError(GL_INVALID_VALUE);
+    setUniformOf(ctx, program, location, count, SrcKind::Handle, 1, 1, false, values);
+}
+API void APIENTRY glProgramUniformHandleui64ARB(GLuint program, GLint location, GLuint64 value) {
+    glProgramUniformHandleui64vARB(program, location, 1, &value);
 }
 
 #define UNIFORM_SCALARS(T, Kind, suffix, ext)                                                                                       \
@@ -1363,7 +1393,9 @@ static void getUniform(Context* ctx, GLuint program, GLint location, GLsizei buf
             const auto& sl = p->refl.slots[s];
             if (sl.kind != glsl::SlotKind::Texture && sl.kind != glsl::SlotKind::Image) continue;
             if ((int)sl.index == loc.uniform && (int)sl.element == loc.element) {
-                out[0] = (T)p->samplerUnits[s];
+                if (u.handleSlot >= 0 && p->samplerUnits[u.handleSlot + loc.element] < 0)
+                    out[0] = (T)p->uniformHandles[u.handleSlot + loc.element];
+                else out[0] = (T)p->samplerUnits[s];
                 return;
             }
         }

@@ -480,6 +480,130 @@ static id<MTLTexture> inertTextureCopy(Context* ctx, id<MTLTexture> v) {
     return c;
 }
 
+static id<MTLTexture> shaderImageView(Context* ctx, const ImageUnit& iu, GLenum target, bool inertImage) {
+    id<MTLTexture> view = nil;
+    uint64_t serial = ctx->serial();
+    if (inertImage && iu.tex && (iu.tex->target == GL_TEXTURE_BUFFER || (iu.tex->mtl && iu.tex->mtl.sampleCount > 1)))
+        return nil;
+    // Metal has no color views of depth/stencil storage (GL leaves such image access undefined).
+    if (iu.tex && imageUnitValid(iu) && ensureTextureStorage(ctx, iu.tex.get()) &&
+        !(isDepthOrStencil(iu.tex->storageFmt) && formatInfo(iu.format) && !isDepthOrStencil(formatInfo(iu.format)))) {
+        Texture* t = iu.tex.get();
+        const FormatInfo* f = formatInfo(iu.format);
+        MTLPixelFormat pf = f ? f->mtl : t->mtl.pixelFormat;
+        if (t->target == GL_TEXTURE_BUFFER) {
+            view = t->mtl;
+            // image stores go to the buffer's memory: CPU access must wait for them
+            if (t->buffer) t->buffer->lastUse = t->buffer->lastGpuWrite = serial;
+        } else if (t->mtl.sampleCount > 1) {
+            if (pf != t->mtl.pixelFormat && !(t->mtl.usage & MTLTextureUsagePixelFormatView)) pf = t->mtl.pixelFormat;
+            if (ctx->strict()) view = msImageShadow(ctx, t, iu, pf, f);
+        } else {
+            MTLTextureType vt = t->msArray ? MTLTextureType2DArray : mtlTextureType(target, t->samples);
+            // imageCube / imageCubeArray are declared as texture2d_array in MSL.
+            if (vt == MTLTextureTypeCube || vt == MTLTextureTypeCubeArray) vt = MTLTextureType2DArray;
+            NSUInteger slices = t->mtl.arrayLength * (t->mtl.textureType == MTLTextureTypeCube || t->mtl.textureType == MTLTextureTypeCubeArray ? 6 : 1);
+            NSRange sr = NSMakeRange(0, slices);
+            if (t->msArray) {
+                // one layer = `samples` slices; the shader indexes them (VariantKey::msArraySlots)
+                if (!iu.layered && t->target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY)
+                    sr = NSMakeRange(std::min<NSUInteger>((NSUInteger)iu.layer * t->samples, slices - t->samples), t->samples);
+            } else if (!iu.layered && (t->mtl.textureType == MTLTextureType2DArray || t->mtl.textureType == MTLTextureTypeCube ||
+                                       t->mtl.textureType == MTLTextureTypeCubeArray)) {
+                sr = NSMakeRange(std::min<NSUInteger>(iu.layer, slices - 1), 1);
+                vt = MTLTextureType2D;
+            }
+            if (pf != t->mtl.pixelFormat && !(t->mtl.usage & MTLTextureUsagePixelFormatView)) pf = t->mtl.pixelFormat;
+            NSUInteger lvl = std::min(iu.level, t->storageLevels - 1);
+            if (t->mtl.textureType == MTLTextureType3D && !iu.layered && vt == MTLTextureType2D) {
+                view = imageSliceCopy(ctx, t->mtl, pf, lvl, iu.layer, iu.access != GL_READ_ONLY && !inertImage);
+            } else {
+                // read-only images of sparse textures read through the residency-correct twin
+                id<MTLTexture> base = iu.access == GL_READ_ONLY && t->sparseRead ? t->sparseRead : t->mtl;
+                view = [base newTextureViewWithPixelFormat:pf textureType:vt levels:NSMakeRange(lvl, 1) slices:sr];
+                if (view && inertImage) view = inertTextureCopy(ctx, view);
+            }
+            ctx->dev->retainUntil(view, serial);
+        }
+        t->lastUse = serial;
+        if (!inertImage) t->lastGpuWrite = serial;
+    }
+    return view;
+}
+
+// Matches MGLHandle<T> in the MSL emitter. IDs are Metal resource IDs, not
+// CPU pointers. The table and views live with the submitting command buffer.
+struct HandleDescriptor {
+    uint64_t texture, sampler, bias, samples;
+};
+static_assert(sizeof(HandleDescriptor) == 32);
+
+static uint64_t handleTable(Context* ctx, ProgramObj* prog, uint64_t* slots, bool inert) {
+    size_t n = 1;
+    for (const auto& [token, entry] : ctx->residentHandles) n = std::max(n, size_t(uint32_t(token)) + 1);
+    // Uniform1i is still allowed for bindless uniforms. Its descriptor uses
+    // the existing texture-unit slots. Reserve those entries after the handles.
+    size_t end = n;
+    for (const auto& u : prog->refl.uniforms)
+        if (u.handleSlot >= 0) end += u.arraySize;
+    auto alloc = ctx->upload(end * sizeof(HandleDescriptor), 16);
+    auto* table = (HandleDescriptor*)alloc.cpu;
+    memset(table, 0, end * sizeof(HandleDescriptor));
+    table[0].samples = end;
+    for (const auto& [token, entry] : ctx->residentHandles) {
+        HandleDescriptor& dst = table[uint32_t(token)];
+        auto& h = *entry.handle;
+        Texture* t = h.tex.get();
+        if (h.format) {
+            GLenum target = t->target;
+            if (!h.layered && target != GL_TEXTURE_BUFFER && target != GL_TEXTURE_2D_MULTISAMPLE) target = GL_TEXTURE_2D;
+            ImageUnit iu{t, h.level, h.layered, h.layer, entry.access, h.format};
+            id<MTLTexture> v = shaderImageView(ctx, iu, target, inert && entry.access != GL_READ_ONLY);
+            if (v) {
+                MTLResourceID rid = v.gpuResourceID;
+                memcpy(&dst.texture, &rid, 8);
+                dst.samples = t->samples;
+            }
+        } else {
+            SamplerState state = h.sampler ? h.sampler->state : t->sampler;
+            __unsafe_unretained id<MTLTexture> v = nil;
+            bool complete;
+            textureSamplingViewInto(ctx, t, state, t->target, false, &complete, &v);
+            if (!v) continue;
+            t->lastUse = ctx->serial();
+            if (t->buffer) t->buffer->lastUse = t->lastUse;
+            MTLResourceID rid = t->resourceIDFor(v);
+            memcpy(&dst.texture, &rid, 8);
+            bool integer = t->storageFmt && (t->storageFmt->kind == FmtKind::UInt || t->storageFmt->kind == FmtKind::SInt ||
+                                              t->storageFmt->kind == FmtKind::Stencil);
+            __unsafe_unretained id<MTLSamplerState> sampler = nil;
+            samplerStateInto(state, integer, &sampler, &rid);
+            memcpy(&dst.sampler, &rid, 8);
+            float bias = std::clamp(state.lodBias, -16.0f, 16.0f);
+            memcpy(&dst.bias, &bias, 4);
+        }
+    }
+    for (const auto& u : prog->refl.uniforms) {
+        if (u.handleSlot < 0) continue;
+        for (int j = 0; j < u.arraySize; j++) {
+            int i = u.handleSlot + j;
+            if (prog->samplerUnits[i] < 0) {
+                slots[i] = prog->uniformHandles[i];
+                continue;
+            }
+            int src = u.slot + j;
+            auto& dst = table[n];
+            slots[i] = n++;
+            dst.texture = slots[src];
+            if (prog->refl.slots[src].kind == glsl::SlotKind::Texture) {
+                dst.sampler = slots[src + u.handleGroupSize];
+                dst.bias = slots[src + 2 * u.handleGroupSize];
+            } else if (u.handleSlot - u.slot == 2 * u.handleGroupSize) dst.samples = slots[src + u.handleGroupSize];
+        }
+    }
+    return alloc.gpu;
+}
+
 // `inert` (ARB_post_depth_coverage pre-passes): storage buffers, atomic counter buffers and writable images that
 // the pre-rasterization stages use are bound as copies, so the pre-pass vertex processing reads the same data as the
 // real draw but its writes are discarded.
@@ -495,6 +619,13 @@ static uint64_t buildArguments(Context* ctx, ProgramObj* prog, bool forCompute, 
     for (size_t i = 0; i < nslots; i++) {
         const glsl::Slot& s = r.slots[i];
         uint64_t v = 0;
+        if (!prog->uniformHandles.empty() && s.textureTarget && s.kind != glsl::SlotKind::Handle) {
+            int handle = r.uniforms[s.index].handleSlot;
+            if (handle >= 0 && prog->samplerUnits[handle + s.element] < 0) {
+                slot[i] = 0;  // no unit fallback needed
+                continue;
+            }
+        }
         switch (s.kind) {
         case glsl::SlotKind::DefaultUniforms: {
             if (!uniformsAddr) {
@@ -676,59 +807,8 @@ static uint64_t buildArguments(Context* ctx, ProgramObj* prog, bool forCompute, 
         case glsl::SlotKind::Image: {
             int unit = std::clamp(prog->samplerUnits[i], 0, kMaxImageUnits - 1);
             ImageUnit& iu = ctx->imageUnits[unit];
-            id<MTLTexture> view = nil;
-            // inert: a writable image of a pre-rasterization stage binds a copy (none for buffer and multisample images)
-            bool inertImage = inert && iu.access != GL_READ_ONLY && s.index < r.uniforms.size() && (r.uniforms[s.index].stageMask & preRaster);
-            if (inertImage && iu.tex && (iu.tex->target == GL_TEXTURE_BUFFER || (iu.tex->mtl && iu.tex->mtl.sampleCount > 1))) {
-                static bool warned = false;
-                if (!warned) MGL_WARN("post_depth_coverage pre-pass: buffer/multisample images of pre-rasterization stages read as zero");
-                warned = true;
-                v = 0;
-                break;
-            }
-            // Metal has no color views of depth/stencil storage (GL leaves such image access undefined).
-            if (iu.tex && imageUnitValid(iu) && ensureTextureStorage(ctx, iu.tex.get()) &&
-                !(isDepthOrStencil(iu.tex->storageFmt) && formatInfo(iu.format) && !isDepthOrStencil(formatInfo(iu.format)))) {
-                Texture* t = iu.tex.get();
-                const FormatInfo* f = formatInfo(iu.format);
-                MTLPixelFormat pf = f ? f->mtl : t->mtl.pixelFormat;
-                if (t->target == GL_TEXTURE_BUFFER) {
-                    view = t->mtl;
-                    // image stores go to the buffer's memory: CPU access must wait for them
-                    if (t->buffer) t->buffer->lastUse = t->buffer->lastGpuWrite = serial;
-                } else if (t->mtl.sampleCount > 1) {
-                    if (pf != t->mtl.pixelFormat && !(t->mtl.usage & MTLTextureUsagePixelFormatView)) pf = t->mtl.pixelFormat;
-                    if (ctx->strict()) view = msImageShadow(ctx, t, iu, pf, f);
-                } else {
-                    MTLTextureType vt = t->msArray ? MTLTextureType2DArray : mtlTextureType(s.textureTarget, t->samples);
-                    // imageCube / imageCubeArray are declared as texture2d_array in MSL.
-                    if (vt == MTLTextureTypeCube || vt == MTLTextureTypeCubeArray) vt = MTLTextureType2DArray;
-                    NSUInteger slices = t->mtl.arrayLength * (t->mtl.textureType == MTLTextureTypeCube || t->mtl.textureType == MTLTextureTypeCubeArray ? 6 : 1);
-                    NSRange sr = NSMakeRange(0, slices);
-                    if (t->msArray) {
-                        // one layer = `samples` slices; the shader indexes them (VariantKey::msArraySlots)
-                        if (!iu.layered && t->target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY)
-                            sr = NSMakeRange(std::min<NSUInteger>((NSUInteger)iu.layer * t->samples, slices - t->samples), t->samples);
-                    } else if (!iu.layered && (t->mtl.textureType == MTLTextureType2DArray || t->mtl.textureType == MTLTextureTypeCube ||
-                                               t->mtl.textureType == MTLTextureTypeCubeArray)) {
-                        sr = NSMakeRange(std::min<NSUInteger>(iu.layer, slices - 1), 1);
-                        vt = MTLTextureType2D;
-                    }
-                    if (pf != t->mtl.pixelFormat && !(t->mtl.usage & MTLTextureUsagePixelFormatView)) pf = t->mtl.pixelFormat;
-                    NSUInteger lvl = std::min(iu.level, t->storageLevels - 1);
-                    if (t->mtl.textureType == MTLTextureType3D && !iu.layered && vt == MTLTextureType2D) {
-                        view = imageSliceCopy(ctx, t->mtl, pf, lvl, iu.layer, iu.access != GL_READ_ONLY && !inertImage);
-                    } else {
-                        // read-only images of sparse textures read through the residency-correct twin
-                        id<MTLTexture> base = iu.access == GL_READ_ONLY && t->sparseRead ? t->sparseRead : t->mtl;
-                        view = [base newTextureViewWithPixelFormat:pf textureType:vt levels:NSMakeRange(lvl, 1) slices:sr];
-                        if (view && inertImage) view = inertTextureCopy(ctx, view);
-                    }
-                    ctx->dev->retainUntil(view, serial);
-                }
-                t->lastUse = serial;
-                if (!inertImage) t->lastGpuWrite = serial;
-            }
+            bool copy = inert && iu.access != GL_READ_ONLY && s.index < r.uniforms.size() && (r.uniforms[s.index].stageMask & preRaster);
+            id<MTLTexture> view = shaderImageView(ctx, iu, s.textureTarget, copy);
             // Invalid image units (GL 4.6 §8.26) get a null texture: loads return zero and
             // stores are dropped.
             if (view) {
@@ -756,6 +836,8 @@ static uint64_t buildArguments(Context* ctx, ProgramObj* prog, bool forCompute, 
             v = u.gpu;
             break;
         }
+        case glsl::SlotKind::Handle: break;  // filled by the table after all ordinary bindings
+        case glsl::SlotKind::HandleTable: v = handleTable(ctx, prog, slot, inert); break;
         case glsl::SlotKind::SystemValues:
         case glsl::SlotKind::XfbBuffer:
             break;
@@ -958,7 +1040,7 @@ static bool setupVertexInput(Context* ctx, ProgramObj* prog, RenderPipelineKey& 
                     // Unnormalized integer data feeding a float input: Metal converts integer formats to float.
                     f = vertexFormatFor(va->type, va->size, false, true);
                 }
-                if (va->type == GL_DOUBLE && va->isLong) {
+                if ((va->type == GL_DOUBLE || va->type == GL_UNSIGNED_INT64_ARB) && va->isLong) {
                     // dvecN arrive as raw bits: double/dvec2 -> uint2/uint4 at L; dvec3/4 -> uint4 at L
                     // plus uint2/uint4 at the second-half attribute (same binding, +16 bytes)
                     int dwords = va->size * 2;
@@ -992,7 +1074,7 @@ static bool setupVertexInput(Context* ctx, ProgramObj* prog, RenderPipelineKey& 
                 ak.format = (uint8_t)f;
                 ak.bufferIndex = kBufCurrentAttribs;
                 ak.offset = 16 * loc;
-                if (ts.base == BaseType::Double) {
+                if (ts.base == BaseType::Double || ts.base == BaseType::Sampler || ts.base == BaseType::Image) {
                     // double current values: 32 bytes per location after the float block
                     ak.format = (uint8_t)(ts.rows == 1 ? MTLVertexFormatUInt2 : MTLVertexFormatUInt4);
                     ak.offset = 16 * kMaxVertexAttribs + 32 * loc;

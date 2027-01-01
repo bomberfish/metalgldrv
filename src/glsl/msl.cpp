@@ -205,7 +205,7 @@ private:
         switch (t.base) {
             case BT::Struct: return structName(t.sdef);
             case BT::Sampler:
-            case BT::Image: return texType(t, 0);
+            case BT::Image: return P->handleTable >= 0 ? "ulong" : texType(t, 0);
             case BT::AtomicUint: return "device atomic_uint*";
             case BT::Void: return "void";
             default: break;
@@ -756,7 +756,7 @@ std::string Emitter::layoutSig(const TL& L) {
 }
 
 std::string Emitter::loaderFor(const Type& t, const TL& L) {
-    if (t.dims.empty() && t.isNumeric() && !t.cols) return "mgl_ld_" + mt(t);
+    if (t.dims.empty() && (t.isNumeric() || t.isHandle()) && !t.cols) return "mgl_ld_" + mt(t);
     std::string key = "ld:" + t.str() + ":" + (t.sdef ? std::to_string(t.sdef->id) : "") + ":" + layoutSig(L);
     auto it = helperByKey_.find(key);
     if (it != helperByKey_.end()) return it->second;
@@ -772,7 +772,7 @@ std::string Emitter::loaderFor(const Type& t, const TL& L) {
         for (size_t i = 0; i < t.sdef->members.size(); i++) {
             const Member& m = t.sdef->members[i];
             if (m.type.isArray() && m.type.dims[0] == 0) continue;
-            if (m.type.containsOpaque()) fail("structures containing opaque types cannot be used as values");
+            if (m.type.containsOpaque() && P->handleTable < 0) fail("structures containing opaque types cannot be used as values");
             body += "    r.m_" + m.name + " = " + loaderFor(m.type, L->members[i]) + "(p, o + " + std::to_string(L->offsets[i]) + "u);\n";
         }
         body += "    return r;\n";
@@ -801,7 +801,7 @@ std::string Emitter::loaderFor(const Type& t, const TL& L) {
 }
 
 std::string Emitter::storerFor(const Type& t, const TL& L) {
-    if (t.dims.empty() && t.isNumeric() && !t.cols) return "mgl_st_" + mt(t);
+    if (t.dims.empty() && (t.isNumeric() || t.isHandle()) && !t.cols) return "mgl_st_" + mt(t);
     std::string key = "st:" + t.str() + ":" + (t.sdef ? std::to_string(t.sdef->id) : "") + ":" + layoutSig(L);
     auto it = helperByKey_.find(key);
     if (it != helperByKey_.end()) return it->second;
@@ -1144,6 +1144,17 @@ std::string Emitter::ex(const Expr* e) {
         case EK::Index:
         case EK::Field: {
             Acc a;
+            if (P->handleTable >= 0 && e->type.isHandle() && !e->type.isArray()) {
+                auto* root = e;
+                while (root->kind == EK::Index) root = root->args[0];
+                if (root->kind == EK::Var && !root->var->block && root->var->q.storage == Storage::Uniform) {
+                    auto it = P->opaque.find(root->var->name);
+                    if (it != P->opaque.end() && it->second.handleSlot >= 0) {
+                        std::string name = "A->s" + std::to_string(it->second.handleSlot);
+                        return e == root ? name : name + "[" + opaqueIndex(e, root) + "]";
+                    }
+                }
+            }
             if (bufAccess(e, a)) return loadAcc(a);
             if (e->kind == EK::Var) {
                 const Variable* v = e->var;
@@ -1155,7 +1166,7 @@ std::string Emitter::ex(const Expr* e) {
                     const int* ls = stage_ == Stage::Task ? r.taskLocalSize : stage_ == Stage::Mesh ? r.meshLocalSize : r.localSize;
                     return "uint3(" + std::to_string(ls[0]) + "u, " + std::to_string(ls[1]) + "u, " + std::to_string(ls[2]) + "u)";
                 }
-                if (v->type.isOpaque()) fail("opaque variable '" + v->name + "' used as a value");
+                if (v->type.isOpaque() && !(P->handleTable >= 0 && v->type.isHandle())) fail("opaque variable '" + v->name + "' used as a value");
                 if (v->constVal && v->q.storage == Storage::Const && !v->param) {
                     if (v->type.isArray()) return constArray(v->type, *v->constVal);
                     size_t i = 0;
@@ -1172,7 +1183,7 @@ std::string Emitter::ex(const Expr* e) {
             }
             std::string idx = ex(e->args[1]);
             const Expr* b = unswizzle(e->args[0], idx);
-            if (b->type.isOpaque() || b->type.stripArrays().isOpaque()) fail("opaque array used as a value");
+            if (b->type.isOpaque() && P->handleTable < 0) fail("opaque array used as a value");
             if (b->kind == EK::Var)
                 if (auto it = resizedIn_.find(b->var); it != resizedIn_.end())
                     idx = "min(uint(" + idx + "), " + std::to_string(it->second - 1) + "u)";
@@ -1265,6 +1276,8 @@ std::string Emitter::ex(const Expr* e) {
 std::string Emitter::ctor(const Expr* e) {
     const Type& T = e->type;
     const auto& args = e->args;
+    if (P->handleTable >= 0 && !T.isArray() && args.size() == 1 && (T.isHandle() || (args[0]->type.isHandle() && T.isNumeric())))
+        return "as_type<" + mt(T) + ">(" + ex(args[0]) + ")";
     if (T.isArray()) {
         std::string r = mt(T) + "{{";
         for (size_t i = 0; i < args.size(); i++) r += (i ? ", " : "") + ex(args[i]);
@@ -1404,6 +1417,22 @@ std::string Emitter::withOuts(const std::string& callee, const Expr* e, const st
 }
 
 std::pair<std::string, std::string> Emitter::texRef(const Expr* e) {
+    if (P->handleTable >= 0 && e->type.isHandle() && !e->type.isArray()) {
+        auto* root = e;
+        while (root->kind == EK::Index || root->kind == EK::Field) root = root->args[0];
+        const Variable* v = root->kind == EK::Var ? root->var : nullptr;
+        if (!v || v->block || (!v->param && v->q.storage != Storage::Uniform) ||
+            v->q.layout.samplerBinding > 0 || v->q.layout.imageBinding > 0) {
+            std::string h = ex(e);
+            std::string table = "A->s" + std::to_string(P->handleTable);
+            std::string ref = "mgl_handle<" + texType(e->type, v ? v->q.memory : 0) + ">(" + table + ", " + h + ")";
+            texSlot_ = -1;
+            texBias_ = ref + ".bias";
+            texBorder_.clear();
+            texSamples_ = ref + ".samples";
+            return {ref + ".tex", ref + ".smp"};
+        }
+    }
     // opaque members of uniform structs: resolve the constant access path to its binding
     if (e->kind == EK::Field || (e->kind == EK::Index && e->args[0]->kind == EK::Field)) {
         const Expr* leaf = e->kind == EK::Field ? e : e->args[0];
@@ -2409,7 +2438,7 @@ void Emitter::stmt(const Stmt* s, std::string& o, int in) {
             return;
         case SK::Decl:
             for (auto* v : s->vars) {
-                if (v->type.isOpaque()) fail("local variables of opaque type are not supported");
+                if (v->type.isOpaque() && !(P->handleTable >= 0 && v->type.isHandle())) fail("local variables of opaque type are not supported");
                 o += ind(in) + mt(v->type) + " " + varName(v);
                 // GLSL leaves uninitialized locals undefined; in MSL reading one is UB that the
                 // optimizer may exploit (e.g. treating a path as unreachable), so zero them.
@@ -2672,7 +2701,7 @@ void Emitter::collectStructs(std::vector<const StructDef*>& order) {
         std::string n = structName(sd);
         if (seen.count(n)) return;
         for (auto& m : sd->members)
-            if (m.type.containsOpaque()) return;
+            if (m.type.containsOpaque() && P->handleTable < 0) return;
         seen.insert(n);
         for (auto& m : sd->members) {
             Type b = m.type.stripArrays();
@@ -2746,6 +2775,7 @@ void Emitter::emitArgs(std::string& o) {
             else decl[slot] = type + " s" + std::to_string(slot) + ";";
             for (int i = 1; i < ob.count; i++) skip[slot + i] = true;
         };
+        if (ob.handleSlot >= 0) group(ob.handleSlot, "ulong");
         // multisample uniforms bound to emulated (2D array) multisample storage, see VariantKey::msArraySlots
         auto msArray = [&](int slot) { return ob.type.ms && slot >= 0 && slot < 64 && ((K.msArraySlots >> slot) & 1); };
         auto arrayType = [&]() {
@@ -2767,6 +2797,15 @@ void Emitter::emitArgs(std::string& o) {
     for (auto& acb : P->refl.atomicCounterBuffers) decl[acb.slot] = "device uchar* s" + std::to_string(acb.slot) + ";";
     for (auto& ss : P->refl.subroutines)
         if (ss.slot >= 0) decl[ss.slot] = "device const uint* s" + std::to_string(ss.slot) + ";";
+    if (P->handleTable >= 0) {
+        decl[P->handleTable] = "device const ulong* s" + std::to_string(P->handleTable) + ";";
+        o += R"(
+template<typename T> struct MGLHandle { T tex; sampler smp; float2 bias; uint2 samples; };
+template<typename T> inline device const MGLHandle<T>& mgl_handle(device const ulong* table, ulong h) {
+    return ((device const MGLHandle<T>*)table)[uint(h) < uint(table[3]) ? uint(h) : 0u];
+}
+)";
+    }
     o += "struct MGLArgs {\n";
     bool any = false;
     for (size_t i = 0; i < slots.size(); i++) {
@@ -3177,7 +3216,7 @@ std::string Emitter::vsInputs(bool stageIn, std::string& inS, bool& anyIn, const
         std::vector<std::pair<Type, std::string>> leaves;
         flatten(v->type, "", leaves);
         for (auto& [lt, a] : leaves) {
-            if (lt.base == BT::Double) {
+            if (lt.base == BT::Double || lt.isHandle()) {
                 if (lt.vec <= 2) declWidth[loc] = std::max(declWidth[loc], comp + 2 * lt.vec);
                 else if (loc < 32) wideMask |= 1u << loc;
                 loc++;
@@ -3213,7 +3252,7 @@ std::string Emitter::vsInputs(bool stageIn, std::string& inS, bool& anyIn, const
                     anyIn = true;
                     continue;
                 }
-                if (lt.base == BT::Double) {
+                if (lt.base == BT::Double || lt.isHandle()) {
                     std::string L1 = std::to_string(secondHalfAttribute(loc, wideMask));  // second half
                     if (n <= 2) {
                         inS += "    uint" + std::to_string(2 * n) + " a" + L0 + " [[attribute(" + L0 + ")]];\n";
@@ -3258,7 +3297,7 @@ std::string Emitter::vsInputs(bool stageIn, std::string& inS, bool& anyIn, const
             std::string ptr = "mgl_vptr(D, " + std::to_string(f.binding) + "u, " + std::to_string(f.relativeOffset) + "u, mgl_vid, mgl_vinst)";
             std::string cur = "sys.currentAttrib[" + L0 + "]";
             std::string val;
-            if (lt.base == BT::Double) {
+            if (lt.base == BT::Double || lt.isHandle()) {
                 std::string d4 = f.enabled ? (f.isDouble ? "mgl_fetch_d(" + ptr + ", " + std::to_string(f.size) + "u)"
                                                          : "mgl_f64_from_float(mgl_fetch_f(" + ptr + ", " + std::to_string(f.glType) + "u, " +
                                                                std::to_string(f.size) + "u, " + (f.normalized ? "true" : "false") + "))")

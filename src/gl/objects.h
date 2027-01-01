@@ -412,7 +412,7 @@ inline int vertexElementBytes(GLenum type, GLint size) {
     switch (type) {
     case GL_BYTE: case GL_UNSIGNED_BYTE: return n;
     case GL_SHORT: case GL_UNSIGNED_SHORT: case GL_HALF_FLOAT: return 2 * n;
-    case GL_DOUBLE: return 8 * n;
+    case GL_UNSIGNED_INT64_ARB: case GL_DOUBLE: return 8 * n;
     case GL_INT_2_10_10_10_REV: case GL_UNSIGNED_INT_2_10_10_10_REV: case GL_UNSIGNED_INT_10F_11F_11F_REV: return 4;
     default: return 4 * n;
     }
@@ -505,6 +505,7 @@ public:
     struct Loc { int uniform; int element; };
     std::vector<Loc> locations;
     // current values of sampler/image uniforms (texture unit per element)
+    std::vector<GLuint64> uniformHandles;
     std::vector<int> samplerUnits;  // indexed by slot
     int8_t fragmentWritesMemory = -1;  // the fragment stage uses images, storage blocks or atomic counters (-1: not known yet)
     std::vector<int> blockBindings; // uniform block index -> binding point

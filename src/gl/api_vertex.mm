@@ -93,6 +93,7 @@ static GLenum attribFormatError(GLint size, GLenum type, bool normalized, bool i
     case GL_BYTE: case GL_UNSIGNED_BYTE: case GL_SHORT: case GL_UNSIGNED_SHORT: case GL_INT: case GL_UNSIGNED_INT:
         typeOk = !isLong;
         break;
+    case GL_UNSIGNED_INT64_ARB: typeOk = isLong && size == 1; break;
     case GL_DOUBLE: typeOk = !integer; break;
     case GL_FLOAT: case GL_HALF_FLOAT: case GL_FIXED: case GL_INT_2_10_10_10_REV: case GL_UNSIGNED_INT_2_10_10_10_REV:
     case GL_UNSIGNED_INT_10F_11F_11F_REV:
@@ -656,3 +657,25 @@ API void APIENTRY glVertexAttribP1uiv(GLuint i, GLenum type, GLboolean norm, con
 API void APIENTRY glVertexAttribP2uiv(GLuint i, GLenum type, GLboolean norm, const GLuint* v) { MGL_CTX(); setAttribP(ctx, i, 2, type, norm, *v); }
 API void APIENTRY glVertexAttribP3uiv(GLuint i, GLenum type, GLboolean norm, const GLuint* v) { MGL_CTX(); setAttribP(ctx, i, 3, type, norm, *v); }
 API void APIENTRY glVertexAttribP4uiv(GLuint i, GLenum type, GLboolean norm, const GLuint* v) { MGL_CTX(); setAttribP(ctx, i, 4, type, norm, *v); }
+
+// Bindless vertex inputs use the same two raw 32-bit lanes as a double.
+API void APIENTRY glVertexAttribL1ui64ARB(GLuint index, GLuint64EXT x) {
+    MGL_CTX();
+    if (index >= kMaxVertexAttribs) return ctx->setError(GL_INVALID_VALUE);
+    MGL_RECORD(glVertexAttribL1ui64ARB(index, x));
+    memcpy(ctx->currentAttribD[index], &x, sizeof x);
+    ctx->currentAttribType[index] = GL_UNSIGNED_INT64_ARB;
+}
+API void APIENTRY glVertexAttribL1ui64vARB(GLuint index, const GLuint64EXT* v) {
+    glVertexAttribL1ui64ARB(index, *v);
+}
+API void APIENTRY glGetVertexAttribLui64vARB(GLuint index, GLenum pname, GLuint64EXT* params) {
+    MGL_CTX();
+    if (index >= kMaxVertexAttribs) return ctx->setError(GL_INVALID_VALUE);
+    if (pname == GL_CURRENT_VERTEX_ATTRIB) memcpy(params, ctx->currentAttribD[index], sizeof(*params));
+    else {
+        GLint value = 0;
+        glGetVertexAttribiv(index, pname, &value);
+        *params = value;
+    }
+}

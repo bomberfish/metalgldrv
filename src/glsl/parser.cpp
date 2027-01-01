@@ -787,6 +787,13 @@ void Parser::parseLayout(Qualifiers& q) {
         else if (lid == "point_mode") L.pointMode = true;
         else if (lid == "origin_upper_left") L.originUpperLeft = true;
         else if (lid == "pixel_center_integer") L.pixelCenterInteger = true;
+        else if (lid == "bindless_sampler" || lid == "bindless_image" || lid == "bound_sampler" || lid == "bound_image") {
+            if (!extEnabled("GL_ARB_bindless_texture")) fail("bindless layout requires GL_ARB_bindless_texture");
+            int& binding = lid.ends_with("_sampler") ? L.samplerBinding : L.imageBinding;
+            int value = lid.starts_with("bindless") ? 1 : -1;
+            if (binding && binding != value) fail("conflicting opaque uniform layouts");
+            binding = value;
+        }
         else if (lid == "early_fragment_tests") L.earlyFragmentTests = true;
         else if (lid == "post_depth_coverage" && opts_.superStrict()) {
             // ARB_post_depth_coverage is advertised in super strict mode only; elsewhere the qualifier stays an
@@ -831,6 +838,8 @@ int primitiveVertexCount(uint32_t prim) {
 void Parser::applyStageLayout(const Qualifiers& q) {
     const Layout& L = q.layout;
     if (q.storage == Storage::Uniform) {
+        if (L.samplerBinding) defaultUbo_.layout.samplerBinding = L.samplerBinding;
+        if (L.imageBinding) defaultUbo_.layout.imageBinding = L.imageBinding;
         if (L.packing != Packing::None) defaultUbo_.layout.packing = L.packing;
         if (L.matrix) defaultUbo_.layout.matrix = L.matrix;
         return;
@@ -1612,7 +1621,7 @@ void Parser::parseDeclarators(Qualifiers q, const Type& baseT, std::string name,
             if (q.centroid || q.sample || q.patch || q.interpExplicit)
                 fail("'" + name + "' : vertex shader inputs cannot have interpolation or auxiliary storage qualifiers");
             Type bt = t.stripArrays();
-            if (bt.base == BT::Bool || bt.isOpaque() || bt.base == BT::Struct)
+            if (bt.base == BT::Bool || (bt.isOpaque() && !(bt.isHandle() && extEnabled("GL_ARB_bindless_texture"))) || bt.base == BT::Struct)
                 fail("'" + name + "' : vertex shader inputs cannot be booleans, opaque types or structures");
             if (bt.base == BT::Int64 || bt.base == BT::UInt64) fail("'" + name + "' : vertex shader inputs cannot be 64-bit integers");
         }
@@ -1644,6 +1653,13 @@ void Parser::parseDeclarators(Qualifiers q, const Type& baseT, std::string name,
             if (q.layout.xfbOffset >= 0)
                 for (int d : t.dims)
                     if (d == 0) fail("'xfb_offset' : cannot be applied to an unsized array", ln);
+        }
+        if ((vq.layout.samplerBinding && (t.base != BT::Sampler || q.storage != Storage::Uniform)) ||
+            (vq.layout.imageBinding && (t.base != BT::Image || q.storage != Storage::Uniform)))
+            fail("bindless layout requires a matching sampler or image uniform");
+        if (q.storage == Storage::Uniform && extEnabled("GL_ARB_bindless_texture")) {
+            if (t.base == BT::Sampler && !vq.layout.samplerBinding) vq.layout.samplerBinding = defaultUbo_.layout.samplerBinding;
+            if (t.base == BT::Image && !vq.layout.imageBinding) vq.layout.imageBinding = defaultUbo_.layout.imageBinding;
         }
         Variable* v = newVar(name, t, vq);
         v->global = global;
@@ -2641,7 +2657,7 @@ static Op compoundToBinary(Op op) {
 
 Expr* Parser::mkAssign(Op op, Expr* l, Expr* r, int ln) {
     if (!exprIsLvalue(l)) fail("assignment to a non l-value", ln);
-    if (l->type.containsOpaque()) fail("cannot assign to opaque type", ln);
+    if (l->type.containsOpaque() && !(l->type.isHandle() && extEnabled("GL_ARB_bindless_texture"))) fail("cannot assign to opaque type", ln);
     markWritten(l);
     if (op == Op::Assign) {
         r = convert(r, l->type, "assignment");
@@ -2674,6 +2690,15 @@ Expr* Parser::mkTernary(Expr* c, Expr* a, Expr* b, int ln) {
 }
 
 Expr* Parser::mkCtor(Type t, std::vector<Expr*> args, int ln) {
+    if (args.size() == 1 && extEnabled("GL_ARB_bindless_texture")) {
+        const Type& a = args[0]->type;
+        auto bits = [](const Type& v) { return !v.isArray() && ((v.base == BT::UInt && v.vec == 2) || (v.base == BT::UInt64 && v.vec == 1)); };
+        if ((!t.isArray() && t.isHandle() && bits(a)) || (!a.isArray() && a.isHandle() && bits(t))) {
+            Expr* e = E(EK::Ctor, t, ln);
+            e->args = args;
+            return e;
+        }
+    }
     if (t.isOpaque()) fail("cannot construct opaque type", ln);
     if (args.empty()) fail("constructor requires arguments", ln);
     if (t.isArray()) {

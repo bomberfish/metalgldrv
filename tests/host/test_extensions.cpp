@@ -1100,3 +1100,94 @@ TEST(bindless_residency) {
     glDeleteTextures(1, &t);
     CHECK_GL();
 }
+
+TEST(bindless_shader) {
+    if (!hasExtension("GL_ARB_bindless_texture")) return;
+    const char* vs = "#version 450 core\nin vec2 pos; void main(){gl_Position=vec4(pos,0,1);}";
+    const char* fs = R"(#version 450 core
+        #extension GL_ARB_bindless_texture : require
+        layout(bindless_sampler) uniform sampler2D s;
+        layout(std430, binding=0) readonly buffer Handles { sampler2D handles[]; };
+        layout(std140, binding=1) uniform Block { uvec2 bits; };
+        out vec4 c;
+        void main(){
+            sampler2D local = sampler2D(bits);
+            c = vec4(texture(s,vec2(0.5)).r, texture(handles[1],vec2(0.5)).g,
+                     texture(local,vec2(0.5)).b, 1);
+        })";
+    GLuint t[3], b[2];
+    GLuint64 h[3];
+    glCreateTextures(GL_TEXTURE_2D, 3, t);
+    for (int i = 0; i < 3; i++) {
+        GLuint rgba = 0xff000000u | (255u << (i * 8));
+        glTextureStorage2D(t[i], 1, GL_RGBA8, 1, 1);
+        glTextureSubImage2D(t[i], 0, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &rgba);
+        glTextureParameteri(t[i], GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        h[i] = glGetTextureHandleARB(t[i]);
+        glMakeTextureHandleResidentARB(h[i]);
+    }
+    glCreateBuffers(2, b);
+    glNamedBufferData(b[0], sizeof h, h, GL_STATIC_DRAW);
+    glNamedBufferData(b[1], 8, &h[2], GL_STATIC_DRAW);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, b[0]);
+    glBindBufferBase(GL_UNIFORM_BUFFER, 1, b[1]);
+    GLuint p = compileProgram(vs, fs);
+    glUseProgram(p);
+    GLint loc = glGetUniformLocation(p, "s");
+    glProgramUniformHandleui64ARB(p, loc, h[0]);
+    GLuint64 actual = 0;
+    glGetUniformui64vARB(p, loc, &actual);
+    CHECK_EQ(actual, h[0]);
+    drawQuad(p);
+    CHECK_PIXEL(4, 4, 255, 255, 255, 255);
+    glUniform1i(loc, 2);
+    glBindTextureUnit(2, t[1]);
+    drawQuad(p);
+    CHECK_PIXEL(4, 4, 0, 255, 255, 255);
+    glDeleteTextures(3, t);
+    glDeleteBuffers(2, b);
+    glUseProgram(0);
+    glDeleteProgram(p);
+    CHECK_GL();
+}
+
+TEST(bindless_image_and_vertex) {
+    if (!hasExtension("GL_ARB_bindless_texture")) return;
+    const char* vs = R"(#version 450 core
+        #extension GL_ARB_bindless_texture : require
+        in vec2 pos;
+        layout(location=6) in sampler2D src;
+        out vec4 v;
+        void main(){ gl_Position=vec4(pos,0,1); v=textureLod(src,vec2(0.5),0); })";
+    const char* fs = R"(#version 450 core
+        #extension GL_ARB_bindless_texture : require
+        layout(bindless_image) uniform;
+        layout(rgba8) uniform writeonly image2D dst;
+        in vec4 v; out vec4 c;
+        void main(){ if(all(lessThan(gl_FragCoord.xy,vec2(1)))) imageStore(dst,ivec2(0),v); c=v; })";
+    GLuint t[2];
+    glCreateTextures(GL_TEXTURE_2D, 2, t);
+    for (GLuint i : t) glTextureStorage2D(i, 1, GL_RGBA8, 1, 1);
+    GLuint red = 0xff0000ffu, pixel = 0;
+    glTextureSubImage2D(t[0], 0, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &red);
+    auto a = glGetTextureHandleARB(t[0]);
+    auto b = glGetImageHandleARB(t[1], 0, GL_FALSE, 0, GL_RGBA8);
+    glMakeTextureHandleResidentARB(a);
+    glMakeImageHandleResidentARB(b, GL_WRITE_ONLY);
+    GLuint p = compileProgram(vs, fs);
+    glUseProgram(p);
+    glUniformHandleui64ARB(glGetUniformLocation(p, "dst"), b);
+    glVertexAttribL1ui64ARB(6, a);
+    GLuint64EXT got;
+    glGetVertexAttribLui64vARB(6, GL_CURRENT_VERTEX_ATTRIB, &got);
+    CHECK_EQ(got, a);
+    drawQuad(p);
+    CHECK_PIXEL(4, 4, 255, 0, 0, 255);
+    glMemoryBarrier(GL_ALL_BARRIER_BITS);
+    glGetTextureImage(t[1], 0, GL_RGBA, GL_UNSIGNED_BYTE, sizeof pixel, &pixel);
+    CHECK_EQ(pixel, red);
+    glDeleteTextures(2, t);
+    glUseProgram(0);
+    glDeleteProgram(p);
+    CHECK_GL();
+}

@@ -59,6 +59,7 @@ struct StageCode {
 struct OpaqueBinding {
     SlotKind kind;   // Texture (sampler uniforms), Image, AtomicCounter
     int slot = -1;   // first texture/image slot
+    int handleSlot = -1;
     int samplerSlot = -1;
     int biasSlot = -1;  // sampler uniforms: LodBias slots (count elements)
     int borderSlot = -1;  // integer samplers: emulated border color (SlotKind::SamplerBorder)
@@ -100,6 +101,7 @@ struct LinkedProgram {
     std::map<std::string, std::pair<int, int>> fragOutputs;  // FS output var name -> (location, index)
     std::set<std::string> vsOutputNames;                   // flattened varying names produced by the last pre-raster stage
     int defaultSlot = -1;
+    int handleTable = -1;
     std::map<std::pair<int, std::string>, int> subroutineLocation;  // (stage, uniform) -> location
     std::map<std::pair<int, std::string>, int> subroutineIndex;     // (stage, function) -> index
 };
