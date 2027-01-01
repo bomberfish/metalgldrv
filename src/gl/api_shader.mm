@@ -670,10 +670,7 @@ API void APIENTRY glLinkProgram(GLuint program) {
         }
         return;
     }
-    p->linked = true;
-    p->linkedSeparable = p->separable;
-    p->linkedSpirv = spirvShaders > 0;
-    if (p->linkedSpirv) {
+    if (spirvShaders) {
         // SPIR-V programs: names are optional debug information (ARB_gl_spirv); resources are
         // identified by location/binding and report empty names.
         auto& rf = r.reflection;
@@ -703,13 +700,14 @@ API void APIENTRY glLinkProgram(GLuint program) {
             }
         }
     }
-    p->program = r.program;
-    p->refl = std::move(r.reflection);
-    setupLinkedProgram(p);
-    if (ctx->program.get() == p)
-        for (int st = 0; st < (int)glsl::Stage::Count; st++) resetSubroutineSelection(ctx, st, p);
+    // Compile against a candidate first. A Metal failure has the same
+    // current-executable semantics as a GLSL link failure (GL 4.6 §7.3).
+    ProgramObj candidate;
+    candidate.name = p->name;
+    candidate.program = std::move(r.program);
+    candidate.refl = std::move(r.reflection);
     // Compile the common variant now so the MSL compile cost lands at link time, not mid-frame.
-    uint32_t sm = p->refl.stageMask;
+    uint32_t sm = candidate.refl.stageMask;
     bool multiPass = sm & ((1u << (int)glsl::Stage::Geometry) | (1u << (int)glsl::Stage::TessEval));
     if (!multiPass && !live::lazyCompile.enabled(false)) {
         glsl::VariantKey vk;
@@ -717,14 +715,24 @@ API void APIENTRY glLinkProgram(GLuint program) {
                 : (sm & (1u << (int)glsl::Stage::Mesh))    ? glsl::PipelineKind::Mesh
                                                            : glsl::PipelineKind::Classic;
         if (vk.kind == glsl::PipelineKind::Classic) vk.primitive = GL_TRIANGLES;  // what non-point draws use (draw.mm)
-        ProgramVariant* v = ctx->pipelines_->variant(p, vk);
+        ProgramVariant* v = ctx->pipelines_->variant(&candidate, vk);
         if (v && !v->ok) {
             // Report backend failures through the link status so apps see them.
             p->linked = false;
             p->infoLog += "error: internal Metal shader compilation failed: " + v->error + "\n";
             MGL_DBG("program %u: %s", program, p->infoLog.c_str());
+            return;
         }
     }
+    p->linked = true;
+    p->linkedSeparable = p->separable;
+    p->linkedSpirv = spirvShaders > 0;
+    p->program = std::move(candidate.program);
+    p->refl = std::move(candidate.refl);
+    setupLinkedProgram(p);
+    p->variants = std::move(candidate.variants);
+    if (ctx->program.get() == p)
+        for (int st = 0; st < (int)glsl::Stage::Count; st++) resetSubroutineSelection(ctx, st, p);
 }
 
 // Subroutine selections are reset to defaults when the program used for a stage changes (GL 4.6 7.10).

@@ -1,4 +1,5 @@
 // GLSL front end and linker, checked through what the programs do.
+#include <unistd.h>
 #include <chrono>
 #include <thread>
 
@@ -506,5 +507,48 @@ TEST(glsl_patch_empty_pattern) {
     glGetShaderSource(s, sizeof out, nullptr, out);
     CHECK(std::string(out) == "new new");
     glDeleteShader(s);
+    CHECK_GL();
+}
+
+// A backend compile error during glLinkProgram must leave the current
+// executable and its uniform values available until glUseProgram changes it.
+TEST(glsl_failed_backend_relink) {
+    if (getenv("METALGLDRV_LAZY_COMPILE") || getenv("METALGLDRV_MSL_OVERRIDE")) return;
+    GLuint p = link({{GL_VERTEX_SHADER, kFullscreen},
+                     {GL_FRAGMENT_SHADER, "#version 330\nuniform vec4 color; out vec4 c; void main(){ c=color; }"}});
+    GLuint vao;
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    glUniform4f(glGetUniformLocation(p, "color"), 0, 1, 0, 1);
+
+    char path[] = "/tmp/mgl-relink-XXXXXX";
+    int fd = mkstemp(path);
+    CHECK(fd >= 0);
+    if (fd < 0) return;
+    const char rule[] = "using namespace metal;\n----\nusing namespace metal;\n#error relink test\n";
+    CHECK_EQ(write(fd, rule, sizeof(rule) - 1), sizeof(rule) - 1);
+    close(fd);
+    bool suppressDump = !getenv("METALGLDRV_DUMP_FAILED_MSL");
+    if (suppressDump) setenv("METALGLDRV_DUMP_FAILED_MSL", "0", 1);
+    setenv("METALGLDRV_MSL_OVERRIDE", path, 1);
+    glLinkProgram(p);
+    unsetenv("METALGLDRV_MSL_OVERRIDE");
+    if (suppressDump) unsetenv("METALGLDRV_DUMP_FAILED_MSL");
+    unlink(path);
+    GLint linked;
+    glGetProgramiv(p, GL_LINK_STATUS, &linked);
+    CHECK_EQ(linked, GL_FALSE);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    CHECK_PIXEL(8, 8, 0, 255, 0, 255);
+    glLinkProgram(p);
+    glGetProgramiv(p, GL_LINK_STATUS, &linked);
+    CHECK_EQ(linked, GL_TRUE);
+    glUniform4f(glGetUniformLocation(p, "color"), 1, 0, 0, 1);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    CHECK_PIXEL(8, 8, 255, 0, 0, 255);
+    glUseProgram(0);
+    glDeleteProgram(p);
+    glDeleteVertexArrays(1, &vao);
     CHECK_GL();
 }
