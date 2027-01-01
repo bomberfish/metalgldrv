@@ -78,6 +78,7 @@ struct RenderPipelineKey {
     VertexBufferKey buffers[32];
     uint8_t sampleCount = 1, alphaToCoverage = 0, alphaToOne = 0, rasterEnabled = 1;
     uint8_t topologyClass = 0, logicOp = 0, views = 1;
+    uint8_t skipUnusedFS = 0;
     uint8_t pdcPrepass = 0;  // ARB_post_depth_coverage pre-pass: fragment function mgl_fs_pdc of a VariantKey::pdc variant
     // classic: a classic pipeline (MTLRenderPipelineDescriptor), for draws in a tessellation segment
     // (Context::TessSegment); it needs the pass's depth / stencil formats. tessMetal (VariantKey::tessMetal): with

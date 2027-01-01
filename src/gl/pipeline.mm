@@ -3,7 +3,6 @@
 #include <type_traits>
 #include "gl/context.h"
 #include "util/log.h"
-#include "util/live_settings.h"
 #include "util/stats.h"
 #include "mtl/spi.h"
 
@@ -171,10 +170,7 @@ ProgramVariant* PipelineCache::variant(ProgramObj* prog, const glsl::VariantKey&
 // A fragment stage that only computes color outputs changes nothing without color writes (a depth-only pass: shadow
 // maps): the pipeline runs without it, as other drivers do (Unigine Heaven draws its cube shadow maps so).
 static bool fragmentStageNeeded(const RenderPipelineKey& key, const ProgramVariant* fsVariant, const glsl::EntryPoint* fs) {
-    if (!fsVariant || !fsVariant->fsOutputOnly || !fs || !fs->colorOnly || key.alphaToCoverage || !live::skipUnusedFS.enabled())
-        return true;
-    for (int i = 0; i < 8; i++)
-        if (key.colorFormats[i] && key.blend[i].writeMask) return true;
+    if (!key.skipUnusedFS || !fsVariant || !fsVariant->fsOutputOnly || !fs || !fs->colorOnly) return true;
     MGL_STAT("render-pipeline-without-fs");
     return false;
 }

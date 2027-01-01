@@ -1468,6 +1468,7 @@ static MTLBlendFactor withoutSource1(MTLBlendFactor f) {
 
 static void fillColorKey(Context* ctx, RenderPipelineKey& key, const glsl::Reflection& refl) {
     const PassDesc& p = ctx->curPass;
+    bool writesColor = false;
     bool source1 = source1FromLocation1(ctx, refl);
     for (auto& o : refl.fragOutputs) source1 |= o.index == 1;
     for (int i = 0; i < kMaxDrawBuffers; i++) {
@@ -1491,6 +1492,7 @@ static void fillColorKey(Context* ctx, RenderPipelineKey& key, const glsl::Refle
                 for (uint8_t* f : {&bk.srcRGB, &bk.dstRGB, &bk.srcA, &bk.dstA}) *f = (uint8_t)withoutSource1((MTLBlendFactor)*f);
         }
         bk.writeMask = p.color[i].noAlpha ? b.colorMask & ~8u : b.colorMask;
+        writesColor |= bk.writeMask != 0;
         // A fragment output must exist for the attachment; if the shader doesn't
         // write it, Metal leaves it unchanged (writes are masked by output presence).
     }
@@ -1498,6 +1500,9 @@ static void fillColorKey(Context* ctx, RenderPipelineKey& key, const glsl::Refle
     key.sampleCount = std::max(1, p.samples);
     key.alphaToCoverage = ctx->sampleAlphaToCoverage && key.sampleCount > 1;
     key.alphaToOne = ctx->sampleAlphaToOne && key.sampleCount > 1;
+    // Include the live choice in depth-only PSOs. Color passes share their
+    // pipeline across toggles and never need to look up the setting.
+    key.skipUnusedFS = !writesColor && !key.alphaToCoverage && refl.fsOutputOnly && live::skipUnusedFS.enabled();
 }
 
 // ---------------------------------------------------------------------------
@@ -1895,6 +1900,7 @@ RenderPipelineKey pdcPrepassKey(const RenderPipelineKey& key) {
     pk.alphaToCoverage = pk.alphaToOne = 0;
     pk.logicOp = 0;
     pk.pdcPrepass = 1;
+    pk.skipUnusedFS = 0;
     return pk;
 }
 

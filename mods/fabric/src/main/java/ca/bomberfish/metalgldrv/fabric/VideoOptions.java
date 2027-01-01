@@ -9,7 +9,7 @@ import net.fabricmc.loader.api.FabricLoader;
 
 /** One set of choices and defaults for vanilla Video Settings, Sodium and Mod Menu. */
 final class VideoOptions {
-    enum Timing { LIVE, SHADERS, TEXTURES, PIPELINES, RESTART }
+    enum Timing { LIVE, SHADERS, TEXTURES, RESTART }
     static final String PREFIX = "METALGLDRV_";
     static final String[] PROFILES = {"STRICT", "TURBOHAX", "SPEEDDEMON"};
     static final String[] TOGGLE = {"Off", "On"};
@@ -25,7 +25,6 @@ final class VideoOptions {
                 case LIVE -> " Applies while playing.";
                 case SHADERS -> " Reload the shader pack to apply.";
                 case TEXTURES -> " Applies to newly created textures.";
-                case PIPELINES -> " Applies to new render pipelines.";
                 case RESTART -> " Restart Minecraft to apply.";
             };
         }
@@ -112,7 +111,7 @@ final class VideoOptions {
                     "Strict modes favor compatibility. The two speed modes reduce filtering and precision. SPEEDDEMON also skips query waits."),
             toggle("MORALLY_WRONG", "Private Metal APIs", true, Timing.RESTART, "Allow additional Metal features on supported driver builds."),
             toggle("GPU_OPTIMIZED_TEXTURES", "Compress float textures", false, Timing.TEXTURES, "Allow lossless compression for 32-bit float textures. Scattered reads may be slower."),
-            toggle("SKIP_UNUSED_FS", "Skip unused pixel shaders", true, Timing.PIPELINES, "Omit fragment shaders with no visible output or side effects."))),
+            toggle("SKIP_UNUSED_FS", "Skip unused pixel shaders", true, Timing.LIVE, "Omit fragment shaders with no visible output or side effects."))),
         new Group("Shader packs", List.of(
             choices("spoof_shader_os", "Shader pack OS", "Windows|Linux|Unknown|macOS", "windows|linux|unknown|off", 0, Timing.SHADERS,
                     "The OS reported to Iris shaders. Windows avoids workarounds for Apple's OpenGL driver."),
