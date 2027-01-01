@@ -1488,3 +1488,37 @@ API void APIENTRY glBlitNamedFramebuffer(GLuint readFb, GLuint drawFb, GLint sx0
     ctx->drawFb = sd;
     ctx->passDirty = true;
 }
+
+// Older EXT DSA has a separate target argument, including a specific
+// cube face. Reuse the bound-target validation without rebinding the FBO.
+static void namedTextureEXT(Context* ctx, GLuint name, GLenum attachment, GLenum target, GLuint texture, GLint level,
+                            GLint z, int dim) {
+    if (!name) return ctx->setError(GL_INVALID_OPERATION);
+    Framebuffer* fb = ctx->framebuffers.get(name);
+    if (!fb) fb = ctx->framebuffers.create(name, new Framebuffer());
+    if (texture) {
+        bool cube = target >= GL_TEXTURE_CUBE_MAP_POSITIVE_X && target <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z;
+        if ((dim == 1 && target != GL_TEXTURE_1D) ||
+            (dim == 2 && target != GL_TEXTURE_2D && target != GL_TEXTURE_RECTANGLE && target != GL_TEXTURE_2D_MULTISAMPLE && !cube) ||
+            (dim == 3 && target != GL_TEXTURE_3D)) return ctx->setError(GL_INVALID_OPERATION);
+        if (z < 0 || z >= 2048) return ctx->setError(GL_INVALID_VALUE);
+    }
+    framebufferTexture(ctx, fb, attachment, texture ? target : 0, texture, level, z, false);
+}
+API void APIENTRY glNamedFramebufferTexture1DEXT(GLuint fb, GLenum attachment, GLenum target, GLuint texture, GLint level) {
+    MGL_CTX();
+    namedTextureEXT(ctx, fb, attachment, target, texture, level, 0, 1);
+}
+API void APIENTRY glNamedFramebufferTexture2DEXT(GLuint fb, GLenum attachment, GLenum target, GLuint texture, GLint level) {
+    MGL_CTX();
+    namedTextureEXT(ctx, fb, attachment, target, texture, level, 0, 2);
+}
+API void APIENTRY glNamedFramebufferTexture3DEXT(GLuint fb, GLenum attachment, GLenum target, GLuint texture, GLint level, GLint z) {
+    MGL_CTX();
+    namedTextureEXT(ctx, fb, attachment, target, texture, level, z, 3);
+}
+API void APIENTRY glNamedFramebufferTextureFaceEXT(GLuint fb, GLenum attachment, GLuint texture, GLint level, GLenum face) {
+    MGL_CTX();
+    if (face < GL_TEXTURE_CUBE_MAP_POSITIVE_X || face > GL_TEXTURE_CUBE_MAP_NEGATIVE_Z) return ctx->setError(GL_INVALID_ENUM);
+    namedTextureEXT(ctx, fb, attachment, face, texture, level, 0, 2);
+}

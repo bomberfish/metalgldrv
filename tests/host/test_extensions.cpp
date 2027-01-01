@@ -1664,3 +1664,58 @@ TEST(multisampled_render_to_texture_ext) {
     glDeleteTextures(1, &t);
     CHECK_GL();
 }
+
+TEST(legacy_dsa_vertex_array) {
+    GLuint vao[2], buf;
+    glGenVertexArrays(2, vao);
+    glBindVertexArray(vao[0]);
+    glGenBuffers(1, &buf);
+    glVertexArrayVertexAttribOffsetEXT(vao[1], buf, 2, 3, GL_FLOAT, GL_FALSE, 16, 4);
+    glEnableVertexArrayAttribEXT(vao[1], 2);
+    glVertexArrayVertexAttribDivisorEXT(vao[1], 2, 3);
+    GLint v;
+    glGetVertexArrayIntegeri_vEXT(vao[1], 2, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &v);
+    CHECK_EQ(v, 1);
+    glGetVertexArrayIntegeri_vEXT(vao[1], 2, GL_VERTEX_ATTRIB_ARRAY_DIVISOR, &v);
+    CHECK_EQ(v, 3);
+    void* ptr = nullptr;
+    glGetVertexArrayPointeri_vEXT(vao[1], 2, GL_VERTEX_ATTRIB_ARRAY_POINTER, &ptr);
+    CHECK_EQ((uintptr_t)ptr, 4u);
+    glVertexArrayVertexAttribOffsetEXT(vao[1], buf, 2, 3, GL_FLOAT, GL_FALSE, 16, -1);
+    CHECK_EQ(glGetError(), GL_INVALID_VALUE);
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &v);
+    CHECK_EQ(v, (int)vao[0]);
+    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &v);
+    CHECK_EQ(v, 0);
+    glDeleteVertexArrays(2, vao);
+    glDeleteBuffers(1, &buf);
+    CHECK_GL();
+}
+
+TEST(legacy_dsa_matrix_and_client_state) {
+    GLint v;
+    glGetIntegerv(GL_CONTEXT_PROFILE_MASK, &v);
+    if (v & GL_CONTEXT_CORE_PROFILE_BIT) return;
+    glMatrixMode(GL_PROJECTION);
+    glMatrixLoadIdentityEXT(GL_MODELVIEW);
+    glMatrixTranslatefEXT(GL_MODELVIEW, 1, 2, 3);
+    GLfloat m[16];
+    glGetFloatv(GL_MODELVIEW_MATRIX, m);
+    CHECK(m[12] == 1 && m[13] == 2 && m[14] == 3);
+    glGetIntegerv(GL_MATRIX_MODE, &v);
+    CHECK_EQ(v, GL_PROJECTION);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glPushClientAttribDefaultEXT(GL_CLIENT_PIXEL_STORE_BIT);
+    glGetIntegerv(GL_PACK_ALIGNMENT, &v);
+    CHECK_EQ(v, 4);
+    glPopClientAttrib();
+    glGetIntegerv(GL_PACK_ALIGNMENT, &v);
+    CHECK_EQ(v, 1);
+    GLuint program;
+    glGenProgramsARB(1, &program);
+    glNamedProgramLocalParameter4fEXT(program, GL_VERTEX_PROGRAM_ARB, 0, 1, 2, 3, 4);
+    glGetNamedProgramLocalParameterfvEXT(program, GL_VERTEX_PROGRAM_ARB, 0, m);
+    CHECK(m[0] == 1 && m[3] == 4);
+    glDeleteProgramsARB(1, &program);
+    CHECK_GL();
+}

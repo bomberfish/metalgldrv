@@ -2581,93 +2581,17 @@ API GLboolean APIENTRY glIsImageHandleResidentARB(GLuint64 handle) {
     return residency(ctx, handle, true, Residency::Query);
 }
 
-// EXT_direct_state_access has explicit targets and can initialize unused
-// names. Share Tex* validation (including cube faces and pixel transfer)
-// while preserving both the active unit and the old target binding.
-namespace {
-struct ExtTexture {
-    Ref<Texture>* slot = nullptr;
-    Ref<Texture> saved;
-    bool valid = false;
-    ExtTexture(Context* ctx, GLuint name, GLenum target) {
-        if (isProxy(target)) {
-            if (name) ctx->setError(GL_INVALID_OPERATION);
-            else valid = true;
-            return;
-        }
-        GLenum type = bindTargetFor(target);
-        int i = texTargetIndex(type);
-        if (i < 0) {
-            ctx->setError(GL_INVALID_ENUM);
-            return;
-        }
-        std::lock_guard<std::recursive_mutex> guard(ctx->share->mutex);
-        Texture* t = name ? ctx->share->textures.get(name) : ctx->defaultTextures[i].get();
-        if (!t && name) t = ctx->share->textures.create(name, newTexture(type));
-        if (!t || t->target != type) {
-            ctx->setError(GL_INVALID_OPERATION);
-            return;
-        }
-        slot = &ctx->textures[ctx->activeTexture][i];
-        saved.swap(*slot);
-        *slot = t;
-        valid = true;
-    }
-    ~ExtTexture() { if (slot) saved.swap(*slot); }
-};
-
-struct ExtUnit {
-    Context* ctx;
-    GLuint saved;
-    bool valid;
-    ExtUnit(Context* c, GLenum unit) : ctx(c), saved(c->activeTexture), valid(unit - GL_TEXTURE0 < kMaxTextureUnits) {
-        if (valid) ctx->activeTexture = unit - GL_TEXTURE0;
-        else ctx->setError(GL_INVALID_ENUM);
-    }
-    ~ExtUnit() { ctx->activeTexture = saved; }
-};
-
-void extBuffer(Context* ctx, GLuint name) {
-    if (!name || ctx->share->buffers.get(name)) return;
-    std::lock_guard<std::recursive_mutex> guard(ctx->share->mutex);
-    if (!ctx->share->buffers.get(name)) ctx->share->buffers.create(name, new Buffer());
-}
-
-void extRenderbuffer(Context* ctx, GLuint name) {
-    if (!name) return;
-    std::lock_guard<std::recursive_mutex> guard(ctx->share->mutex);
-    if (!ctx->share->renderbuffers.get(name)) ctx->share->renderbuffers.create(name, new Renderbuffer());
-}
-
-Framebuffer* extFramebuffer(Context* ctx, GLuint name) {
-    if (!name) return ctx->defaultFramebuffer();
-    if (Framebuffer* fb = ctx->framebuffers.get(name)) return fb;
-    return ctx->framebuffers.create(name, new Framebuffer());
-}
-}  // namespace
-
 API void APIENTRY glBindMultiTextureEXT(GLenum unit, GLenum target, GLuint name) {
     MGL_CTX();
     if (unit - GL_TEXTURE0 >= kMaxTextureUnits) return ctx->setError(GL_INVALID_ENUM);
     bindTextureUnit(ctx, unit - GL_TEXTURE0, target, name, true);
 }
 
-API void APIENTRY glClearNamedBufferSubDataEXT(GLuint b, GLenum internal, GLsizeiptr off, GLsizeiptr size,
-                                               GLenum format, GLenum type, const void* data) {
-    MGL_CTX();
-    extBuffer(ctx, b);
-    glClearNamedBufferSubData(b, internal, off, size, format, type, data);
+// Used by the EXT DSA adapters. Texture creation needs the target-specific defaults.
+Texture* mglExtTexture(Context* ctx, GLenum target, GLuint name) {
+    if (!name) return ctx->defaultTextures[texTargetIndex(target)].get();
+    Texture* t = ctx->share->textures.get(name);
+    return t ? t : ctx->share->textures.create(name, newTexture(target));
 }
 
-// This EXT query takes draw/read buffer selectors, unlike the core query.
-API void APIENTRY glGetFramebufferParameterivEXT(GLuint name, GLenum pname, GLint* out) {
-    MGL_CTX();
-    Framebuffer* fb = extFramebuffer(ctx, name);
-    if (!fb) return ctx->setError(GL_INVALID_OPERATION);
-    if (pname == GL_READ_BUFFER) *out = fb->readBuffer;
-    else if (pname == GL_DRAW_BUFFER) *out = fb->drawBuffers[0];
-    else if (pname >= GL_DRAW_BUFFER0 && pname < GL_DRAW_BUFFER0 + kMaxDrawBuffers) *out = fb->drawBuffers[pname - GL_DRAW_BUFFER0];
-    else ctx->setError(GL_INVALID_ENUM);
-}
-
-#include "gl_ext_dsa.inc"
+bool mglExtProxyTarget(GLenum target) { return isProxy(target); }

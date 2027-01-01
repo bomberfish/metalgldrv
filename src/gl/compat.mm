@@ -3972,3 +3972,57 @@ API void APIENTRY glWindowPos3i(GLint x, GLint y, GLint z) { glWindowPos3f((GLfl
 API void APIENTRY glWindowPos3iv(const GLint * v) { glWindowPos3f((GLfloat)v[0], (GLfloat)v[1], (GLfloat)v[2]); }
 API void APIENTRY glWindowPos3s(GLshort x, GLshort y, GLshort z) { glWindowPos3f((GLfloat)x, (GLfloat)y, (GLfloat)z); }
 API void APIENTRY glWindowPos3sv(const GLshort * v) { glWindowPos3f((GLfloat)v[0], (GLfloat)v[1], (GLfloat)v[2]); }
+
+// EXT_direct_state_access addresses texture coordinate arrays by client
+// unit without changing the application's client active texture.
+API void APIENTRY glMultiTexCoordPointerEXT(GLenum unit, GLint size, GLenum type, GLsizei stride, const void* p) {
+    MGL_CTX();
+    if (unit - GL_TEXTURE0 >= 8) return ctx->setError(GL_INVALID_ENUM);
+    setArray(ctx, CA_TEX0 + unit - GL_TEXTURE0, size, type, stride, p);
+}
+
+static void clientArrayIndexed(Context* ctx, GLenum array, GLuint index, bool enabled) {
+    if (array != GL_TEXTURE_COORD_ARRAY) return ctx->setError(GL_INVALID_ENUM);
+    if (index >= 8) return ctx->setError(GL_INVALID_VALUE);
+    clientArrays(ctx)[CA_TEX0 + index].enabled = enabled;
+}
+
+API void APIENTRY glEnableClientStateiEXT(GLenum array, GLuint i) { MGL_CTX(); clientArrayIndexed(ctx, array, i, true); }
+API void APIENTRY glDisableClientStateiEXT(GLenum array, GLuint i) { MGL_CTX(); clientArrayIndexed(ctx, array, i, false); }
+API void APIENTRY glEnableClientStateIndexedEXT(GLenum array, GLuint i) { glEnableClientStateiEXT(array, i); }
+API void APIENTRY glDisableClientStateIndexedEXT(GLenum array, GLuint i) { glDisableClientStateiEXT(array, i); }
+
+API void APIENTRY glGetPointeri_vEXT(GLenum pname, GLuint index, void** out) {
+    MGL_CTX();
+    if (pname != GL_TEXTURE_COORD_ARRAY_POINTER) return ctx->setError(GL_INVALID_ENUM);
+    if (index >= 8) return ctx->setError(GL_INVALID_VALUE);
+    *out = (void*)clientArrays(ctx)[CA_TEX0 + index].pointer;
+}
+API void APIENTRY glGetPointerIndexedvEXT(GLenum pname, GLuint i, void** out) { glGetPointeri_vEXT(pname, i, out); }
+
+API void APIENTRY glClientAttribDefaultEXT(GLbitfield mask) {
+    MGL_CTX();
+    if (mask & GL_CLIENT_PIXEL_STORE_BIT) {
+        ctx->pack = ctx->unpack = PixelStore{};
+        ctx->pixelPackBuffer = nullptr;
+        ctx->pixelUnpackBuffer = nullptr;
+    }
+    if (mask & GL_CLIENT_VERTEX_ARRAY_BIT) {
+        ctx->vao = ctx->defaultVao;
+        ctx->vao->elementBuffer = nullptr;
+        ctx->arrayBuffer = nullptr;
+        compat(ctx)->clientActiveTexture = 0;
+        ctx->vao->clientArrays.reset();
+        for (int i = 0; i < kMaxVertexAttribs; ++i) {
+            ctx->vao->attribs[i] = VertexAttrib{};
+            ctx->vao->attribs[i].binding = i;
+        }
+        for (auto& b : ctx->vao->bindings) b = VertexBinding{};
+        ctx->primitiveRestart = ctx->primitiveRestartFixed = false;
+        ctx->primitiveRestartIndex = 0;
+    }
+}
+API void APIENTRY glPushClientAttribDefaultEXT(GLbitfield mask) {
+    glPushClientAttrib(mask);
+    glClientAttribDefaultEXT(mask);
+}

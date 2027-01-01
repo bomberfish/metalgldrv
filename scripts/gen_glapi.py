@@ -7,7 +7,7 @@ Outputs (into OUTDIR):
                    advertise or that apps commonly probe.
   gl_stubs.cpp   - weak default definitions of every command. A strong
                    definition anywhere in the driver overrides the stub at link.
-  gl_ext_dsa.inc - EXT direct state access adapters included by api_texture.mm.
+  gl_ext_dsa.inc - EXT direct state access adapters included by api_ext_dsa.mm.
   gl_procs.cpp   - sorted name->address table used by *GetProcAddress.
 """
 import sys
@@ -44,6 +44,20 @@ def ext_dsa_wrappers(root, commands, seen, outdir):
             target = base.replace("MultiTex", "Tex") if base != "glGenerateMultiTexMipmap" else "glGenerateMipmap"
             setup = ["ExtUnit binding(ctx, texunit);", "if (!binding.valid) return;"]
             args = args[1:]
+        elif base.startswith("glMatrix"):
+            op = base[len("glMatrix"):]
+            if op in ("Push", "Pop"):
+                op += "Matrix"
+            elif re.fullmatch(r"(Load|Mult)(Transpose)?[fd]", op):
+                op = op[:-1] + "Matrix" + op[-1]
+            target = "gl" + op
+            setup = ["ExtMatrix matrix(ctx, mode);", "if (!matrix.valid) return;"]
+            args = args[1:]
+        elif "NamedProgram" in base:
+            suffix = "EXT" if base == "glNamedProgramLocalParameters4fv" else "ARB"
+            target = base.replace("NamedProgram", "Program") + suffix
+            setup = ["ExtProgram binding(ctx, target, program);", "if (!binding.valid) return;"]
+            args = args[1:]
         elif base == "glNamedCopyBufferSubData":
             target = "glCopyNamedBufferSubData"
             setup = ["extBuffer(ctx, readBuffer);", "extBuffer(ctx, writeBuffer);"]
@@ -54,13 +68,21 @@ def ext_dsa_wrappers(root, commands, seen, outdir):
             setup = ["extFramebuffer(ctx, framebuffer);"]
         elif "NamedRenderbuffer" in base:
             setup = ["extRenderbuffer(ctx, renderbuffer);"]
-        elif base.startswith("glVertexArrayVertexAttrib"):
-            target = base.replace("VertexArrayVertexAttrib", "VertexArrayAttrib")
-        elif base == "glVertexArrayBindVertexBuffer":
-            target = "glVertexArrayVertexBuffer"
-        elif base == "glVertexArrayVertexBindingDivisor":
-            target = "glVertexArrayBindingDivisor"
-        elif not base.startswith(("glProgramUniform", "glEnableVertexArrayAttrib", "glDisableVertexArrayAttrib")):
+        elif args[:1] == ["vaobj"] and "Offset" not in base:
+            vao_calls = {
+                "glVertexArrayBindVertexBuffer": "glBindVertexBuffer",
+                "glVertexArrayVertexBindingDivisor": "glVertexBindingDivisor",
+                "glEnableVertexArrayAttrib": "glEnableVertexAttribArray",
+                "glDisableVertexArrayAttrib": "glDisableVertexAttribArray",
+                "glGetVertexArrayIntegerv": "glGetIntegerv",
+                "glGetVertexArrayPointerv": "glGetPointerv",
+            }
+            target = vao_calls.get(base, base.replace("glVertexArrayVertexAttrib", "glVertexAttrib"))
+            if target == base:
+                continue
+            setup = ["ExtVao binding(ctx, vaobj);", "if (!binding.valid) return;"]
+            args = args[1:]
+        elif not base.startswith("glProgramUniform"):
             continue
         if target not in seen:
             continue
