@@ -12,11 +12,16 @@ final class LiveSettings {
     static void captureOverrides() {
         for (String key : System.getProperties().stringPropertyNames()) {
             if (key.startsWith("metalgldrv."))
-                overrides.add(key.substring(11).toUpperCase(Locale.ROOT).replace('.', '_').replace('-', '_'));
+                overrides.add(driverName(key.substring(11)));
         }
         for (String key : System.getenv().keySet()) {
             if (key.startsWith("METALGLDRV_")) overrides.add(key.substring(11));
         }
+    }
+
+    // Match the native loader's conversion of Java property names to environment names.
+    static String driverName(String name) {
+        return name.toUpperCase(Locale.ROOT).replace('.', '_').replace('-', '_');
     }
 
     static boolean overridden(String key) {

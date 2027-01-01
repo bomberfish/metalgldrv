@@ -201,6 +201,11 @@ run "driver default: IMPLICIT_PATCHES off in config" -- -Dtest.env=METALGLDRV_IM
 expect "env METALGLDRV_IMPLICIT_PATCHES=0$"
 done_case
 
+run "dotted JVM name overrides config and driver default" -- -Dmetalgldrv.implicit.patches=1 -Dtest.env=METALGLDRV_IMPLICIT_PATCHES
+expect "env METALGLDRV_IMPLICIT_PATCHES=1$"
+expect "from Java property metalgldrv.implicit.patches"
+done_case
+
 # 9e. Rendering ahead of the display is opt-in and leaves display sync alone.
 CONFIG_TEXT=""
 run "blocking presentation by default" -- -Dtest.env=METALGLDRV_MAILBOX

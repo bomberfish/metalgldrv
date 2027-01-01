@@ -221,14 +221,18 @@ final class Bootstrap {
     // METALGLDRV_<NAME> / metalgldrv.<name> config entries become metalgldrv.<name> system
     // properties (unless set), which the driver's JNI_OnLoad copies to the environment.
     private static void passThroughSettings(Properties cfg) {
+        // JNI iterates properties in unspecified order. Never publish a second
+        // spelling of a setting already provided by the launcher.
+        Set<String> defined = new LinkedHashSet<>();
+        for (String prop : System.getProperties().stringPropertyNames()) {
+            if (prop.startsWith("metalgldrv.")) defined.add(LiveSettings.driverName(prop.substring(11)));
+        }
         for (String key : cfg.stringPropertyNames()) {
-            String prop;
-            if (key.regionMatches(true, 0, "METALGLDRV_", 0, 11)) prop = "metalgldrv." + key.substring(11);
-            else if (key.regionMatches(true, 0, "metalgldrv.", 0, 11)) prop = "metalgldrv." + key.substring(11);
-            else continue;
-            if (prop.length() == 11) continue;
-            String value = cfg.getProperty(key).trim();
-            if (System.getProperty(prop) == null) System.setProperty(prop, value);
+            if (!key.regionMatches(true, 0, "METALGLDRV_", 0, 11) &&
+                !key.regionMatches(true, 0, "metalgldrv.", 0, 11)) continue;
+            String name = LiveSettings.driverName(key.substring(11));
+            if (!name.isEmpty() && defined.add(name))
+                System.setProperty("metalgldrv." + name, cfg.getProperty(key).trim());
         }
         // Driver settings the mod turns on for Minecraft unless the environment, a -D property or
         // the config file says otherwise:
@@ -238,10 +242,7 @@ final class Bootstrap {
         for (String[] d : DRIVER_DEFAULTS) {
             String name = d[0];
             if (System.getenv("METALGLDRV_" + name) != null) continue;
-            boolean set = false;
-            for (String k : System.getProperties().stringPropertyNames())
-                if (k.equalsIgnoreCase("metalgldrv." + name)) set = true;
-            if (!set) System.setProperty("metalgldrv." + name, d[1]);
+            if (!defined.contains(name)) System.setProperty("metalgldrv." + name, d[1]);
         }
     }
 
