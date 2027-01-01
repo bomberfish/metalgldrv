@@ -376,6 +376,12 @@ void clearWithQuad(Context* ctx, const QuadClear& q) {
     [e setRenderPipelineState:pso];
     ctx->enc.pipeline = pso;
     bool hasDepth = p.depth.tex != nil, hasStencil = p.stencil.tex != nil;
+    if (q.depth) ctx->enc.depthSnapshotValid = false;
+    if (ctx->enc.minBound != 0 || ctx->enc.maxBound != 1) {
+        [e setDepthTestMinBound:0 maxBound:1];
+        ctx->enc.minBound = 0;
+        ctx->enc.maxBound = 1;
+    }
     [e setDepthStencilState:internalDSS(q.depth && hasDepth, q.stencil && hasStencil, q.stencilWriteMask)];
     ctx->enc.depthStencil = nil;
     if (q.stencil) {

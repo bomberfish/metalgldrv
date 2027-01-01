@@ -58,6 +58,9 @@ static bool setCap(Context* ctx, GLenum cap, bool v, int index = -1) {
     }
     if (index >= 0) return false;
     switch (cap) {
+    case GL_DEPTH_BOUNDS_TEST_EXT:
+        if (!ctx->dev->caps.depthBounds()) return false;
+        ctx->depthBoundsTest = v; return true;
     case GL_DEPTH_TEST: ctx->depthTest = v; return true;
     case GL_STENCIL_TEST: ctx->stencilTest = v; return true;
     case 0x8165: {  // GL_OCCLUSION_TEST_HP
@@ -159,6 +162,9 @@ bool mglIsEnabled(Context* ctx, GLenum cap, int index, bool* out) {
     }
     if (index >= 0) return false;
     switch (cap) {
+    case GL_DEPTH_BOUNDS_TEST_EXT:
+        if (!ctx->dev->caps.depthBounds()) return false;
+        *out = ctx->depthBoundsTest; return true;
     case GL_DEPTH_TEST: *out = ctx->depthTest; return true;
     case GL_STENCIL_TEST: *out = ctx->stencilTest; return true;
     case GL_STENCIL_TEST_TWO_SIDE_EXT: *out = ctx->stencilTwoSideEXT; return true;
@@ -455,6 +461,15 @@ API void APIENTRY glLogicOp(GLenum op) {
 }
 
 // --- depth / stencil ---
+API void APIENTRY glDepthBoundsEXT(GLclampd lo, GLclampd hi) {
+    MGL_CTX();
+    MGL_RECORD(glDepthBoundsEXT(lo, hi));
+    if (!ctx->dev->caps.depthBounds()) return ctx->setError(GL_INVALID_OPERATION);
+    if (lo > hi) return ctx->setError(GL_INVALID_VALUE);
+    ctx->depthBounds[0] = std::clamp(lo, 0.0, 1.0);
+    ctx->depthBounds[1] = std::clamp(hi, 0.0, 1.0);
+}
+
 API void APIENTRY glDepthFunc(GLenum f) {
     MGL_CTX();
     MGL_RECORD(glDepthFunc(f));

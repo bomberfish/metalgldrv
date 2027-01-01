@@ -435,6 +435,7 @@ struct VariantKey {
     // gl_PrimitiveID; the variant also has the pre-pass fragment function mgl_fs_pdc (writes 1 to color 0), and the
     // vertex position is invariant so that both passes rasterize the same samples.
     bool pdc = false;
+    uint8_t depthBounds = 0;  // EXT_depth_bounds_test: 1 single sample, 2 multisampled
     // Tessellation: run pass 1 (VS + TCS) as the mgl_tcs compute kernel even when the patch fits the
     // object stage's payload (METALGLDRV_TESS_PASS1=compute; the counted paths always use the kernel).
     bool tessComputePass = false;
@@ -494,6 +495,7 @@ enum : uint32_t {
     kBufXfb0 = 18,        // transform feedback buffers 0..3
     kBufStageIO = 22,     // scratch buffers for multi-pass pipelines (GS/tess)
     kBufFsr = 23,         // MGLFsr (fragment stage of VariantKey::fsr pipelines)
+    kBufDepthBounds = 25,  // stored depth snapshot + bounds
     kBufPdc = 24,         // MGLPdc (fragment stage of VariantKey::pdc pipelines)
 };
 

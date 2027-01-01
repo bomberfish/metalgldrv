@@ -53,6 +53,7 @@ struct DeviceCaps {
     uint32_t maxThreadgroupMemory = 32768;
     bool hasFamilyApple9 = false;
     bool bcCompression = false;
+    bool nativeDepthBounds = false, softwareDepthBounds = false;
     bool rasterOrderGroups = false;
     bool samplerReduction = false;  // MTLSamplerDescriptor.reductionMode honored (ARB_texture_filter_minmax)
     bool programmableBlending = false;  // fragment functions read color attachments (KHR_blend_equation_advanced)
@@ -63,6 +64,7 @@ struct DeviceCaps {
     // Below 0, the speed profiles trade accuracy for performance: -1 TURBOHAX, -2 SPEEDDEMON (TURBOHAX plus
     // more). The strict profiles take precedence (parseAccuracyLevel).
     int strictLevel = 0;
+    bool depthBounds() const { return nativeDepthBounds || softwareDepthBounds; }
     bool strict() const { return strictLevel >= 1; }
     bool superStrict() const { return strictLevel >= 2; }
     bool turbo() const { return strictLevel <= -1; }

@@ -1271,3 +1271,83 @@ TEST(fragment_interlock_validation) {
     CHECK(!valid("void f() { beginInvocationInterlockARB(); endInvocationInterlockARB(); } void main() {}"));
     CHECK_GL();
 }
+
+TEST(depth_bounds_stored_depth) {
+    if (!hasExtension("GL_EXT_depth_bounds_test")) return;
+    const char* vs = "#version 450 core\nin vec2 pos; void main() { gl_Position = vec4(pos, 0, 1); }";
+    const char* fs = "#version 450 core\nout vec4 c; void main() { c = vec4(1, 0, 0, 1); }";
+    GLuint p = compileProgram(vs, fs);
+    glUseProgram(p);
+    glViewport(0, 0, 16, 16);
+    GLdouble range[2] = {};
+    glGetDoublev(GL_DEPTH_BOUNDS_EXT, range);
+    CHECK(range[0] == 0 && range[1] == 1);
+    CHECK(!glIsEnabled(GL_DEPTH_BOUNDS_TEST_EXT));
+    glDepthBoundsEXT(0.8, 0.2);
+    CHECK_EQ(glGetError(), GL_INVALID_VALUE);
+    glDepthBoundsEXT(-1, 0.25);
+    glGetDoublev(GL_DEPTH_BOUNDS_EXT, range);
+    CHECK(range[0] == 0 && range[1] == 0.25);
+    glClearColor(0, 0, 0, 1);
+    glClearDepth(0.75);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, 8, 16);
+    glClearDepth(0.25);
+    glClear(GL_DEPTH_BUFFER_BIT);
+    glDisable(GL_SCISSOR_TEST);
+    glEnable(GL_DEPTH_BOUNDS_TEST_EXT);
+    CHECK(glIsEnabled(GL_DEPTH_BOUNDS_TEST_EXT));
+    drawQuad(p);
+    CHECK_PIXEL(4, 4, 255, 0, 0, 255);
+    CHECK_PIXEL(12, 4, 0, 0, 0, 255);
+    glDepthBoundsEXT(0.75, 1.5);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_ALWAYS);
+    drawQuad(p);
+    CHECK_PIXEL(4, 4, 0, 0, 0, 255);
+    CHECK_PIXEL(12, 4, 255, 0, 0, 255);
+    glDisable(GL_DEPTH_BOUNDS_TEST_EXT);
+    drawQuad(p);
+    CHECK_PIXEL(4, 4, 255, 0, 0, 255);
+    glUseProgram(0);
+    glDeleteProgram(p);
+    CHECK_GL();
+}
+
+TEST(depth_bounds_msaa) {
+    if (!hasExtension("GL_EXT_depth_bounds_test")) return;
+    GLuint fb, rb[2];
+    glCreateFramebuffers(1, &fb);
+    glCreateRenderbuffers(2, rb);
+    glNamedRenderbufferStorageMultisample(rb[0], 4, GL_RGBA8, 16, 16);
+    glNamedRenderbufferStorageMultisample(rb[1], 4, GL_DEPTH_COMPONENT32F, 16, 16);
+    glNamedFramebufferRenderbuffer(fb, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb[0]);
+    glNamedFramebufferRenderbuffer(fb, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, rb[1]);
+    glBindFramebuffer(GL_FRAMEBUFFER, fb);
+    GLuint p = compileProgram("#version 450 core\nin vec2 pos; void main(){ gl_Position = vec4(pos,0,1); }",
+                              "#version 450 core\nout vec4 c; void main(){ c = vec4(1); }");
+    glUseProgram(p);
+    glViewport(0, 0, 16, 16);
+    glClearColor(0, 0, 0, 1);
+    glClearDepth(0.75);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glEnable(GL_DEPTH_BOUNDS_TEST_EXT);
+    glDepthBoundsEXT(0, 0.5);
+    drawQuad(p);
+    glDepthBoundsEXT(0.5, 1);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, 8, 16);
+    drawQuad(p);
+    glDisable(GL_SCISSOR_TEST);
+    glBlitNamedFramebuffer(fb, 0, 0, 0, 16, 16, 0, 0, 16, 16, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    CHECK_PIXEL(4, 4, 255, 255, 255, 255);
+    CHECK_PIXEL(12, 4, 0, 0, 0, 255);
+    glDeleteFramebuffers(1, &fb);
+    glDeleteRenderbuffers(2, rb);
+    glUseProgram(0);
+    glDeleteProgram(p);
+    CHECK_GL();
+}

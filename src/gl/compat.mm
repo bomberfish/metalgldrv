@@ -1667,7 +1667,7 @@ template <typename F>
 static void forEachAttrib(Context* ctx, CompatState* cs, GLbitfield mask, F f) {
     if (mask & GL_ENABLE_BIT) {
         for (auto& b : ctx->blend) f(b.enabled);
-        f(ctx->scissorEnabled, ctx->depthTest, ctx->stencilTest, ctx->cullFace, ctx->polygonOffsetFill, ctx->polygonOffsetLine,
+        f(ctx->scissorEnabled, ctx->depthBoundsTest, ctx->depthTest, ctx->stencilTest, ctx->cullFace, ctx->polygonOffsetFill, ctx->polygonOffsetLine,
           ctx->polygonOffsetPoint, ctx->programPointSize, ctx->depthClamp, ctx->multisample, ctx->sampleAlphaToCoverage,
           ctx->sampleAlphaToOne, ctx->sampleCoverage, ctx->sampleMaskEnabled, ctx->sampleShading, ctx->colorLogicOp, ctx->dither,
           ctx->lineSmooth, ctx->polygonSmooth, ctx->textureCubeSeamless, ctx->clipDistanceMask, ctx->arbVertexProgram,
@@ -1682,7 +1682,7 @@ static void forEachAttrib(Context* ctx, CompatState* cs, GLbitfield mask, F f) {
     if (mask & GL_CURRENT_BIT)
         f(cs->current, ctx->currentAttrib, ctx->currentAttribD, ctx->currentAttribType, cs->rasterPos, cs->rasterColor, cs->rasterSecondary,
           cs->rasterTex, cs->rasterDistance, cs->rasterValid);
-    if (mask & GL_DEPTH_BUFFER_BIT) f(ctx->depthTest, ctx->depthFunc, ctx->depthWrite, ctx->clearDepth);
+    if (mask & GL_DEPTH_BUFFER_BIT) f(ctx->depthBoundsTest, ctx->depthBounds, ctx->depthTest, ctx->depthFunc, ctx->depthWrite, ctx->clearDepth);
     if (mask & GL_EVAL_BIT)
         f(cs->map1Enabled, cs->map2Enabled, cs->autoNormal, cs->grid1N, cs->grid2UN, cs->grid2VN, cs->grid1U, cs->grid2U, cs->grid2V);
     if (mask & GL_FOG_BIT)

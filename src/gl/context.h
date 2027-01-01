@@ -272,6 +272,8 @@ public:
     GLint clearStencil = 0;
     BlendState blend[kMaxDrawBuffers];
     float blendColor[4] = {0, 0, 0, 0};
+    bool depthBoundsTest = false;
+    double depthBounds[2] = {0, 1};
     bool depthTest = false, depthWrite = true;
     GLenum depthFunc = GL_LESS;
     bool stencilTest = false;
@@ -528,6 +530,8 @@ public:
         int numViewports = 0, numScissors = 0;
         MTLScissorRect sc[kMaxViewports];
         int cull = -1, winding = -1, fill = -1, depthClip = -1;
+        bool depthSnapshotValid = false;
+        float minBound = 0, maxBound = 1;
         float depthBias[3] = {NAN, NAN, NAN};
         float blendColor[4] = {NAN, NAN, NAN, NAN};
         uint32_t stencilRef[2] = {~0u, ~0u};

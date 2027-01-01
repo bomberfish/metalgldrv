@@ -10,6 +10,7 @@ namespace mgl::spi {
 
 // Compiled in and not disabled by METALGLDRV_MORALLY_WRONG=0 (read once).
 bool enabled();
+bool supportsDepthBounds(id<MTLDevice> device);
 
 // -[MTLCommandQueueDescriptor setIsOpenGLQueue:YES], as Apple's GL driver sets on its queue.
 void markOpenGLQueue(MTLCommandQueueDescriptor* d);

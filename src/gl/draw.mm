@@ -181,6 +181,14 @@ static void applyDynamicState(Context* ctx, E e, GLenum mode, bool viewportArray
     // depth/stencil state
     DepthStencilKey dk;
     bool hasDepth = p.depth.tex != nil, hasStencil = p.stencil.tex != nil;
+    if (es.depthSnapshotValid && ctx->depthTest && ctx->depthWrite && !noWrites) es.depthSnapshotValid = false;
+    bool bounds = ctx->depthBoundsTest && hasDepth && ctx->dev->caps.nativeDepthBounds;
+    float lo = bounds ? ctx->depthBounds[0] : 0, hi = bounds ? ctx->depthBounds[1] : 1;
+    if (lo != es.minBound || hi != es.maxBound) {
+        [e setDepthTestMinBound:lo maxBound:hi];
+        es.minBound = lo;
+        es.maxBound = hi;
+    }
     dk.depthFunc = (ctx->depthTest && hasDepth) ? compareFunc(ctx->depthFunc) : MTLCompareFunctionAlways;
     dk.depthWrite = ctx->depthTest && hasDepth && ctx->depthWrite && !noWrites;
     dk.stencilEnabled = ctx->stencilTest && hasStencil;
@@ -1394,6 +1402,7 @@ struct mgl::DrawCaches {
     };
     std::unordered_map<std::string, Rotated> rotated;
     size_t rotatedBytes = 0;
+    id<MTLTexture> storedDepth = nil;
     id<MTLTexture> pdcCoverage = nil;  // ARB_post_depth_coverage
 };
 static DrawCaches& drawCaches(Context* ctx) {
@@ -1404,6 +1413,7 @@ static DrawCaches& drawCaches(Context* ctx) {
 void mgl::releaseDrawCaches(Context* ctx) {
     if (!ctx->drawCaches) return;
     uint64_t s = ctx->dev->lastReservedSerial();
+    if (ctx->drawCaches->storedDepth) ctx->dev->releaseAfter(ctx->drawCaches->storedDepth, s);
     if (ctx->drawCaches->pdcCoverage) ctx->dev->releaseAfter(ctx->drawCaches->pdcCoverage, s);
     for (auto& [k, e] : ctx->drawCaches->rotated) ctx->dev->releaseAfter(e.buffer, s);
     delete ctx->drawCaches;
@@ -3756,6 +3766,43 @@ static bool programHasSideEffects(const glsl::Reflection& r) {
     return false;
 }
 
+// A tile renderer cannot sample its writable depth attachment. Snapshot
+// once per pass, then reuse it for every light until a draw writes depth.
+// The opt-in fallback sees pre-draw depth for overlapping primitives.
+static uint64_t depthBoundsUpload(Context* ctx) {
+    auto& dst = drawCaches(ctx).storedDepth;
+    if (!ctx->passOpen || ctx->passDirty || ctx->pendingClear.any() || !ctx->enc.depthSnapshotValid ||
+        (ctx->drawFb && ctx->drawFb->version != ctx->drawFbVersionSeen)) {
+        ctx->applyClearNow();
+        PassDesc p;
+        if (!ctx->resolvePass(p) || !p.depth.tex) return 0;
+        id<MTLTexture> src = p.depth.tex;
+        NSUInteger w = std::max<NSUInteger>(1, src.width >> p.depth.level);
+        NSUInteger h = std::max<NSUInteger>(1, src.height >> p.depth.level);
+        if (!dst || dst.width != w || dst.height != h || dst.sampleCount != src.sampleCount || dst.pixelFormat != src.pixelFormat) {
+            if (dst) ctx->dev->releaseAfter(dst, ctx->serial());
+            auto* td = texture2DDescriptor(src.pixelFormat, w, h);
+            td.usage = MTLTextureUsageShaderRead;
+            td.storageMode = MTLStorageModePrivate;
+            td.sampleCount = src.sampleCount;
+            if (td.sampleCount > 1) td.textureType = MTLTextureType2DMultisample;
+            dst = [ctx->dev->mtl newTextureWithDescriptor:td];
+            if (!dst) return ctx->setError(GL_OUT_OF_MEMORY), 0;
+            ctx->dev->makeResident(dst);
+        }
+        MGL_STAT("depth-bounds-copy");
+        auto e = ctx->computeEncoder();
+        [e copyFromTexture:src sourceSlice:p.depth.slice sourceLevel:p.depth.level sourceOrigin:MTLOriginMake(0, 0, 0)
+                sourceSize:MTLSizeMake(w, h, 1) toTexture:dst destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        if (!ctx->renderEncoder()) return 0;
+        ctx->enc.depthSnapshotValid = true;
+    }
+    struct Bounds { MTLResourceID tex; float lo, hi; };
+    UploadAlloc u = ctx->upload(sizeof(Bounds), 16);
+    *(Bounds*)u.cpu = {dst.gpuResourceID, float(ctx->depthBounds[0]), float(ctx->depthBounds[1])};
+    return u.gpu;
+}
+
 // The variant of a program pipeline's fragment program `f`, for draws whose other stages use `vk`.
 static glsl::VariantKey fragmentVariantKey(Context* ctx, const glsl::VariantKey& vk, ProgramObj* f) {
     glsl::VariantKey k;
@@ -3770,6 +3817,7 @@ static glsl::VariantKey fragmentVariantKey(Context* ctx, const glsl::VariantKey&
     k.source1FromLocation1 = vk.source1FromLocation1;
     k.fsr = vk.fsr;
     k.pdc = vk.pdc;
+    k.depthBounds = vk.depthBounds;
     return k;
 }
 
@@ -4085,6 +4133,16 @@ static void executeDrawImpl(Context* ctx, const DrawParams& d, const DrawParams*
         if (f && f->refl.postDepthCoverage) pdc = pdcInfo(ctx);
     }
     vk.pdc = pdc.tests;
+    if (ctx->depthBoundsTest && ctx->dev->caps.softwareDepthBounds && !ctx->rasterizerDiscard && !hasTess && !vk.pdc &&
+        (ctx->depthBounds[0] > 0 || ctx->depthBounds[1] < 1)) {
+        auto boundsKind = [](const PassDesc& p) { return p.depth.tex && p.layers == 1 ? (p.samples > 1 ? 2 : 1) : 0; };
+        if (ctx->passOpen && !ctx->passDirty && ctx->drawFb && ctx->drawFb->version == ctx->drawFbVersionSeen)
+            vk.depthBounds = boundsKind(ctx->curPass);
+        else {
+            PassDesc p;
+            if (ctx->resolvePass(p)) vk.depthBounds = boundsKind(p);
+        }
+    }
     if (hasTess) {  // METALGLDRV_TESS_PASS1=compute: VS + TCS in a compute pass even when the object stage could run them
         vk.tessComputePass = envFlagCached("METALGLDRV_TESS_PASS1", false);
         vk.patchVertices = (uint8_t)std::clamp(ctx->patchVertices, 0, 32);
@@ -4264,7 +4322,7 @@ static void executeDrawImpl(Context* ctx, const DrawParams& d, const DrawParams*
     // A new pass into a framebuffer whose last pass drew tessellation starts in a segment, also when another segment is
     // open: consecutive segments stay on the classic queue, where a Metal 4 pass between them would cost a round trip
     // between the queues (the faces of a cube shadow map drawing untessellated objects first: Unigine Heaven).
-    if (!fsrAddr && ctx->drawFb && ctx->drawFb->tessHint && !ctx->rasterizerDiscard && !mglQueryVisibilityActive(ctx) &&
+    if (!vk.depthBounds && !fsrAddr && ctx->drawFb && ctx->drawFb->tessHint && !ctx->rasterizerDiscard && !mglQueryVisibilityActive(ctx) &&
         envFlagCached("METALGLDRV_TESS_SEGMENT_DRAWS", true)) {
         PassDesc p;
         bool resolved = ctx->resolvePass(p);
@@ -4276,7 +4334,9 @@ static void executeDrawImpl(Context* ctx, const DrawParams& d, const DrawParams*
             ctx->openTessSegment(p, false, false, tessNeedsMtl(ctx, nullptr, false, &p));
         }
     }
-    if (!fsrAddr && segmentDraw(ctx, prog, var, fsProg, fsVar, mixedFs, frefl, d, ii, minIdx, maxIdx, argAddr, fsArgAddr)) return;
+    if (!vk.depthBounds && !fsrAddr && segmentDraw(ctx, prog, var, fsProg, fsVar, mixedFs, frefl, d, ii, minIdx, maxIdx, argAddr, fsArgAddr)) return;
+    uint64_t boundsAddr = vk.depthBounds ? depthBoundsUpload(ctx) : 0;
+    if (vk.depthBounds && !boundsAddr) return;
     // owned by the context for the draw
     __unsafe_unretained id<MTL4RenderCommandEncoder> e = ctx->renderEncoder();
     if (!e) return;
@@ -4347,6 +4407,7 @@ static void executeDrawImpl(Context* ctx, const DrawParams& d, const DrawParams*
         ctx->enc.fsTableSplit = false;
     }
     if (fsrAddr) [(mixedFs ? ctx->renderArgTableFS : table) setAddress:fsrAddr atIndex:glsl::kBufFsr];
+    if (boundsAddr) [(mixedFs ? ctx->renderArgTableFS : table) setAddress:boundsAddr atIndex:glsl::kBufDepthBounds];
     mglQueryNotifyDraw(ctx, d.mode, d.indirect ? 0 : d.count, d.instances);
 
     if (batch) {

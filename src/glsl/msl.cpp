@@ -3902,6 +3902,17 @@ inline uint mgl_pdc_mask(constant MGLPdc& P, float4 fc, uint layer) {
 }
 )" + inS;
     }
+    std::string depthCheck;
+    if (K.depthBounds) {
+        needFc();
+        bool ms = K.depthBounds == 2;
+        if (ms) needSid();
+        inS = "struct DepthBounds { " + std::string(ms ? "depth2d_ms" : "depth2d") +
+              "<float, access::read> tex; float lo, hi; };\n" + inS;
+        params += ", constant fs::DepthBounds& db [[buffer(25)]]";
+        depthCheck = "    float stored = db.tex.read(uint2(mgl_fc.xy)" + std::string(ms ? ", mgl_sid" : "") +
+                     ");\n    if (stored < db.lo || stored > db.hi) discard_fragment();\n";
+    }
     bool fragDepth = biByKind.count(BuiltinVar::FragDepth) && sc_->writesFragDepth;
     if (fragDepth) needFc();
     if (fragDepth) copyIn += "    g.bi_gl_FragDepth = mgl_fc.z;\n";
@@ -4184,7 +4195,7 @@ inline uint2 mgl_fsr_comb(uint2 a, uint2 b, uint op) {
     o += outS + "}  // namespace fs\n\n";
     std::string e;
     // ARB_post_depth_coverage implies early fragment tests
-    if (sc_->inLayout.earlyFragmentTests || sc_->inLayout.postDepthCoverage) e += "[[early_fragment_tests]]\n";
+    if (!K.depthBounds && (sc_->inLayout.earlyFragmentTests || sc_->inLayout.postDepthCoverage)) e += "[[early_fragment_tests]]\n";
     e += std::string("fragment ") + (anyOut ? "fs::Out" : "void") + " mgl_fs(";
     if (anyIn) e += "fs::In in [[stage_in]], ";
     // Ordering must cover the argument buffer itself. Decorating only the
@@ -4193,6 +4204,7 @@ inline uint2 mgl_fsr_comb(uint2 a, uint2 b, uint op) {
     e += sc_->inLayout.interlock ? "device MGLArgs& A [[buffer(0), raster_order_group(0)]], "
                                  : "constant MGLArgs& A [[buffer(0)]], ";
     e += "constant MGLSys& sys [[buffer(1)]]" + params + ") {\n";
+    e += depthCheck;
     e += "    fs::G g;\n    g.mgl_zero();\n    g.A = " + argsOf(Stage::Fragment) + ";\n    g.sys = &sys;\n" + copyIn;
     e += fsrPost;
     e += "    g.mgl_init();\n    g." + si.mainName + "();\n";
@@ -4209,7 +4221,7 @@ inline uint2 mgl_fsr_comb(uint2 a, uint2 b, uint op) {
     entries_ += e;
     out_.entryPoints.push_back({"mgl_fs", Stage::Fragment, EntryPoint::Fragment});
     out_.entryPoints.back().colorOnly = !fragDepth && !biByKind.count(BuiltinVar::SampleMask) && !K.sampleMask && alpha.empty() &&
-                                        !fsr_ && !K.pdc;
+                                        !fsr_ && !K.pdc && !K.depthBounds;
     if (K.pdc) {
         // ARB_post_depth_coverage pre-pass: marks the samples that pass the depth/stencil tests (writes disabled)
         entries_ += "[[early_fragment_tests]]\nfragment float4 mgl_fs_pdc() {\n    return float4(1.0f);\n}\n\n";

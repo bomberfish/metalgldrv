@@ -76,6 +76,7 @@ ProgramVariant* PipelineCache::variant(ProgramObj* prog, const glsl::VariantKey&
     h = hashBytes(&key.advancedBlend, 1, h);
     if (key.source1FromLocation1) h = hashBytes("s1", 2, h);
     if (key.fsr) h = hashBytes(&key.fsr, 1, h);
+    if (key.depthBounds) h = hashBytes(&key.depthBounds, 1, h ^ 0xdbc);
     if (key.pdc) h = hashBytes(&key.pdc, 1, h);
     if (key.tessComputePass) h = hashBytes("tcp", 3, h);
     if (key.tessFused) h = hashBytes(&key.tessFused, 1, h ^ 0x7f);

@@ -74,6 +74,7 @@ struct DeviceExtension {
     bool (*supported)(const DeviceCaps&);
 };
 const DeviceExtension kDeviceExtensions[] = {
+    {"GL_EXT_depth_bounds_test", false, [](const DeviceCaps& c) { return c.depthBounds(); }},
     {"GL_ARB_bindless_texture", true, [](const DeviceCaps&) { return envFlag("METALGLDRV_EXPERIMENTAL_BINDLESS"); }},
     {"GL_ARB_fragment_shader_interlock", true, [](const DeviceCaps& c) { return c.rasterOrderGroups; }},
     {"GL_ARB_texture_filter_minmax", false, [](const DeviceCaps& c) { return c.samplerReduction; }},
@@ -638,6 +639,13 @@ static bool getState(Context* ctx, GLenum pname, int index, Value& v) {
     case GL_STENCIL_CLEAR_VALUE: v = I(ctx->clearStencil); return true;
     case GL_COLOR_WRITEMASK: { if (idx >= kMaxDrawBuffers) return false; uint8_t m = ctx->blend[idx].colorMask; v = B4(m & 1, m & 2, m & 4, m & 8); return true; }
     case GL_DEPTH_WRITEMASK: v = B(ctx->depthWrite); return true;
+    case GL_DEPTH_BOUNDS_EXT:
+        if (!ctx->dev->caps.depthBounds()) return false;
+        v.type = VT::Double;
+        v.n = 2;
+        v.d[0] = ctx->depthBounds[0];
+        v.d[1] = ctx->depthBounds[1];
+        return true;
     case GL_DEPTH_FUNC: v = E(ctx->depthFunc); return true;
     case GL_BLEND_SRC_RGB: case GL_BLEND_SRC: if (idx >= kMaxDrawBuffers) return false; v = E(ctx->blend[idx].srcRGB); return true;
     case GL_BLEND_DST_RGB: case GL_BLEND_DST: if (idx >= kMaxDrawBuffers) return false; v = E(ctx->blend[idx].dstRGB); return true;
@@ -762,7 +770,7 @@ static void convertOut(const Value& v, T* out) {
 
 static bool isNormalizedFloatState(GLenum pname) {
     switch (pname) {
-    case GL_COLOR_CLEAR_VALUE: case GL_BLEND_COLOR: case GL_DEPTH_CLEAR_VALUE: case GL_DEPTH_RANGE:
+    case GL_COLOR_CLEAR_VALUE: case GL_BLEND_COLOR: case GL_DEPTH_CLEAR_VALUE: case GL_DEPTH_BOUNDS_EXT: case GL_DEPTH_RANGE:
         return true;
     default: return false;
     }

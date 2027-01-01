@@ -36,6 +36,17 @@ static bool send(id obj, const char* sel, T arg) {
 }
 #endif
 
+// setDepthTestMinBound:maxBound: is public in Metal 4, but the feature
+// query is not. Merely checking the encoder selector also succeeds on M4.
+bool supportsDepthBounds(id<MTLDevice> device) {
+#if METALGLDRV_PRIVATE_API
+    SEL s = sel_registerName("supportsDepthBoundsTesting");
+    return enabled() && [device respondsToSelector:s] && ((BOOL (*)(id, SEL))objc_msgSend)(device, s);
+#else
+    return false;
+#endif
+}
+
 static int g_lineWidth = 0;  // 1 supported, -1 not
 
 bool lineWidthSupported() { return g_lineWidth > 0; }
