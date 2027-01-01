@@ -2,6 +2,7 @@
 #pragma once
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
+#include "mtl/serials.h"
 #include <atomic>
 #include <cstdint>
 #include <deque>
@@ -224,16 +225,14 @@ private:
     std::atomic<bool> background_{false};
     std::mutex bgMutex_;
     std::condition_variable bgCv_;
-    uint64_t nextSerial_ = 1;
-    uint64_t watermark_ = 0;              // all serials <= watermark_ are complete
-    std::atomic<uint64_t> watermarkPublished_{0};  // watermark_ for isComplete without the lock (only ever grows)
-    std::set<uint64_t> completedAbove_;   // completed serials > watermark_
+    CommandSerials serials_;
+    std::atomic<uint64_t> watermarkPublished_{0};  // watermark for isComplete without the lock (only ever grows)
     std::set<uint64_t> submitted_;        // submitted, not complete
     bool residencyDirty_ = false;
     uint64_t pendingResidentBytes_ = 0, pendingResidentCount_ = 0;  // added since the last commit
     void commitResidencyLocked();
     bool isCompleteLocked(uint64_t serial) const {
-        return serial <= watermark_ || completedAbove_.count(serial);
+        return serials_.isComplete(serial);
     }
     struct Pending {
         uint64_t serial;

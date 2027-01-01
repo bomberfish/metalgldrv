@@ -1,5 +1,6 @@
 // CPU-only checks for driver internals. Does not link Metal or create a GL context.
 #include "gl/variant_cache.h"
+#include "mtl/serials.h"
 #include <cstdio>
 #include <cstdlib>
 
@@ -35,7 +36,31 @@ static void variants() {
     CHECK(!collided.contains(other));
 }
 
+static void completionOrder() {
+    mgl::CommandSerials serials;
+    CHECK(serials.isComplete(0));
+    CHECK(!serials.isComplete(1));
+    const auto idle = serials.reserve();
+    const auto earlier = serials.reserve();
+    for (int i = 0; i < 100000; ++i) {
+        auto frame = serials.reserve();
+        serials.complete(frame);
+        CHECK(serials.isComplete(frame));
+        CHECK(!serials.isComplete(idle));
+        CHECK(!serials.isComplete(earlier));
+    }
+    CHECK(serials.completedAbove() == 100000);
+    CHECK(serials.watermark() == 0);
+    serials.complete(idle);
+    CHECK(serials.watermark() == idle);
+    serials.complete(earlier);
+    CHECK(serials.watermark() == serials.next() - 1);
+    CHECK(serials.completedAbove() == 0);
+    CHECK(!serials.isComplete(serials.next()));
+}
+
 int main() {
+    completionOrder();
     variants();
     std::puts("CPU driver checks passed");
 }

@@ -134,12 +134,12 @@ int parseStrictLevel(const char* v) {
 
 uint64_t Device::reserveSerial() {
     std::lock_guard<std::mutex> g(mutex_);
-    return nextSerial_++;
+    return serials_.reserve();
 }
 
 uint64_t Device::lastReservedSerial() {
     std::lock_guard<std::mutex> g(mutex_);
-    return nextSerial_ - 1;
+    return serials_.next() - 1;
 }
 
 double Device::takeMaxGpuSeconds() {
@@ -175,10 +175,10 @@ bool Device::gpuTimes(uint64_t serial, double* start, double* end) {
 
 void Device::completionState(uint64_t out[4]) {
     std::lock_guard<std::mutex> g(mutex_);
-    out[0] = watermark_;
-    out[1] = completedAbove_.size();
+    out[0] = serials_.watermark();
+    out[1] = serials_.completedAbove();
     out[2] = submitted_.empty() ? 0 : *submitted_.begin();
-    out[3] = nextSerial_;
+    out[3] = serials_.next();
 }
 
 bool Device::isComplete(uint64_t serial) {
@@ -212,12 +212,8 @@ void Device::markComplete(uint64_t serial, NSError* error, double gpuStart, doub
             }
         }
         submitted_.erase(serial);
-        completedAbove_.insert(serial);
-        while (!completedAbove_.empty() && *completedAbove_.begin() == watermark_ + 1) {
-            watermark_++;
-            watermarkPublished_.store(watermark_, std::memory_order_release);
-            completedAbove_.erase(completedAbove_.begin());
-        }
+        serials_.complete(serial);
+        watermarkPublished_.store(serials_.watermark(), std::memory_order_release);
     }
     cv_.notify_all();
 }
