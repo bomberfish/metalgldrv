@@ -766,6 +766,13 @@ void Context::endTessSegment() {
         [tessSeg.prep encodeSignalEvent:tessPrepEvent value:tessSeg.prepDone];
         dev->commitClassic(tessSeg.prep, false, 0);
         [tessSeg.render endEncoding];
+        // Independent Metal 4 work can run beside both passes. Join it only
+        // after rendering so the segment serial covers shared upload memory
+        // and glFinish even if the earlier work takes longer.
+        if (!tessSeg.mainWaitsMtl) {
+            [tessSeg.main encodeWaitForEvent:tessMtlEvent value:tessSeg.mtl];
+            tessMainMtlWaited = tessSeg.mtl;
+        }
         [tessSeg.main encodeSignalEvent:tessMainEvent value:tessSeg.mainDone];
         dev->commitClassic(tessSeg.main, true, tessSeg.serial);
     }
@@ -784,6 +791,17 @@ void Context::queueAfterTessSegments() {
     if (tessLastMain <= tessQueueWaited) return;
     dev->queueWait(tessMainEvent, tessLastMain);
     tessQueueWaited = tessLastMain;
+}
+
+void Context::serverWait(const SyncObj& fence) {
+    if ((cb_ && serial_ == fence.serial) || fence.signaled()) return;
+    // Producers publish fences on the shared Metal 4 queue. Its leading
+    // barriers already order normal draws. Close any classic segment and
+    // make the next one wait for a fresh signal on that queue, even when
+    // a different context wrote the resource and our local lists are empty.
+    endTessSegment();
+    tessMtlWork = true;
+    mtlUnwaitedMemory = true;
 }
 
 void Context::finish() {

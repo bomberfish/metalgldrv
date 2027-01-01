@@ -1014,6 +1014,11 @@ void main() {
         glUseProgram(tess);
         glDrawElementsBaseVertex(GL_PATCHES, 6, GL_UNSIGNED_SHORT, nullptr, 0);
         plainDraw(plain2, -0.2f, -0.2f, 0.7f, indexed);  // behind where it overlaps
+        // The final draw can still be in the classic render pass.
+        GLsync fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        GLenum result = glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull);
+        CHECK(result == GL_ALREADY_SIGNALED || result == GL_CONDITION_SATISFIED);
+        glDeleteSync(fence);
         std::vector<float> px = t.read();
         unsetenv("METALGLDRV_TESS_METAL");
         unsetenv("METALGLDRV_TESS_SEGMENT_DRAWS");

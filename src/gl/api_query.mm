@@ -507,6 +507,9 @@ API GLsync APIENTRY glFenceSync(GLenum condition, GLbitfield flags) {
     if (condition != GL_SYNC_GPU_COMMANDS_COMPLETE) return ctx->setError(GL_INVALID_ENUM), nullptr;
     if (flags) return ctx->setError(GL_INVALID_VALUE), nullptr;
     Ref<SyncObj> s = new SyncObj();
+    // A classic segment runs on a different queue. End it so the fence
+    // belongs to the Metal 4 submission that waits for the segment.
+    ctx->endTessSegment();
     // No flush here: the fence completes with the command buffer being recorded,
     // which is submitted by a later flush (glClientWaitSync with
     // SYNC_FLUSH_COMMANDS_BIT / a timeout, glFlush, or the next swap).
@@ -557,19 +560,17 @@ API GLenum APIENTRY glClientWaitSync(GLsync sync, GLbitfield flags, GLuint64 tim
 
 API void APIENTRY glWaitSync(GLsync sync, GLbitfield flags, GLuint64 timeout) {
     MGL_CTX();
-    if (!lookupSync(ctx, sync)) return ctx->setError(GL_INVALID_VALUE);
+    auto fence = lookupSync(ctx, sync);
+    if (!fence) return ctx->setError(GL_INVALID_VALUE);
     if (flags || timeout != GL_TIMEOUT_IGNORED) return ctx->setError(GL_INVALID_VALUE);
-    // Single in-order queue: server waits are implicit.
+    ctx->serverWait(*fence.get());
 }
 
 API void APIENTRY glGetSynciv(GLsync sync, GLenum pname, GLsizei count, GLsizei* length, GLint* values) {
     MGL_CTX();
     Ref<SyncObj> s = lookupSync(ctx, sync);
     if (!s) return ctx->setError(GL_INVALID_VALUE);
-    if (count < 1) {
-        if (length) *length = 0;
-        return;
-    }
+    if (count < 0) return ctx->setError(GL_INVALID_VALUE);
     GLint v;
     switch (pname) {
     case GL_OBJECT_TYPE: v = GL_SYNC_FENCE; break;
@@ -578,8 +579,8 @@ API void APIENTRY glGetSynciv(GLsync sync, GLenum pname, GLsizei count, GLsizei*
     case GL_SYNC_FLAGS: v = 0; break;
     default: return ctx->setError(GL_INVALID_ENUM);
     }
-    values[0] = v;
-    if (length) *length = 1;
+    if (count > 0) values[0] = v;
+    if (length) *length = count > 0 ? 1 : 0;
 }
 
 // --- GL_NV_occlusion_query: SAMPLES_PASSED queries under NVIDIA's names ---

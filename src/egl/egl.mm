@@ -635,6 +635,9 @@ EGLAPI_EXPORT EGLSync EGLAPIENTRY eglCreateSync(EGLDisplay dpy, EGLenum type, co
     if (!ctx) return fail(EGL_BAD_MATCH, EGL_NO_SYNC);
     Ref<SyncObj> s = new SyncObj();
     ctx->flush();
+    // A flush that contained only a classic segment did not submit a
+    // Metal 4 buffer. Publish that dependency for other contexts too.
+    ctx->queueAfterTessSegments();
     s->serial = ctx->lastSubmittedSerial();
     return (EGLSync)addHandle(g_display.syncs, s);
 }
@@ -668,10 +671,10 @@ EGLAPI_EXPORT EGLBoolean EGLAPIENTRY eglGetSyncAttrib(EGLDisplay dpy, EGLSync sy
 
 EGLAPI_EXPORT EGLBoolean EGLAPIENTRY eglWaitSync(EGLDisplay dpy, EGLSync sync, EGLint flags) {
     if (!validDisplay(dpy)) return EGL_FALSE;
-    if (flags || !syncFromHandle(sync)) return fail(EGL_BAD_PARAMETER, EGL_FALSE);
+    auto fence = syncFromHandle(sync);
+    if (flags || !fence) return fail(EGL_BAD_PARAMETER, EGL_FALSE);
     if (!currentContext()) return fail(EGL_BAD_MATCH, EGL_FALSE);
-    // eglCreateSync already submitted the producer. Subsequent Metal 4
-    // submissions on the shared queue are ordered by their leading barrier.
+    currentContext()->serverWait(*fence.get());
     return EGL_TRUE;
 }
 

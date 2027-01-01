@@ -333,3 +333,26 @@ TEST(egl_shared_program_first_draw) {
     CHECK(eglDestroySurface(display(), surface));
     CHECK(eglDestroyContext(display(), peer));
 }
+
+TEST(gl_fence_query_and_server_wait) {
+    glClearColor(0, 1, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    auto fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    GLsizei length = -1;
+    GLint v = -1;
+    glGetSynciv(fence, GL_SYNC_STATUS, -1, &length, &v);
+    CHECK_EQ(glGetError(), GL_INVALID_VALUE);
+    glGetSynciv(fence, GL_SYNC_STATUS, 0, &length, &v);
+    CHECK_EQ(length, 0);
+    CHECK_EQ(v, -1);
+    glGetSynciv(fence, GL_NONE, 0, &length, &v);
+    CHECK_EQ(glGetError(), GL_INVALID_ENUM);
+    glWaitSync(fence, 0, GL_TIMEOUT_IGNORED);
+    glFinish();
+    glGetSynciv(fence, GL_SYNC_STATUS, 1, &length, &v);
+    CHECK_EQ(length, 1);
+    CHECK_EQ(v, GL_SIGNALED);
+    glDeleteSync(fence);
+    CHECK_PIXEL(0, 0, 0, 255, 0, 255);
+    CHECK_GL();
+}

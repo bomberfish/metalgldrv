@@ -403,6 +403,7 @@ public:
     // kMaxFramesInFlight frames ahead of the GPU).
     std::deque<uint64_t> frameSerials;
     void finish();
+    void serverWait(const SyncObj& fence);
     // Submits the open command buffer if it is the one recorded under `serial`.
     void flushIfPending(uint64_t serial) {
         if ((cb_ && serial_ == serial) || (tessSeg.open && tessSeg.serial == serial)) flush();
@@ -419,8 +420,8 @@ public:
     // over the same attachments draws (drawPatches). The segment has a serial of its own (Context::serial() while it
     // is open), complete when its render command buffer is. Anything recorded for Metal 4 (Context::commandBuffer)
     // ends it. Ordering, with three events (tessMtlEvent, tessPrepEvent, tessMainEvent below):
-    //  - openTessSegment submits the Metal 4 work so far and signals `mtl` after it; the pre-pass waits for it (or,
-    //    without Metal 4 work since the last segment, for that one's pre-pass).
+    //  - openTessSegment submits Metal 4 work and signals `mtl` after it. Independent passes may overlap
+    //    that work. The segment must join it by the time it signals completion and retires shared uploads.
     //  - The render command buffer waits for the pre-pass (`prep`) and the previous segment's render command buffer
     //    (`main` of that one): same queue, but untracked resources.
     //  - The pre-pass waits for the previous segment only when it may read what that one wrote (prepWaitsMain:
