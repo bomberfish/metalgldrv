@@ -676,7 +676,9 @@ public:
     std::unordered_map<GLuint64, std::shared_ptr<TextureHandle>> handles;
     uint32_t nextHandleSlot = 1;
     std::vector<uint32_t> freeHandleSlots;
-    std::vector<std::pair<uint32_t, std::weak_ptr<TextureHandle>>> retiringHandleSlots;
+    // Deleting an object name does not invalidate handles still resident in a
+    // shared context. Keep the full token for lookups without extending life.
+    std::unordered_map<GLuint64, std::weak_ptr<TextureHandle>> retiringHandleSlots;
     NameSpace<Object> shaderPrograms;  // ShaderObj or ProgramObj share one namespace
     std::unordered_map<SyncObj*, Ref<SyncObj>> syncs;
     // Framebuffers, when the app profile shares them (AppProfile::shareFramebuffers); per context otherwise.

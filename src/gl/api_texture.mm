@@ -94,7 +94,7 @@ static void forgetHandles(Context* ctx, Texture* tex, Sampler* sampler) {
     for (auto it = handles.begin(); it != handles.end();) {
         if ((tex && it->second->tex == tex) || (sampler && it->second->sampler == sampler)) {
             if (it->second.use_count() == 1) ctx->share->freeHandleSlots.push_back((uint32_t)it->first);
-            else ctx->share->retiringHandleSlots.emplace_back((uint32_t)it->first, it->second);
+            else ctx->share->retiringHandleSlots.emplace(it->first, it->second);
             it = handles.erase(it);
         } else ++it;
     }
@@ -2515,7 +2515,7 @@ static GLuint64 getHandle(Context* ctx, GLuint name, GLuint sampler, GLint level
     if (free.empty()) {
         std::erase_if(group.retiringHandleSlots, [&](const auto& pair) {
             if (!pair.second.expired()) return false;
-            free.push_back(pair.first);
+            free.push_back(uint32_t(pair.first));
             return true;
         });
     }
@@ -2551,6 +2551,10 @@ static GLboolean residency(Context* ctx, GLuint64 id, bool image, Residency op, 
     auto& handles = ctx->share->handles;
     auto it = handles.find(id);
     auto h = resident ? current->second.handle : it != handles.end() ? it->second : nullptr;
+    if (!h) {
+        auto& retired = ctx->share->retiringHandleSlots;
+        if (auto old = retired.find(id); old != retired.end()) h = old->second.lock();
+    }
     if (!h || bool(h->format) != image || (op != Residency::Query && resident == (op == Residency::MakeResident))) {
         ctx->setError(GL_INVALID_OPERATION);
         return GL_FALSE;

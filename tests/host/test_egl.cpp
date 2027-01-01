@@ -139,3 +139,50 @@ TEST(egl_context_versions) {
         CHECK_EQ(eglGetError(), EGL_BAD_MATCH);
     }
 }
+
+// Resident handles in a second context keep the underlying objects and table
+// slots alive after the original context deletes both GL names.
+TEST(bindless_shared_context_lifetime) {
+    EGLContext owner = eglGetCurrentContext();
+    EGLSurface surface = eglGetCurrentSurface(EGL_DRAW);
+    EGLint attrs[] = {EGL_CONTEXT_MAJOR_VERSION, 4, EGL_CONTEXT_MINOR_VERSION, 6, EGL_NONE};
+    EGLContext peer = eglCreateContext(display(), config(), owner, attrs);
+    CHECK(peer != EGL_NO_CONTEXT);
+    if (peer == EGL_NO_CONTEXT) return;
+    GLuint tex, sampler;
+    glCreateTextures(GL_TEXTURE_2D, 1, &tex);
+    glTextureStorage2D(tex, 1, GL_RGBA8, 1, 1);
+    glGenSamplers(1, &sampler);
+    auto h = glGetTextureSamplerHandleARB(tex, sampler);
+    glMakeTextureHandleResidentARB(h);
+    CHECK_GL();
+    CHECK(eglMakeCurrent(display(), surface, surface, peer));
+    CHECK(!glIsTextureHandleResidentARB(h));
+    glMakeTextureHandleResidentARB(h);
+    CHECK_GL();
+    CHECK(eglMakeCurrent(display(), surface, surface, owner));
+    glDeleteSamplers(1, &sampler);
+    CHECK(glIsTextureHandleResidentARB(h));
+    glDeleteTextures(1, &tex);
+    CHECK(!glIsTextureHandleResidentARB(h));
+    CHECK_GL();
+    // The peer still holds the handle. It can be made resident again by token.
+    glMakeTextureHandleResidentARB(h);
+    CHECK(glIsTextureHandleResidentARB(h));
+    glMakeTextureHandleNonResidentARB(h);
+    CHECK_GL();
+    glCreateTextures(GL_TEXTURE_2D, 1, &tex);
+    glTextureStorage2D(tex, 1, GL_RGBA8, 1, 1);
+    auto replacement = glGetTextureHandleARB(tex);
+    CHECK(replacement && uint32_t(replacement) != uint32_t(h));
+    CHECK(eglMakeCurrent(display(), surface, surface, peer));
+    CHECK(glIsTextureHandleResidentARB(h));
+    glMakeTextureHandleNonResidentARB(h);
+    CHECK_GL();
+    CHECK(!glIsTextureHandleResidentARB(h));
+    CHECK_EQ(glGetError(), GL_INVALID_OPERATION);
+    CHECK(eglMakeCurrent(display(), surface, surface, owner));
+    glDeleteTextures(1, &tex);
+    CHECK(eglDestroyContext(display(), peer));
+    CHECK_GL();
+}
