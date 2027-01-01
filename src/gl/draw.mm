@@ -5069,20 +5069,15 @@ API void APIENTRY glDispatchComputeGroupSizeARB(GLuint, GLuint, GLuint, GLuint, 
 // ---------------------------------------------------------------------------
 API void APIENTRY glMemoryBarrier(GLbitfield barriers) {
     MGL_CTX();
-    // A tessellation segment runs all its VS + TCS kernels before its draws; the next one's wait for this one's
+    if (!barriers) return;
+    // A tessellation segment runs all its VS + TCS kernels before its draws.
     ctx->endTessSegment();
     ctx->tessBarrier = true;
-    const GLbitfield shaderWrites = GL_SHADER_STORAGE_BARRIER_BIT | GL_ATOMIC_COUNTER_BARRIER_BIT | GL_SHADER_IMAGE_ACCESS_BARRIER_BIT |
-                                    GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT | GL_ELEMENT_ARRAY_BARRIER_BIT | GL_UNIFORM_BARRIER_BIT |
-                                    GL_COMMAND_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT;
-    if (ctx->renderEnc && (barriers & shaderWrites)) {
-        // Intra-pass vertex->vertex barriers don't order shader writes between draws on Apple
-        // GPUs; end the pass (the next encoder starts with a full barrier).
+    if (ctx->renderEnc) {
+        // Any barrier bit may depend on a fragment image or buffer write.
+        // Metal 4 cannot use Fragment as the source of an intra-pass
+        // barrier. The next encoder starts with a full queue barrier.
         ctx->endEncoder();
-    } else if (ctx->renderEnc) {
-        [ctx->renderEnc barrierAfterEncoderStages:MTLStageVertex | MTLStageFragment | MTLStageObject | MTLStageMesh
-                              beforeEncoderStages:MTLStageVertex | MTLStageFragment | MTLStageObject | MTLStageMesh
-                                visibilityOptions:MTL4VisibilityOptionDevice];
     } else if (ctx->computeEnc) {
         [ctx->computeEnc barrierAfterEncoderStages:MTLStageDispatch | MTLStageBlit beforeEncoderStages:MTLStageDispatch | MTLStageBlit
                                  visibilityOptions:MTL4VisibilityOptionDevice];
