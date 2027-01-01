@@ -44,8 +44,12 @@ list. The standalone `glslc` can also validate shaders that request these extens
   fallbacks, views and buffer textures require fresh descriptors. Tests cover
   dynamically indexed arrays of structs, flat vertex-to-fragment handles and
   residency across shared contexts. Float atomic exchange uses an integer view
-  of writable R32F storage. Coverage for sparse, multisample and externally
-  backed images remains limited. Keep bindless opt-in for application testing.
+  of writable R32F storage. Tests also cover sparse page transitions,
+  native and sparse 2× and 4× multisample arrays and shared R8 IOSurfaces.
+  On AGX, two sparse mappings of non-square tiles can fault after decommit.
+  With bindless enabled, writable 2D images of those formats use a temporary
+  copy of the entire mip level. This can be expensive for large sparse images.
+  Other dimensions and formats still need coverage. Keep bindless opt-in.
 * The legacy DSA switch controls advertising. Entry points are available for
   applications that load them directly. Vendor dependencies such as NV integer
   program parameters, coverage sampling and texture renderbuffers are outside
@@ -66,7 +70,7 @@ MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 build/tests/mgltest \
 
 ### Bindless regression suite on macOS
 
-With `MGL_BUILD_TESTS=ON`, run all five local bindless tests and the
+With `MGL_BUILD_TESTS=ON`, run the local bindless tests and the
 [Piglit ARB_bindless_texture suite](https://gitlab.freedesktop.org/mesa/piglit/-/tree/ef051996bc4d272a5d276fedd5b0689d20012af9/tests/spec/arb_bindless_texture)
 against the driver in the build directory.
 
@@ -74,7 +78,8 @@ against the driver in the build directory.
 MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 cmake --build build --target check-bindless
 ```
 
-The target enables bindless in its test processes. The first build downloads the
+The target enables bindless in its test processes and explicitly runs the two
+multisample image tests in strict mode, where image samples are supported. The first build downloads the
 pinned Piglit subtree and verifies its SHA-256 digest. Normal builds stay offline.
 After the first build, run individual cases by substring, for example
 `build/tests/piglit/mglpiglit fs-struct-non-const-index api/handles`.

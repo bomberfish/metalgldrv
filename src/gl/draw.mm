@@ -516,6 +516,21 @@ static id<MTLTexture> shaderImageView(Context* ctx, const ImageUnit& iu, GLenum 
             if (pf != t->mtl.pixelFormat && !(t->mtl.usage & MTLTextureUsagePixelFormatView)) pf = t->mtl.pixelFormat;
             if (ctx->strict()) view = msImageShadow(ctx, t, iu, pf, f);
         } else {
+            // On AGX non-square writable sparse tiles can discard stores
+            // after a remap, even with an alias barrier. Stage only affected
+            // 2D levels and share a single writeback between resident handles.
+            if (t->sparse && t->target == GL_TEXTURE_2D && !(t->mtl.usage & MTLTextureUsageShaderWrite) && iu.access != GL_READ_ONLY) {
+                for (auto& wb : ctx->imageWritebacks) {
+                    if (wb.dst == t->mtl && wb.level == (NSUInteger)iu.level) {
+                        view = wb.tmp.pixelFormat == pf ? wb.tmp : [wb.tmp newTextureViewWithPixelFormat:pf];
+                        break;
+                    }
+                }
+                if (!view) view = imageSliceCopy(ctx, t->mtl, pf, iu.level, 0, !inertImage);
+                ctx->dev->retainUntil(view, serial);
+                t->lastUse = t->lastGpuWrite = serial;
+                return view;
+            }
             MTLTextureType vt = t->msArray ? MTLTextureType2DArray : mtlTextureType(target, t->samples);
             // imageCube / imageCubeArray are declared as texture2d_array in MSL.
             if (vt == MTLTextureTypeCube || vt == MTLTextureTypeCubeArray) vt = MTLTextureType2DArray;
@@ -604,7 +619,7 @@ static void sparseImageDescriptor(Context* ctx, HandleDescriptor& dst, const Ima
     if (!t || !t->sparse || !dst.texture) return;
     dst.samples |= 1ull << 32;
     dst.bias = dst.texture;
-    if (t->sparseRead && iu.access != GL_READ_ONLY) {
+    if ((t->sparseRead || !(t->mtl.usage & MTLTextureUsageShaderWrite)) && iu.access != GL_READ_ONLY) {
         ImageUnit probe = iu;
         probe.access = GL_READ_ONLY;
         id<MTLTexture> read = shaderImageView(ctx, probe, target, false);
@@ -658,23 +673,7 @@ static uint64_t handleTable(Context* ctx, ProgramObj* prog, uint64_t* slots, uin
             GLenum target = t->target;
             if (!h.layered && target != GL_TEXTURE_BUFFER && target != GL_TEXTURE_2D_MULTISAMPLE) target = GL_TEXTURE_2D;
             ImageUnit iu{t, h.level, h.layered, h.layer, entry.access, h.format};
-            id<MTLTexture> v;
-            // On AGX non-square writable sparse tiles can discard stores
-            // after a remap, even with an alias barrier. Stage only affected
-            // 2D levels and share a single writeback between resident handles.
-            if (t->sparseRead && t->sparseUnmapTime && t->target == GL_TEXTURE_2D && entry.access != GL_READ_ONLY) {
-                MTLPixelFormat pf = formatInfo(h.format)->mtl;
-                v = nil;
-                for (auto& wb : ctx->imageWritebacks) {
-                    if (wb.dst == t->sparseRead && wb.level == h.level) {
-                        v = wb.tmp.pixelFormat == pf ? wb.tmp : [wb.tmp newTextureViewWithPixelFormat:pf];
-                        break;
-                    }
-                }
-                if (!v) v = imageSliceCopy(ctx, t->sparseRead, pf, h.level, 0, !inert);
-                ctx->dev->retainUntil(v, serial);
-                t->lastUse = t->lastGpuWrite = serial;
-            } else v = shaderImageView(ctx, iu, target, inert && entry.access != GL_READ_ONLY);
+            id<MTLTexture> v = shaderImageView(ctx, iu, target, inert && entry.access != GL_READ_ONLY);
             if (v) {
                 MTLResourceID rid = v.gpuResourceID;
                 memcpy(&dst.texture, &rid, 8);

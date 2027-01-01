@@ -259,6 +259,13 @@ bool ensureTextureStorage(Context* ctx, Texture* t) {
     if (sparse) {
         usage |= sparseTextureUsage(fmt);
         td.placementSparsePageSize = Device::kSparsePageSize;
+        // With bindless images, two mappings of a non-square tile can
+        // fault the AGX queue after decommit. Keep one sparse mapping and
+        // use imageSliceCopy for writable image bindings in that case.
+        if ((usage & MTLTextureUsageShaderWrite) && t->target == GL_TEXTURE_2D && envFlagCached("METALGLDRV_EXPERIMENTAL_BINDLESS", false)) {
+            auto ts = [ctx->dev->mtl sparseTileSizeWithTextureType:td.textureType pixelFormat:td.pixelFormat sampleCount:1 sparsePageSize:Device::kSparsePageSize];
+            if (ts.width != ts.height) usage &= ~MTLTextureUsageShaderWrite;
+        }
         if (t->samples > 0) {
             td.textureType = MTLTextureType2DArray;
             td.arrayLength = std::max(1, layers) * t->samples;
