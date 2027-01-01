@@ -9,6 +9,7 @@
 #include <memory>
 #include <vector>
 #include "gl/objects.h"
+#include "gl/texture_dependencies.h"
 #include "mtl/device.h"
 
 namespace mgl {
@@ -467,7 +468,7 @@ public:
     bool tessBarrier = false;      // glMemoryBarrier / glTextureBarrier since the last segment
     // What segments' render passes wrote since a pre-pass last waited for them (tessPrepNeedsMain): their attachments
     // (Metal storage) and whether a fragment shader in them may have written memory (images, storage buffers).
-    std::vector<__unsafe_unretained id<MTLTexture>> tessUnwaitedTargets;  // owned by the textures (only compared)
+    TextureDependencies tessUnwaitedTargets;
     bool tessUnwaitedMemory = false;
     void tessMainsWaited() {
         tessUnwaitedTargets.clear();
@@ -478,14 +479,14 @@ public:
     // encoders, transform feedback, shader stores). A segment's pre-pass and render pass wait for that work only when
     // they touch any of it (tessNeedsMtl, draw.mm), so the pre-passes of a light's shadow faces don't wait for the
     // lighting of the light before (Unigine Heaven's castle). Only compared: a reused address costs a wait.
-    std::vector<__unsafe_unretained id<MTLTexture>> mtlUnwaitedWrites, mtlUnwaitedReads;
+    TextureDependencies mtlUnwaitedWrites, mtlUnwaitedReads;
     bool mtlUnwaitedMemory = false;
     void mtlNoteWrite(__unsafe_unretained id<MTLTexture> t) { noteTex(mtlUnwaitedWrites, t); }
     void mtlNoteRead(__unsafe_unretained id<MTLTexture> t) { noteTex(mtlUnwaitedReads, t); }
-    static void noteTex(std::vector<__unsafe_unretained id<MTLTexture>>& v, __unsafe_unretained id<MTLTexture> t) {
-        if (!t) return;
+    static void noteTex(TextureDependencies& v, __unsafe_unretained id<MTLTexture> t) {
+        if (!t || v.all()) return;
         while (t.parentTexture) t = t.parentTexture;
-        if (std::find(v.begin(), v.end(), t) == v.end()) v.push_back(t);
+        v.record((uintptr_t)(__bridge void*)t);
     }
     void mtlWaited() {
         mtlUnwaitedWrites.clear();

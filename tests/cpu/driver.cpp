@@ -1,5 +1,6 @@
 // CPU-only checks for driver internals. Does not link Metal or create a GL context.
 #include "gl/variant_cache.h"
+#include "gl/texture_dependencies.h"
 #include "mtl/serials.h"
 #include "util/gpu_timing.h"
 #include <cstdio>
@@ -71,7 +72,19 @@ static void busyTime() {
     CHECK(timing.busySeconds() == 6);
 }
 
+static void textureHistory() {
+    mgl::TextureDependencies deps;
+    for (int i = 0; i < 10000; ++i) deps.record(1);
+    CHECK(deps.contains(1) && !deps.contains(2));
+    for (int i = 1; i <= 100000; ++i) deps.record(i);
+    CHECK(deps.all() && deps.contains(1) && deps.contains(200000));
+    CHECK(!deps.contains(0));
+    deps.clear();
+    CHECK(!deps.all() && !deps.contains(1));
+}
+
 int main() {
+    textureHistory();
     busyTime();
     completionOrder();
     variants();

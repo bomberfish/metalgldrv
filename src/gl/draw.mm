@@ -2665,7 +2665,7 @@ void mpFinishCounts(MPState& s, const uint64_t generated[4], int outVpp, bool co
 static double tessItemsPerPatch(Context* ctx, ProgramObj* prog);
 
 // Tessellation emulation passes and fused fast-path draws so far (mglTestTessCounters).
-static uint64_t g_tessPasses = 0, g_tessFusedDraws = 0;
+static thread_local uint64_t g_tessPasses = 0, g_tessFusedDraws = 0;
 
 // Test hook: the longest GPU time of a command buffer completed since the last call (seconds).
 extern "C" __attribute__((visibility("default"))) double mglTestMaxGpuSeconds(void) {
@@ -3117,7 +3117,7 @@ static bool tessMetalWanted(Context* ctx, ProgramObj* prog, const glsl::VariantK
     return live::tessMetal.enabled() && ctx->dev->classicQueue();
 }
 
-static uint64_t g_tessMetalDraws = 0;
+static thread_local uint64_t g_tessMetalDraws = 0;
 extern "C" __attribute__((visibility("default"))) uint64_t mglTestTessMetalDraws(void) { return g_tessMetalDraws; }
 // Tests that switch METALGLDRV_* variables between draws call this (envFlagCached).
 extern "C" __attribute__((visibility("default"))) void mglTestEnvChanged(void) { mgl::envChanged(); }
@@ -3153,8 +3153,7 @@ static bool tessPrepNeedsMain(Context* ctx, ProgramObj* prog) {
         if (t && t->viewParent) t = t->viewParent.get();
         if (!t || !t->mtl) continue;  // nothing bound: a dummy
         id<MTLTexture> m = t->mtl;
-        for (id<MTLTexture> w : ctx->tessUnwaitedTargets)
-            if (w == m) return true;
+        if (ctx->tessUnwaitedTargets.contains((uintptr_t)(__bridge void*)m)) return true;
         if (ctx->tessSeg.open) {
             const PassDesc& p = ctx->tessSeg.pass;
             for (const PassAttachment* a : {&p.depth, &p.stencil})
@@ -3182,10 +3181,10 @@ static id<MTLTexture> slotTextureRoot(Context* ctx, ProgramObj* prog, size_t i, 
     return m;
 }
 
-static bool texIn(const std::vector<__unsafe_unretained id<MTLTexture>>& v, __unsafe_unretained id<MTLTexture> t) {
+static bool texIn(const TextureDependencies& v, __unsafe_unretained id<MTLTexture> t) {
     if (!t) return false;
     while (t.parentTexture) t = t.parentTexture;
-    return std::find(v.begin(), v.end(), t) != v.end();
+    return v.contains((uintptr_t)(__bridge void*)t);
 }
 
 // Whether a tessellation segment's pre-pass (prep) or render pass must wait for the Metal 4 work the classic queue
@@ -3227,24 +3226,28 @@ static bool tessNeedsMtl(Context* ctx, ProgramObj* prog, bool prep, const PassDe
 // A draw or dispatch recorded for the Metal 4 queue: what it samples, and whether it may write memory, for
 // tessNeedsMtl. Only once a segment has run (before, the first segment waits for everything).
 static void noteMtlDraw(Context* ctx, ProgramObj* prog) {
-    if (!ctx->tessMtlEvent || !prog) return;
+    if (!ctx->tessMtlEvent || !prog || ctx->mtlUnwaitedMemory) return;
     if (prog->composite || (ctx->xfb && ctx->xfb->active && !ctx->xfb->paused)) {
         ctx->mtlUnwaitedMemory = true;
-        if (prog->composite) return;
+        return;
     }
     const glsl::Reflection& r = prog->refl;
-    if (!r.storageBlocks.empty() || !r.atomicCounterBuffers.empty()) ctx->mtlUnwaitedMemory = true;
+    if (!r.storageBlocks.empty() || !r.atomicCounterBuffers.empty()) {
+        ctx->mtlUnwaitedMemory = true;
+        return;
+    }
     for (size_t i = 0; i < r.slots.size(); i++) {
         const glsl::Slot& sl = r.slots[i];
         if (sl.kind == glsl::SlotKind::Image) {
             ctx->mtlUnwaitedMemory = true;
-        } else if (sl.kind == glsl::SlotKind::Texture) {
+            return;
+        } else if (sl.kind == glsl::SlotKind::Texture && !ctx->mtlUnwaitedReads.all()) {
             ctx->mtlNoteRead(slotTextureRoot(ctx, prog, i, sl));
         }
     }
 }
 
-static uint64_t g_tessPrepWaits = 0;
+static thread_local uint64_t g_tessPrepWaits = 0;
 extern "C" __attribute__((visibility("default"))) uint64_t mglTestTessPrepWaits(void) { return g_tessPrepWaits; }
 
 // False: nothing was encoded and the emulation draws it.
@@ -3354,7 +3357,7 @@ static bool executeTessMetal(Context* ctx, ProgramObj* prog, const DrawParams& d
     return false;
 }
 
-static uint64_t g_segmentDraws = 0;
+static thread_local uint64_t g_segmentDraws = 0;
 extern "C" __attribute__((visibility("default"))) uint64_t mglTestTessSegmentDraws(void) { return g_segmentDraws; }
 
 // The buffer holding `addr` and its offset there, for classic encoders: `buffer` (at `bufferOffset`) when known,

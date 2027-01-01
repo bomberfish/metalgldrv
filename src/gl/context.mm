@@ -339,7 +339,9 @@ id<MTL4CommandBuffer> Context::commandBuffer() {
 id<MTL4RenderCommandEncoder> Context::newRenderEncoder(MTL4RenderPassDescriptor* rp) {
     @autoreleasepool {
         id<MTL4RenderCommandEncoder> e = [commandBuffer() renderCommandEncoderWithDescriptor:rp];
-        // what tessellation segments may have to wait for (tessNeedsMtl)
+        // The first tessellation segment already waits for all previous work.
+        // With arbitrary memory writes, texture identities cannot narrow the wait.
+        if (!tessMtlEvent || mtlUnwaitedMemory || mtlUnwaitedWrites.all()) return e;
         for (NSUInteger i = 0; i < kMaxDrawBuffers; i++) {
             MTLRenderPassColorAttachmentDescriptor* a = rp.colorAttachments[i];
             mtlNoteWrite(a.texture);
@@ -582,7 +584,7 @@ static void fillPassDescriptor(RP* rp, const PassDesc& p, const PendingClear& cl
     rp.defaultRasterSampleCount = p.samples;
 }
 
-static uint64_t g_tessMtlWaits = 0;  // segments whose pre-pass or render pass waited for Metal 4 work
+static thread_local uint64_t g_tessMtlWaits = 0;  // segments whose pre-pass or render pass waited for Metal 4 work
 extern "C" __attribute__((visibility("default"))) uint64_t mglTestTessMtlWaits(void) { return g_tessMtlWaits; }
 
 bool Context::openTessSegment(const PassDesc& p, bool prevWrites, bool prepMtl, bool mainMtl) {
@@ -747,15 +749,11 @@ void Context::tessPrepSplit(bool main, bool mtl) {
 void Context::endTessSegment() {
     if (!tessSeg.open) return;
     tessSeg.open = false;
-    auto unwaited = [&](id<MTLTexture> t) {  // each texture once: the list stays as small as the set of render targets
-        if (!t) return;
-        if (t.parentTexture) t = t.parentTexture;
-        if (std::find(tessUnwaitedTargets.begin(), tessUnwaitedTargets.end(), t) == tessUnwaitedTargets.end())
-            tessUnwaitedTargets.push_back(t);
-    };
-    unwaited(tessSeg.pass.depth.tex);
-    unwaited(tessSeg.pass.stencil.tex);
-    for (const PassAttachment& a : tessSeg.pass.color) unwaited(a.tex);
+    if (!tessUnwaitedMemory && !tessUnwaitedTargets.all()) {
+        noteTex(tessUnwaitedTargets, tessSeg.pass.depth.tex);
+        noteTex(tessUnwaitedTargets, tessSeg.pass.stencil.tex);
+        for (const PassAttachment& a : tessSeg.pass.color) noteTex(tessUnwaitedTargets, a.tex);
+    }
     if (profilePassesEnabled()) {
         char label[96];
         snprintf(label, sizeof label, "tess segment fb %u %dx%d%s", tessSeg.fb ? tessSeg.fb->name : 0, tessSeg.pass.width, tessSeg.pass.height,
