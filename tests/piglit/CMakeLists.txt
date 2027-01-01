@@ -17,5 +17,8 @@ set_target_properties(mglpiglit PROPERTIES BUILD_RPATH "${CMAKE_BINARY_DIR}")
 add_custom_target(check-bindless
   COMMAND ${CMAKE_COMMAND} -E env METALGLDRV_EXPERIMENTAL_BINDLESS=1 MGLTEST_CORE=1
           $<TARGET_FILE:mgltest> bindless
+  # Multisample images require strict mode even on a native MSAA device.
+  COMMAND ${CMAKE_COMMAND} -E env METALGLDRV_EXPERIMENTAL_BINDLESS=1 MGLTEST_CORE=1 METALGLDRV_STRICT=1
+          $<TARGET_FILE:mgltest> bindless_ms_layers bindless_sparse_ms_layers
   COMMAND mglpiglit
   DEPENDS mgltest mglpiglit USES_TERMINAL VERBATIM)

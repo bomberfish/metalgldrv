@@ -437,7 +437,8 @@ private:
     std::string atomicPtr(const Expr* e, std::string& pre);
     bool addressable(const Expr* e);
     bool isBufferRooted(const Expr* e);
-    std::pair<std::string, std::string> texRef(const Expr* e, bool atomicFloat = false);
+    std::pair<std::string, std::string> texRef(const Expr* e, bool atomicFloat = false,
+                                              std::string* handleArgs = nullptr, std::string* pre = nullptr);
     std::string opaqueIndex(const Expr* e, const Expr*& base);
     bool bufAccessOnce(const Expr* l, Acc& a, std::string& pre);
     bool sharedSwizzle(const Expr* l);
@@ -1416,7 +1417,7 @@ std::string Emitter::withOuts(const std::string& callee, const Expr* e, const st
     return "(" + pre + r + " = " + call + ", " + post + ", " + r + ")";
 }
 
-std::pair<std::string, std::string> Emitter::texRef(const Expr* e, bool atomicFloat) {
+std::pair<std::string, std::string> Emitter::texRef(const Expr* e, bool atomicFloat, std::string* handleArgs, std::string* pre) {
     if (P->handleTable >= 0 && e->type.isHandle() && !e->type.isArray()) {
         auto* root = e;
         while (root->kind == EK::Index || root->kind == EK::Field) root = root->args[0];
@@ -1425,10 +1426,15 @@ std::pair<std::string, std::string> Emitter::texRef(const Expr* e, bool atomicFl
             (e->type.base == BT::Sampler ? v->q.layout.samplerBinding : v->q.layout.imageBinding) > 0) {
             std::string h = ex(e);
             std::string table = "A->s" + std::to_string(P->handleTable);
+            if (handleArgs) {
+                h = bind(h, "ulong", *pre);
+                *handleArgs = table + ", " + h;
+            }
             if (atomicFloat) {
                 Type bits = e->type;
                 bits.sampled = BT::UInt;
                 texSlot_ = -1;
+                texSamples_ = "mgl_handle<" + texType(e->type, 0) + ">(" + table + ", " + h + ").samples";
                 return {"mgl_atomic_image<" + texType(bits, 0) + ">(" + table + ", " + h + ")", ""};
             }
             std::string ref = "mgl_handle<" + texType(e->type, e->imageMemory()) + ">(" + table + ", " + h + ")";
@@ -1975,12 +1981,12 @@ std::string Emitter::textureFn(const Expr* e, const std::string& rawName) {
     if (lodClamp) name.resize(name.size() - 8);
     const auto& A = e->args;
     const Type T = A[0]->type.stripArrays();
-    auto [tex, smp] = texRef(A[0]);
+    std::string pre, handle;
+    auto [tex, smp] = texRef(A[0], false, T.ms ? &handle : nullptr, &pre);
     // GL_TEXTURE_LOD_BIAS of the bound sampler: Metal sampler states carry no bias (combining a
     // sampler lodBias with bias() loses LOD precision on Apple GPUs), so lookups add it here.
     const std::string biasPair = texBias_;
     const std::string texBias = texBias_.empty() ? std::string("0.0f") : texBias_ + ".x";
-    std::string pre;
     const bool sh = T.shadow, arr = T.arrayed, rect = T.dim == Dim::Rect;
     const Dim dim = T.dim;
     auto finish = [&](std::string r) {
@@ -1992,26 +1998,50 @@ std::string Emitter::textureFn(const Expr* e, const std::string& rawName) {
     };
     auto lodArg = [&](size_t i) { return "uint(" + ex(A[i]) + ")"; };
 
-    const int msN = T.ms ? msArraySamples() : 0;  // emulated multisample storage: slice = layer * msN + sample
-    if (msN && name == "textureSize") {
-        std::string r = "int2(" + tex + ".get_width(), " + tex + ".get_height())";
-        if (arr) r = "int3(" + tex + ".get_width(), " + tex + ".get_height(), int(" + tex + ".get_array_size()) / " + std::to_string(msN) + ")";
-        return finish(r);
+    if (T.ms) {
+        const int msN = msArraySamples();  // emulated multisample storage: slice = layer * msN + sample
+        const bool dynamicMS = !handle.empty();
+        Type dataType = T;
+        dataType.ms = false;
+        dataType.arrayed = true;
+        const std::string arrayTex = dynamicMS ? "mgl_handle<" + texType(dataType, 0) + ">(" + handle + ").tex" : tex;
+        const std::string count = dynamicMS ? texSamples_ + ".x" : std::to_string(msN) + "u";
+        auto selectMS = [&](const std::string& slices, const std::string& native) {
+            return finish(dynamicMS ? "(" + count + " != 0u ? " + slices + " : " + native + ")" : msN ? slices : native);
+        };
+        if (name == "textureSize") {
+            auto size = [&](const std::string& t, bool emulated) {
+                std::string wh = t + ".get_width(), " + t + ".get_height()";
+                if (!arr) return "int2(" + wh + ")";
+                std::string layers = t + ".get_array_size()";
+                if (emulated) layers += " / max(" + count + ", 1u)";
+                return "int3(" + wh + ", " + layers + ")";
+            };
+            return selectMS(size(arrayTex, true), size(tex, false));
+        }
+        if (name == "textureSamples") return selectMS("int(" + count + ")", "int(" + tex + ".get_num_samples())");
+        if (name != "texelFetch" || A.size() != 3) fail("unsupported multisample lookup " + name);
+        std::string P = ex(A[1]);
+        std::string sample = bind("uint(" + ex(A[2]) + ")", "uint", pre);
+        P = bind(P, arr ? "int3" : "int2", pre);
+        std::string xy = "uint2(" + P + (arr ? ".xy), " : "), ");
+        std::string layer = "uint(" + P + ".z)";
+        std::string slice = arr ? layer + " * " + count + " + " + sample : sample;
+        // Native multisample textures are always fully resident.
+        std::string native = tex + ".read(" + xy + (arr ? layer + ", " : "") + sample + ")";
+        return selectMS(texCall(arrayTex, "read", xy + slice), native);
     }
-    if (msN && name == "textureSamples") return finish(std::to_string(msN));
     if (name == "textureSize") {
         std::string lod = (A.size() > 1) ? bind(lodArg(1), "uint", pre) : "";
         std::string w = tex + ".get_width(" + lod + ")", h = tex + ".get_height(" + lod + ")";
         std::string r;
-        if (T.ms) r = arr ? "int3(" + tex + ".get_width(), " + tex + ".get_height(), " + tex + ".get_array_size())" : "int2(" + tex + ".get_width(), " + tex + ".get_height())";
-        else if (dim == Dim::Buffer) r = "int(" + tex + ".get_width())";
+        if (dim == Dim::Buffer) r = "int(" + tex + ".get_width())";
         else if (dim == Dim::D1) r = arr ? "int2(" + w + ", " + tex + ".get_array_size())" : "int(" + w + ")";
         else if (dim == Dim::D3) r = "int3(" + w + ", " + h + ", " + tex + ".get_depth(" + lod + "))";
         else r = arr ? "int3(" + w + ", " + h + ", " + tex + ".get_array_size())" : "int2(" + w + ", " + h + ")";
         return finish(r);
     }
     if (name == "textureQueryLevels") return finish("int(" + tex + ".get_num_mip_levels())");
-    if (name == "textureSamples") return finish("int(" + tex + ".get_num_samples())");
     if (name == "texelFetch" || name == "texelFetchOffset") {
         std::string P = ex(A[1]);
         bool off = name == "texelFetchOffset";
@@ -2030,18 +2060,6 @@ std::string Emitter::textureFn(const Expr* e, const std::string& rawName) {
             P = "(" + P + " + " + o + ")";
         }
         std::string r;
-        if (T.ms) {
-            std::string s = "uint(" + ex(A[2]) + ")";
-            if (msN) {
-                std::string N = std::to_string(msN) + "u";
-                if (arr) { P = bind(P, "int3", pre); r = texCall(tex, "read", "uint2(" + P + ".xy), uint(" + P + ".z) * " + N + " + " + s); }
-                else r = texCall(tex, "read", "uint2(" + P + "), " + s);
-                return finish(r);
-            }
-            if (arr) { P = bind(P, "int3", pre); r = texCall(tex, "read", "uint2(" + P + ".xy), uint(" + P + ".z), " + s); }
-            else r = texCall(tex, "read", "uint2(" + P + "), " + s);
-            return finish(r);
-        }
         // Out-of-range texel coordinates or levels read as zero (as robust GL implementations
         // do; Metal's read() is undefined there). Casting to uint folds the < 0 test in. GL leaves
         // these reads undefined without robust access, so only robust contexts and
@@ -2329,11 +2347,13 @@ std::string Emitter::imageFn(const Expr* e, const std::string& n) {
     const auto& A = e->args;
     const Type T = A[0]->type.stripArrays();
     bool atomicFloat = T.sampled == BT::Float && n == "imageAtomicExchange";
-    std::string tex = texRef(A[0], atomicFloat).first;
+    std::string pre, handle;
+    std::string tex = texRef(A[0], atomicFloat, &handle, &pre).first;
+    const bool checkPages = !handle.empty() && T.dim != Dim::Buffer && T.dim != Dim::D1;
+    const std::string descriptorSamples = texSamples_;
     // image bound to a sparse texture (VariantKey::sparseImageSlots): uncommitted texels read
     // zero and ignore stores/atomics
     const bool sparseImg = texSlot_ >= 0 && texSlot_ < 64 && ((K.sparseImageSlots >> texSlot_) & 1);
-    std::string pre;
     auto finish = [&](const std::string& r) { return pre.empty() ? r : "(" + pre + r + ")"; };
     const std::string samples = T.ms ? "(" + texSamples_ + ").x" : "";
     if (n == "imageSize") {
@@ -2345,9 +2365,9 @@ std::string Emitter::imageFn(const Expr* e, const std::string& n) {
         else if (T.dim == Dim::D3) r = "int3(" + w + ", " + h + ", " + tex + ".get_depth())";
         else if (T.dim == Dim::Cube) r = T.arrayed ? "int3(" + w + ", " + h + ", int(" + tex + ".get_array_size()) / 6)" : "int2(" + w + ", " + h + ")";
         else r = T.arrayed ? "int3(" + w + ", " + h + ", " + tex + ".get_array_size())" : "int2(" + w + ", " + h + ")";
-        return r;
+        return finish(r);
     }
-    if (n == "imageSamples") return "int(" + samples + ")";
+    if (n == "imageSamples") return finish("int(" + samples + ")");
     std::string P = bind(ex(A[1]), mt(A[1]->type), pre);
     std::string coord, layer;
     bool layered = T.arrayed || T.dim == Dim::Cube;
@@ -2379,20 +2399,30 @@ std::string Emitter::imageFn(const Expr* e, const std::string& n) {
     }
     std::string loc = coord + (layer.empty() ? "" : ", " + layer);
     std::string resident;  // residency test of the texel for sparse images
-    if (sparseImg && n != "imageLoad" && n != "imageStore") {  // stores to uncommitted texels are dropped
+    if (checkPages || (sparseImg && n != "imageLoad" && n != "imageStore")) {
         // the coordinate/layer expressions are evaluated twice: bind them
         coord = bind(coord, T.dim == Dim::D3 ? "uint3" : (T.dim == Dim::Buffer ? "uint" : "uint2"), pre);
         if (!layer.empty()) layer = bind(layer, "uint", pre);
         loc = coord + (layer.empty() ? "" : ", " + layer);
-        resident = tex + ".sparse_read(" + loc + ").resident()";
+        if (checkPages) {
+            // A single shader can index dense and sparse images. Only probe
+            // sparse descriptors, using the view with correct tile residency.
+            std::string pages = "mgl_image_pages<" + texType(T, MemReadOnly) + ">(" + handle + ")";
+            resident = "(" + descriptorSamples + ".y == 0u || " + pages + ".sparse_read(" + loc + ").resident())";
+        } else resident = tex + ".sparse_read(" + loc + ").resident()";
     }
     if (n == "imageLoad") {
-        if (!sparseImg) return finish(texCall(tex, "read", loc));
+        if (!sparseImg && !checkPages) return finish(texCall(tex, "read", loc));
         // uncommitted texels read (0, 0, 0, 1) for formats without alpha, else zero
         const Expr* root = A[0];
         while (root->kind == EK::Index) root = root->args[0];
         const std::string fmt = root->kind == EK::Var ? root->var->q.layout.format : "";
         const char* alpha1 = fmt.compare(0, 4, "rgba") == 0 || fmt.compare(0, 8, "rgb10_a2") == 0 ? "0" : "1";
+        if (checkPages) {
+            std::string zero = vecName(T.sampled, 4) + "(0, 0, 0, " + alpha1 + ")";
+            if (!sparseRes_.empty()) resident = "(" + sparseRes_ + " = " + resident + ")";
+            return finish("(" + resident + " ? " + tex + ".read(" + loc + ") : " + zero + ")");
+        }
         std::string r = tex + ".sparse_read(" + loc + "), " + alpha1;
         if (sparseRes_.empty()) return finish("mgl_sparse_or0(" + r + ")");
         return finish("mgl_sparse_val0(" + r + ", " + sparseRes_ + ")");
@@ -2407,8 +2437,11 @@ std::string Emitter::imageFn(const Expr* e, const std::string& n) {
     std::string fence = texSlot_ < 0 ? "mgl_fence(" + tex + ", 0)" : tex + ".fence()";
     if (imgRoot->kind == EK::Var && imgRoot->var->param) rw = true;
     if (n == "imageStore") {
-        std::string w = tex + ".write(" + ex(A[ai]) + ", " + loc + ")";
+        std::string value = ex(A[ai]);
+        if (checkPages) value = bind(value, mt(A[ai]->type), pre);
+        std::string w = tex + ".write(" + value + ", " + loc + ")";
         if (rw) w = "(" + w + ", " + fence + ")";
+        if (checkPages) w = "(" + resident + " ? " + w + " : (void)0)";
         return finish(fsrStore(w));
     }
     std::string S = scalarName(T.sampled);
@@ -2421,11 +2454,16 @@ std::string Emitter::imageFn(const Expr* e, const std::string& n) {
         std::string t = newTempS(S);
         return finish("(" + t + " = " + v + ", " + fence + ", " + t + ")");
     };
+    // Operand side effects must run even for an uncommitted destination.
+    auto operand = [&](size_t i) {
+        std::string v = ex(A[i]);
+        return resident.empty() ? v : bind(v, mt(A[i]->type), pre);
+    };
     if (atomicFloat)
-        return fenced("as_type<float>(" + tex + ".atomic_exchange(" + loc + ", uint4(as_type<uint>(" + ex(A[ai]) + "))).x)");
+        return fenced("as_type<float>(" + tex + ".atomic_exchange(" + loc + ", uint4(as_type<uint>(" + operand(ai) + "))).x)");
     if (n == "imageAtomicCompSwap") {
-        if (layer.empty()) return fenced("mgl_img_cas(" + tex + ", " + coord + ", " + S + "(" + ex(A[ai]) + "), " + S + "(" + ex(A[ai + 1]) + "))");
-        return fenced("mgl_img_cas_a(" + tex + ", " + coord + ", " + layer + ", " + S + "(" + ex(A[ai]) + "), " + S + "(" + ex(A[ai + 1]) + "))");
+        if (layer.empty()) return fenced("mgl_img_cas(" + tex + ", " + coord + ", " + S + "(" + operand(ai) + "), " + S + "(" + operand(ai + 1) + "))");
+        return fenced("mgl_img_cas_a(" + tex + ", " + coord + ", " + layer + ", " + S + "(" + operand(ai) + "), " + S + "(" + operand(ai + 1) + "))");
     }
     static const std::map<std::string, std::string> ops = {
         {"imageAtomicAdd", "atomic_fetch_add"}, {"imageAtomicMin", "atomic_fetch_min"}, {"imageAtomicMax", "atomic_fetch_max"},
@@ -2433,7 +2471,7 @@ std::string Emitter::imageFn(const Expr* e, const std::string& n) {
         {"imageAtomicExchange", "atomic_exchange"}};
     auto it = ops.find(n);
     if (it == ops.end()) fail("image function '" + n + "' is not supported");
-    return fenced(tex + "." + it->second + "(" + loc + ", " + V + "(" + ex(A[ai]) + ")).x");
+    return fenced(tex + "." + it->second + "(" + loc + ", " + V + "(" + operand(ai) + ")).x");
 }
 
 // ===========================================================================
@@ -2842,6 +2880,10 @@ void Emitter::emitArgs(std::string& o) {
     if (P->handleTable >= 0) {
         decl[P->handleTable] = "device const ulong* s" + std::to_string(P->handleTable) + ";";
         o += R"(
+template<typename T> inline T mgl_image_pages(device const ulong* table, ulong h) {
+    uint index = uint(h) < uint(table[3]) ? uint(h) : 0u;
+    return *(device const T*)(table + 4ul * index + 2);
+}
 template<typename T> inline T mgl_atomic_image(device const ulong* table, ulong h) {
     uint index = uint(h) < uint(table[3]) ? uint(h) : 0u;
     return *(device const T*)(table + 4ul * index + 1);

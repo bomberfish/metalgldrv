@@ -597,6 +597,24 @@ static uint64_t atomicImageAlias(Context* ctx, id<MTLTexture> view) {
     return bits;
 }
 
+// Images have no LOD bias. Use that descriptor word for a read-only
+// residency probe, which can be a different Metal resource on non-square tiles.
+static void sparseImageDescriptor(Context* ctx, HandleDescriptor& dst, const ImageUnit& iu, GLenum target) {
+    Texture* t = iu.tex.get();
+    if (!t || !t->sparse || !dst.texture) return;
+    dst.samples |= 1ull << 32;
+    dst.bias = dst.texture;
+    if (t->sparseRead && iu.access != GL_READ_ONLY) {
+        ImageUnit probe = iu;
+        probe.access = GL_READ_ONLY;
+        id<MTLTexture> read = shaderImageView(ctx, probe, target, false);
+        if (read) {
+            MTLResourceID rid = read.gpuResourceID;
+            memcpy(&dst.bias, &rid, sizeof rid);
+        }
+    }
+}
+
 static uint64_t handleTable(Context* ctx, ProgramObj* prog, uint64_t* slots, uint8_t* defaults, bool inert) {
     // The texture table belongs to the context, independent of which
     // program or handle uniforms a draw selects. Uniform1i fallbacks use
@@ -640,12 +658,29 @@ static uint64_t handleTable(Context* ctx, ProgramObj* prog, uint64_t* slots, uin
             GLenum target = t->target;
             if (!h.layered && target != GL_TEXTURE_BUFFER && target != GL_TEXTURE_2D_MULTISAMPLE) target = GL_TEXTURE_2D;
             ImageUnit iu{t, h.level, h.layered, h.layer, entry.access, h.format};
-            id<MTLTexture> v = shaderImageView(ctx, iu, target, inert && entry.access != GL_READ_ONLY);
+            id<MTLTexture> v;
+            // On AGX non-square writable sparse tiles can discard stores
+            // after a remap, even with an alias barrier. Stage only affected
+            // 2D levels and share a single writeback between resident handles.
+            if (t->sparseRead && t->sparseUnmapTime && t->target == GL_TEXTURE_2D && entry.access != GL_READ_ONLY) {
+                MTLPixelFormat pf = formatInfo(h.format)->mtl;
+                v = nil;
+                for (auto& wb : ctx->imageWritebacks) {
+                    if (wb.dst == t->sparseRead && wb.level == h.level) {
+                        v = wb.tmp.pixelFormat == pf ? wb.tmp : [wb.tmp newTextureViewWithPixelFormat:pf];
+                        break;
+                    }
+                }
+                if (!v) v = imageSliceCopy(ctx, t->sparseRead, pf, h.level, 0, !inert);
+                ctx->dev->retainUntil(v, serial);
+                t->lastUse = t->lastGpuWrite = serial;
+            } else v = shaderImageView(ctx, iu, target, inert && entry.access != GL_READ_ONLY);
             if (v) {
                 MTLResourceID rid = v.gpuResourceID;
                 memcpy(&dst.texture, &rid, 8);
                 if (h.format == GL_R32F) dst.sampler = atomicImageAlias(ctx, v);
                 dst.samples = t->samples;
+                sparseImageDescriptor(ctx, dst, iu, target);
             }
         } else {
             SamplerState state = h.sampler ? h.sampler->state : t->sampler;
@@ -660,6 +695,12 @@ static uint64_t handleTable(Context* ctx, ProgramObj* prog, uint64_t* slots, uin
             if (t->buffer) t->buffer->lastUse = t->lastUse;
             MTLResourceID rid = t->resourceIDFor(v);
             memcpy(&dst.texture, &rid, 8);
+            // Multisample fetches use neither a sampler nor LOD bias. A
+            // nonzero count here selects per-sample array storage in MSL.
+            if (t->samples) {
+                dst.samples = t->msArray ? t->samples : 0;
+                continue;
+            }
             bool integer = t->storageFmt && (t->storageFmt->kind == FmtKind::UInt || t->storageFmt->kind == FmtKind::SInt ||
                                               t->storageFmt->kind == FmtKind::Stencil);
             __unsafe_unretained id<MTLSamplerState> sampler = nil;
@@ -685,9 +726,16 @@ static uint64_t handleTable(Context* ctx, ProgramObj* prog, uint64_t* slots, uin
             if (prog->refl.slots[src].kind == glsl::SlotKind::Texture) {
                 dst.sampler = slots[src + u.handleGroupSize];
                 dst.bias = slots[src + 2 * u.handleGroupSize];
-            } else if (u.handleSlot - u.slot == 2 * u.handleGroupSize) dst.samples = slots[src + u.handleGroupSize];
-            else if (dst.texture) {
+                GLenum target = prog->refl.slots[src].textureTarget;
+                if (target == GL_TEXTURE_2D_MULTISAMPLE || target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY) {
+                    int unit = std::clamp(prog->samplerUnits[src], 0, kMaxTextureUnits - 1);
+                    Texture* t = ctx->textures[unit][texTargetIndex(target)].get();
+                    dst.samples = t && t->msArray ? t->samples : 0;
+                }
+            } else if (dst.texture) {
+                if (u.handleSlot - u.slot == 2 * u.handleGroupSize) dst.samples = slots[src + u.handleGroupSize];
                 const ImageUnit& iu = ctx->imageUnits[std::clamp(prog->samplerUnits[src], 0, kMaxImageUnits - 1)];
+                sparseImageDescriptor(ctx, dst, iu, prog->refl.slots[src].textureTarget);
                 if (iu.format == GL_R32F)
                     dst.sampler = atomicImageAlias(ctx, shaderImageView(ctx, iu, prog->refl.slots[src].textureTarget, inert));
             }
@@ -5076,7 +5124,9 @@ static void dispatch(Context* ctx, GLuint gx, GLuint gy, GLuint gz, Buffer* indi
     // GL requires explicit glMemoryBarrier for incoherent accesses, but keep dispatches ordered
     // against each other (cheap within one encoder).
     // Sparse images may be sampled through another texture aliasing their tiles (Texture::sparseRead).
-    MTL4VisibilityOptions vis = vk.sparseImageSlots ? MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias : MTL4VisibilityOptionDevice;
+    MTL4VisibilityOptions vis = MTL4VisibilityOptionDevice;
+    if (vk.sparseImageSlots || (!ctx->residentHandles.empty() && ctx->dev->sparseTextures.load(std::memory_order_relaxed)))
+        vis |= MTL4VisibilityOptionResourceAlias;
     [e barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch | MTLStageBlit visibilityOptions:vis];
     flushImageWritebacks(ctx);
     if (g_profilePasses) {  // one dispatch per command buffer
