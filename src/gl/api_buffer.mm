@@ -343,7 +343,7 @@ API void APIENTRY glBindBuffersRange(GLenum target, GLuint first, GLsizei count,
 static void bufferData(Context* ctx, Buffer* b, GLsizeiptr size, const void* data, GLenum usage) {
     if (size < 0) return ctx->setError(GL_INVALID_VALUE);
     if (!validUsage(usage)) return ctx->setError(GL_INVALID_ENUM);
-    if (b->immutable) return ctx->setError(GL_INVALID_OPERATION, "buffer storage is immutable");
+    if (b->immutable || b->handleRefs) return ctx->setError(GL_INVALID_OPERATION, "buffer storage is immutable");
     dropMapping(b);
     if (!allocStorage(b, size)) return ctx->setError(GL_OUT_OF_MEMORY);
     if (data) memcpy(b->cpu, data, size);
@@ -359,7 +359,7 @@ static void bufferStorage(Context* ctx, Buffer* b, GLsizeiptr size, const void* 
     if (flags & ~valid) return ctx->setError(GL_INVALID_VALUE);
     if ((flags & GL_MAP_PERSISTENT_BIT) && !(flags & (GL_MAP_READ_BIT | GL_MAP_WRITE_BIT))) return ctx->setError(GL_INVALID_VALUE);
     if ((flags & GL_MAP_COHERENT_BIT) && !(flags & GL_MAP_PERSISTENT_BIT)) return ctx->setError(GL_INVALID_VALUE);
-    if (b->immutable) return ctx->setError(GL_INVALID_OPERATION);
+    if (b->immutable || b->handleRefs) return ctx->setError(GL_INVALID_OPERATION);
     dropMapping(b);
     if (flags & GL_SPARSE_STORAGE_BIT_ARB) {
         // ARB_sparse_buffer: no pages are committed yet, so `data` has nowhere to go.

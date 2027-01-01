@@ -217,6 +217,9 @@ public:
     Ref<Texture> defaultTextures[kNumTexTargets];  // texture object 0 per target
     std::map<GLenum, Ref<Texture>> proxyTextures;    // GL_PROXY_TEXTURE_* level state
     ImageUnit imageUnits[kMaxImageUnits];
+    // Keep resident objects alive across deletion in another context.
+    struct Resident { std::shared_ptr<TextureHandle> handle; GLenum access; };
+    std::unordered_map<GLuint64, Resident> residentHandles;
 
     Ref<ProgramObj> program;
     Ref<ProgramPipelineObj> pipeline;

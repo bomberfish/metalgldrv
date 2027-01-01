@@ -85,6 +85,7 @@ public:
     GLsizeiptr size = 0;
     GLenum usage = GL_STATIC_DRAW;
     GLbitfield storageFlags = 0;  // BUFFER_STORAGE_FLAGS
+    unsigned handleRefs = 0;  // buffer textures with frozen storage
     bool immutable = false;
     // GL_APPLE_flush_buffer_range (glBufferParameteriAPPLE), for glMapBuffer: when off, mapping doesn't wait
     // for the GPU (serializedModify) / only ranges flushed with glFlushMappedBufferRangeAPPLE are written
@@ -147,6 +148,7 @@ struct SamplerState {
 
 class Sampler : public Object {
 public:
+    bool hasHandle = false;
     SamplerState state;
 };
 
@@ -163,6 +165,7 @@ struct TexImageLevel {
 class Texture : public Object {
 public:
     ~Texture() override;
+    bool hasHandle = false;
     GLenum target = 0;
     // Per-level image specification (faces of cube maps share the per-level
     // description; cube faces are slices 0..5 in Metal).
@@ -647,6 +650,16 @@ public:
     uint64_t version = 0;  // bumped by glProgramStringARB (the linked programs are cached by it)
 };
 
+// The low word is a compact descriptor index. The high word prevents a stale
+// handle from becoming valid when a GL name or a descriptor index is reused.
+struct TextureHandle {
+    Ref<Texture> tex;
+    Ref<Sampler> sampler;
+    GLint level = 0, layer = 0;
+    bool layered = false;
+    GLenum format = GL_NONE;  // GL_NONE denotes a sampled texture
+};
+
 // Objects shared between contexts.
 class ShareGroup : public RefCounted {
 public:
@@ -655,6 +668,10 @@ public:
     NameSpace<Texture> textures;
     NameSpace<Renderbuffer> renderbuffers;
     NameSpace<Sampler> samplers;
+    std::unordered_map<GLuint64, std::shared_ptr<TextureHandle>> handles;
+    uint32_t nextHandleSlot = 1;
+    std::vector<uint32_t> freeHandleSlots;
+    std::vector<std::pair<uint32_t, std::weak_ptr<TextureHandle>>> retiringHandleSlots;
     NameSpace<Object> shaderPrograms;  // ShaderObj or ProgramObj share one namespace
     std::unordered_map<SyncObj*, Ref<SyncObj>> syncs;
     // Framebuffers, when the app profile shares them (AppProfile::shareFramebuffers); per context otherwise.

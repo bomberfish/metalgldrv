@@ -82,6 +82,20 @@ API void APIENTRY glCreateTextures(GLenum target, GLsizei n, GLuint* textures) {
     }
 }
 
+// Called under the share-group lock. Other contexts keep their resident
+// references until they explicitly evict them. Do not recycle a live slot.
+static void forgetHandles(Context* ctx, Texture* tex, Sampler* sampler) {
+    auto& handles = ctx->share->handles;
+    for (auto it = handles.begin(); it != handles.end();) {
+        if ((tex && it->second->tex == tex) || (sampler && it->second->sampler == sampler)) {
+            ctx->residentHandles.erase(it->first);
+            if (it->second.use_count() == 1) ctx->share->freeHandleSlots.push_back((uint32_t)it->first);
+            else ctx->share->retiringHandleSlots.emplace_back((uint32_t)it->first, it->second);
+            it = handles.erase(it);
+        } else ++it;
+    }
+}
+
 API void APIENTRY glDeleteTextures(GLsizei n, const GLuint* textures) {
     MGL_CTX();
     if (n < 0) return ctx->setError(GL_INVALID_VALUE);
@@ -89,7 +103,10 @@ API void APIENTRY glDeleteTextures(GLsizei n, const GLuint* textures) {
     @autoreleasepool {  // releasing Metal textures autoreleases (mtl/device.h)
         for (int i = 0; i < n; i++) {
             if (!textures[i]) continue;
-            if (Texture* t = ctx->share->textures.get(textures[i])) ctx->unbindDeletedTexture(t);
+            if (Texture* t = ctx->share->textures.get(textures[i])) {
+                if (t->hasHandle) forgetHandles(ctx, t, nullptr);
+                ctx->unbindDeletedTexture(t);
+            }
             ctx->share->textures.remove(textures[i]);
         }
     }
@@ -256,7 +273,7 @@ static void texImage(Context* ctx, GLenum target, GLint level, GLint internalfor
     if (isCubeFace(target) && w != h) return ctx->setError(GL_INVALID_VALUE);
     Texture* t = texForTarget(ctx, target);
     if (!t) return;
-    if (t->immutable) return ctx->setError(GL_INVALID_OPERATION, "texture is immutable");
+    if (t->immutable || t->hasHandle) return ctx->setError(GL_INVALID_OPERATION, "texture is immutable");
     if (target == GL_TEXTURE_RECTANGLE && level != 0) return ctx->setError(GL_INVALID_VALUE);
     int face = faceIndex(target);
     if (dims == 1) {
@@ -395,7 +412,7 @@ static void compressedTexImage(Context* ctx, GLenum target, GLint level, GLenum 
     if (!sizeOk) return ctx->setError(GL_INVALID_VALUE);
     Texture* t = texForTarget(ctx, target);
     if (!t) return;
-    if (t->immutable) return ctx->setError(GL_INVALID_OPERATION);
+    if (t->immutable || t->hasHandle) return ctx->setError(GL_INVALID_OPERATION);
     int face = faceIndex(target);
     if (dims == 2) d = 1;
     defineLevel(t, face, level, w, h, d, internalformat, f);
@@ -528,7 +545,7 @@ static void texStorage(Context* ctx, Texture* t, GLsizei levels, GLenum internal
     const FormatInfo* f = formatInfo(internalformat);
     if (!f) return ctx->setError(GL_INVALID_ENUM, "texStorage: unsized/unsupported format 0x%x", internalformat);
     const bool proxy = isProxy(tt);
-    if (t->immutable) return ctx->setError(GL_INVALID_OPERATION);
+    if (t->immutable || t->hasHandle) return ctx->setError(GL_INVALID_OPERATION);
     if (!t->name && !proxy) return ctx->setError(GL_INVALID_OPERATION);
     const bool sizeOk = imageSizeOk(tt, 0, w, h, d);
     if (!sizeOk && !proxy) return ctx->setError(GL_INVALID_VALUE);
@@ -641,7 +658,7 @@ static void texStorageMS(Context* ctx, Texture* t, GLsizei samples, GLenum inter
     }
     if (w > 16384 || h > 16384 || d > 2048) return ctx->setError(GL_INVALID_VALUE);
     if (samples > 4) return ctx->setError(GL_INVALID_OPERATION);
-    if (t->immutable) return ctx->setError(GL_INVALID_OPERATION);
+    if (t->immutable || t->hasHandle) return ctx->setError(GL_INVALID_OPERATION);
     if (immutable && t->sparse && !sparseStorageCheck(ctx, t, f, w, h, d)) return;
     // Metal multisample textures need >= 2 samples; GL allows rounding the count up.
     int s = samples <= 2 && [ctx->dev->mtl supportsTextureSampleCount:2] ? 2 : 4;
@@ -766,6 +783,7 @@ constexpr GLenum GL_TEXTURE_COMPARE_SGIX = 0x819A, GL_TEXTURE_COMPARE_OPERATOR_S
                  GL_TEXTURE_GEQUAL_R_SGIX = 0x819D;
 
 static void texParam(Context* ctx, Texture* t, GLenum pname, const double* v, int count, bool isIntVec, bool isIntegerBorder = false, bool dsa = false) {
+    if (t->hasHandle) return ctx->setError(GL_INVALID_OPERATION);
     bool rect = t->target == GL_TEXTURE_RECTANGLE;
     bool ms = t->target == GL_TEXTURE_2D_MULTISAMPLE || t->target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY;
     if (ms) {
@@ -848,7 +866,7 @@ static void texParam(Context* ctx, Texture* t, GLenum pname, const double* v, in
         break;
     case GL_TEXTURE_SPARSE_ARB: case GL_VIRTUAL_PAGE_SIZE_INDEX_ARB:
         if (!ctx->dev->caps.sparse) return ctx->setError(GL_INVALID_ENUM, "glTexParameter(0x%x)", pname);
-        if (t->immutable) return ctx->setError(GL_INVALID_OPERATION, "sparse parameters of immutable storage");
+        if (t->immutable || t->hasHandle) return ctx->setError(GL_INVALID_OPERATION, "sparse parameters of immutable storage");
         if (pname == GL_VIRTUAL_PAGE_SIZE_INDEX_ARB) {
             t->pageSizeIndex = (int)v[0];
         } else {
@@ -1213,7 +1231,7 @@ API void APIENTRY glGenerateTextureMipmap(GLuint texture) {
 
 // --- buffer textures ---
 static void texBuffer(Context* ctx, Texture* t, GLenum internalformat, GLuint buffer, GLintptr offset, GLsizeiptr size, bool range) {
-    if (t->target != GL_TEXTURE_BUFFER) return ctx->setError(GL_INVALID_OPERATION);
+    if (t->target != GL_TEXTURE_BUFFER || t->hasHandle) return ctx->setError(GL_INVALID_OPERATION);
     const FormatInfo* f = formatInfo(internalformat);
     if (!f || f->comp == Comp::Compressed || isDepthOrStencil(f) || f->baseFormat == GL_LUMINANCE || f->srgb ||
         (f->baseFormat == GL_RGB && bufferTexelBytes(f) != 12))
@@ -1694,7 +1712,7 @@ static void copyTexImage(Context* ctx, GLenum target, GLint level, GLenum intern
     if (!f) return ctx->setError(GL_INVALID_VALUE, "copy: unsupported internal format 0x%x", internalformat);
     Texture* t = texForTarget(ctx, target);
     if (!t) return;
-    if (t->immutable) return ctx->setError(GL_INVALID_OPERATION, "texture is immutable");
+    if (t->immutable || t->hasHandle) return ctx->setError(GL_INVALID_OPERATION, "texture is immutable");
     defineLevel(t, faceIndex(target), level, w, dims == 2 ? h : 1, 1, internalformat, f);
     if (w > 0 && h > 0) copyTexSubImage(ctx, t, target, level, 0, 0, 0, x, y, w, dims == 2 ? h : 1);
     autoMipmap(ctx, t, level);
@@ -2179,19 +2197,7 @@ static bool isImageUnitFormat(GLenum f) {
     }
 }
 
-API void APIENTRY glBindImageTexture(GLuint unit, GLuint texture, GLint level, GLboolean layered, GLint layer, GLenum access, GLenum format) {
-    MGL_CTX();
-    if (unit >= kMaxImageUnits || level < 0 || layer < 0) return ctx->setError(GL_INVALID_VALUE);
-    if (access != GL_READ_ONLY && access != GL_WRITE_ONLY && access != GL_READ_WRITE) return ctx->setError(GL_INVALID_ENUM);
-    if (!isImageUnitFormat(format) || !formatInfo(format)) return ctx->setError(GL_INVALID_VALUE);
-    ImageUnit& iu = ctx->imageUnits[unit];
-    if (!texture) {
-        iu = ImageUnit();
-        return;
-    }
-    Texture* t = ctx->share->textures.get(texture);
-    if (!t) return ctx->setError(GL_INVALID_VALUE);
-    iu.tex = t;
+static void prepareImageStorage(Context* ctx, Texture* t, GLenum format) {
     // Usage requirements apply to the storage, i.e. the root of a texture view.
     if (t->viewParent) t = t->viewParent.get();
     // Accessing the texture through a different (size-compatible) format needs a format view.
@@ -2225,6 +2231,22 @@ API void APIENTRY glBindImageTexture(GLuint unit, GLuint texture, GLint level, G
             ctx->dev->releaseAfter(old, ctx->serial());
         }
     }
+}
+
+API void APIENTRY glBindImageTexture(GLuint unit, GLuint texture, GLint level, GLboolean layered, GLint layer, GLenum access, GLenum format) {
+    MGL_CTX();
+    if (unit >= kMaxImageUnits || level < 0 || layer < 0) return ctx->setError(GL_INVALID_VALUE);
+    if (access != GL_READ_ONLY && access != GL_WRITE_ONLY && access != GL_READ_WRITE) return ctx->setError(GL_INVALID_ENUM);
+    if (!isImageUnitFormat(format) || !formatInfo(format)) return ctx->setError(GL_INVALID_VALUE);
+    ImageUnit& iu = ctx->imageUnits[unit];
+    if (!texture) {
+        iu = ImageUnit();
+        return;
+    }
+    Texture* t = ctx->share->textures.get(texture);
+    if (!t) return ctx->setError(GL_INVALID_VALUE);
+    iu.tex = t;
+    prepareImageStorage(ctx, t, format);
     iu.level = level;
     iu.layered = layered;
     iu.layer = layer;
@@ -2266,9 +2288,11 @@ API void APIENTRY glCreateSamplers(GLsizei n, GLuint* samplers) { glGenSamplers(
 API void APIENTRY glDeleteSamplers(GLsizei n, const GLuint* samplers) {
     MGL_CTX();
     if (n < 0) return ctx->setError(GL_INVALID_VALUE);
+    std::lock_guard g(ctx->share->mutex);
     for (int i = 0; i < n; i++) {
         Sampler* s = ctx->share->samplers.get(samplers[i]);
         if (!s) continue;
+        if (s->hasHandle) forgetHandles(ctx, nullptr, s);
         for (auto& u : ctx->samplers)
             if (u.get() == s) u = nullptr;
         ctx->share->samplers.remove(samplers[i]);
@@ -2316,6 +2340,7 @@ static Sampler* samplerObj(Context* ctx, GLuint name) {
 static void samplerParamv(Context* ctx, GLuint sampler, GLenum pname, const double* v, bool intBorder) {
     Sampler* s = samplerObj(ctx, sampler);
     if (!s) return;
+    if (s->hasHandle) return ctx->setError(GL_INVALID_OPERATION);
     if (pname == GL_TEXTURE_BORDER_COLOR) {
         for (int k = 0; k < 4; k++) s->state.borderColor[k] = (float)v[k];
         s->state.borderIsInt = intBorder;
@@ -2438,4 +2463,117 @@ API void APIENTRY glGetTexParameterPointervAPPLE(GLenum target, GLenum pname, vo
     Texture* t = paramTexForTarget(ctx, target);
     if (!t) return;
     *params = t->appleRangePointer;
+}
+
+// ARB_bindless_texture. A handle is a share-group token, never an address
+// supplied by the application. Residency is local to the calling context.
+static GLuint64 getHandle(Context* ctx, GLuint name, GLuint sampler, GLint level, bool layered, GLint layer, GLenum format) {
+    auto& group = *ctx->share;
+    std::lock_guard lock(group.mutex);
+    Texture* t = group.textures.get(name);
+    Sampler* s = sampler ? group.samplers.get(sampler) : nullptr;
+    auto reject = [&](GLenum error) -> GLuint64 { ctx->setError(error); return 0; };
+    if (!name || !t || (sampler && !s)) return reject(GL_INVALID_VALUE);
+    const SamplerState& state = s ? s->state : t->sampler;
+    if (format) {
+        if (!isImageUnitFormat(format) || !formatInfo(format) || level < 0 || level >= Texture::kMaxLevels) return reject(GL_INVALID_VALUE);
+        const auto& image = t->levels[0][level];
+        if (t->target == GL_TEXTURE_BUFFER ? (level || !t->buffer) :
+            t->immutable ? level >= t->immutableLevels : !image.defined() || !image.width || !image.height || !image.depth)
+            return reject(GL_INVALID_VALUE);
+        int layers = t->target == GL_TEXTURE_3D ? image.depth : viewLayersOf(t);
+        if (layered) {
+            if (t->target != GL_TEXTURE_3D && t->target != GL_TEXTURE_1D_ARRAY && t->target != GL_TEXTURE_2D_ARRAY &&
+                t->target != GL_TEXTURE_CUBE_MAP && t->target != GL_TEXTURE_CUBE_MAP_ARRAY && t->target != GL_TEXTURE_2D_MULTISAMPLE_ARRAY)
+                return reject(GL_INVALID_OPERATION);
+            layer = 0;
+        } else if (layer < 0 || layer >= layers) return reject(GL_INVALID_VALUE);
+    } else {
+        const auto& b = state.borderColor;
+        if (b[0] != b[1] || b[0] != b[2] || (b[0] != 0 && b[0] != 1) || (b[3] != 0 && b[3] != 1))
+            return reject(GL_INVALID_OPERATION);
+    }
+    int first, last;
+    if (!textureComplete(t, state, &first, &last)) return reject(GL_INVALID_OPERATION);
+    if (t->hasHandle) {
+        for (const auto& [id, h] : group.handles)
+            if (h->tex == t && h->sampler == s && h->level == level && h->layered == layered && h->layer == layer && h->format == format)
+                return id;
+    }
+    if (format) prepareImageStorage(ctx, t, format);
+    if (!t->hasHandle && t->buffer) ++t->buffer->handleRefs;
+    t->hasHandle = true;
+    if (s) s->hasHandle = true;
+    auto& free = group.freeHandleSlots;
+    if (free.empty()) {
+        std::erase_if(group.retiringHandleSlots, [&](const auto& pair) {
+            if (!pair.second.expired()) return false;
+            free.push_back(pair.first);
+            return true;
+        });
+    }
+    uint32_t slot = free.empty() ? group.nextHandleSlot++ : free.back();
+    if (!free.empty()) free.pop_back();
+    static std::atomic<uint32_t> generation{0};
+    GLuint64 id = (GLuint64(++generation) << 32) | slot;
+    group.handles[id] = std::make_shared<TextureHandle>(TextureHandle{t, s, level, layer, layered, format});
+    return id;
+}
+
+API GLuint64 APIENTRY glGetTextureHandleARB(GLuint texture) {
+    MGL_CTX_RET(0);
+    return getHandle(ctx, texture, 0, 0, false, 0, GL_NONE);
+}
+API GLuint64 APIENTRY glGetTextureSamplerHandleARB(GLuint texture, GLuint sampler) {
+    MGL_CTX_RET(0);
+    if (!sampler) { ctx->setError(GL_INVALID_VALUE); return 0; }
+    return getHandle(ctx, texture, sampler, 0, false, 0, GL_NONE);
+}
+API GLuint64 APIENTRY glGetImageHandleARB(GLuint texture, GLint level, GLboolean layered, GLint layer, GLenum format) {
+    MGL_CTX_RET(0);
+    if (!format) { ctx->setError(GL_INVALID_VALUE); return 0; }
+    return getHandle(ctx, texture, 0, level, layered, layer, format);
+}
+
+enum class Residency { Query, MakeResident, Evict };
+static GLboolean residency(Context* ctx, GLuint64 id, bool image, Residency op, GLenum access = GL_READ_ONLY) {
+    auto& live = ctx->residentHandles;
+    auto current = live.find(id);
+    bool resident = current != live.end();
+    std::lock_guard lock(ctx->share->mutex);
+    auto& handles = ctx->share->handles;
+    auto it = handles.find(id);
+    auto h = resident ? current->second.handle : it != handles.end() ? it->second : nullptr;
+    if (!h || bool(h->format) != image || (op != Residency::Query && resident == (op == Residency::MakeResident))) {
+        ctx->setError(GL_INVALID_OPERATION);
+        return GL_FALSE;
+    }
+    if (op == Residency::MakeResident) live.emplace(id, Context::Resident{h, access});
+    if (op == Residency::Evict) live.erase(current);
+    return resident;
+}
+API void APIENTRY glMakeTextureHandleResidentARB(GLuint64 handle) {
+    MGL_CTX();
+    residency(ctx, handle, false, Residency::MakeResident);
+}
+API void APIENTRY glMakeImageHandleResidentARB(GLuint64 handle, GLenum access) {
+    MGL_CTX();
+    if (access != GL_READ_ONLY && access != GL_WRITE_ONLY && access != GL_READ_WRITE) return ctx->setError(GL_INVALID_ENUM);
+    residency(ctx, handle, true, Residency::MakeResident, access);
+}
+API void APIENTRY glMakeTextureHandleNonResidentARB(GLuint64 handle) {
+    MGL_CTX();
+    residency(ctx, handle, false, Residency::Evict);
+}
+API void APIENTRY glMakeImageHandleNonResidentARB(GLuint64 handle) {
+    MGL_CTX();
+    residency(ctx, handle, true, Residency::Evict);
+}
+API GLboolean APIENTRY glIsTextureHandleResidentARB(GLuint64 handle) {
+    MGL_CTX_RET(GL_FALSE);
+    return residency(ctx, handle, false, Residency::Query);
+}
+API GLboolean APIENTRY glIsImageHandleResidentARB(GLuint64 handle) {
+    MGL_CTX_RET(GL_FALSE);
+    return residency(ctx, handle, true, Residency::Query);
 }

@@ -1060,3 +1060,43 @@ TEST(sgix_depth_texture) {
     glDeleteTextures(1, &tex);
     CHECK_GL();
 }
+
+TEST(bindless_residency) {
+    GLuint t, s;
+    glCreateTextures(GL_TEXTURE_2D, 1, &t);
+    glGenSamplers(1, &s);
+    CHECK_EQ(glGetTextureHandleARB(t), 0u);
+    CHECK_EQ(glGetError(), GL_INVALID_OPERATION);
+    glTextureStorage2D(t, 1, GL_RGBA8, 2, 2);
+    auto a = glGetTextureHandleARB(t);
+    auto b = glGetTextureSamplerHandleARB(t, s);
+    auto c = glGetImageHandleARB(t, 0, GL_FALSE, 0, GL_RGBA8);
+    CHECK(a && b && c && a != b && a != c);
+    CHECK_EQ(glGetTextureHandleARB(t), a);
+    CHECK_EQ(glGetTextureSamplerHandleARB(t, s), b);
+    CHECK(!glIsTextureHandleResidentARB(a));
+    glMakeTextureHandleResidentARB(a);
+    glMakeImageHandleResidentARB(c, GL_READ_WRITE);
+    CHECK(glIsImageHandleResidentARB(c));
+    CHECK(glIsTextureHandleResidentARB(a));
+    CHECK_GL();
+    glMakeTextureHandleResidentARB(a);
+    CHECK_EQ(glGetError(), GL_INVALID_OPERATION);
+    glMakeTextureHandleResidentARB(c);
+    CHECK_EQ(glGetError(), GL_INVALID_OPERATION);
+    glTextureParameteri(t, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    CHECK_EQ(glGetError(), GL_INVALID_OPERATION);
+    glSamplerParameteri(s, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    CHECK_EQ(glGetError(), GL_INVALID_OPERATION);
+    const GLuint white = ~0u;
+    glTextureSubImage2D(t, 0, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &white);
+    glMakeImageHandleNonResidentARB(c);
+    glMakeTextureHandleNonResidentARB(a);
+    CHECK(!glIsImageHandleResidentARB(c));
+    glDeleteSamplers(1, &s);
+    CHECK_GL();
+    glMakeTextureHandleResidentARB(b);
+    CHECK_EQ(glGetError(), GL_INVALID_OPERATION);
+    glDeleteTextures(1, &t);
+    CHECK_GL();
+}

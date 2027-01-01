@@ -21,6 +21,7 @@ static int maxAnisotropyCap() {
 
 
 Texture::~Texture() {
+    if (hasHandle && buffer) --buffer->handleRefs;
     dropViews();
     if (iosurface) CFRelease(iosurface);
     if (mtl) Device::get()->releaseAfter(mtl, std::max(lastUse, lastGpuWrite));
