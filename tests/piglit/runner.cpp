@@ -35,6 +35,8 @@ static void link(GLuint program, bool expect) {
     }
 }
 
+void execute(GLuint program, std::istream& input);
+
 static void fixture() {
     fs::path path(g_currentTest);
     std::ifstream file(path);
@@ -64,9 +66,20 @@ static void fixture() {
             shader.clear();
             stage = 0;
             if (line == "[fragment shader]") stage = GL_FRAGMENT_SHADER;
+            else if (line == "[vertex shader]") stage = GL_VERTEX_SHADER;
+            else if (line == "[compute shader]") stage = GL_COMPUTE_SHADER;
+            else if (line == "[vertex shader passthrough]") {
+                stage = GL_VERTEX_SHADER;
+                shader = "#version 330\nin vec4 piglit_vertex; void main() { gl_Position = piglit_vertex; }\n";
+            }
             else if (line == "[test]") break;
             else if (line != "[require]") throw std::runtime_error("unknown section " + line);
         } else if (stage) shader += line + "\n";
+    }
+    if (path.string().starts_with("execution/")) {
+        link(program, true);
+        execute(program, input);
+        return;
     }
     if (!std::getline(input, line) || (line != "link error" && line != "link success"))
         throw std::runtime_error("missing expected linker result");
@@ -84,11 +97,11 @@ int main(int argc, char** argv) {
     setenv("METALGLDRV_EXPERIMENTAL_BINDLESS", "1", 1);
     setenv("MGLTEST_CORE", "1", 1);
     std::vector<string> names;
-    for (auto dir : {"compiler", "linker"})
+    for (auto dir : {"compiler", "linker", "execution"})
         for (auto& e : fs::recursive_directory_iterator(dir))
             if (e.is_regular_file()) names.push_back(e.path().string());
-    if (names.size() != 70) {
-        fprintf(stderr, "Expected 70 Piglit fixtures, found %zu\n", names.size());
+    if (names.size() != 98) {
+        fprintf(stderr, "Expected 98 Piglit fixtures, found %zu\n", names.size());
         return 2;
     }
     std::sort(names.begin(), names.end());
