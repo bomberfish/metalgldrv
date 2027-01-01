@@ -113,11 +113,13 @@ prefer_opengl=true  # 26.4+: try OpenGL (metalgldrv) before Vulkan for Default G
 By default the driver synchronizes presentation to the display even when Minecraft
 VSync is off. To allow higher frame rates, turn off VSync, raise Minecraft's FPS
 limit and enable **Allow FPS above display refresh rate** under Mods → metalgldrv →
-Configure → General. You can also set `METALGLDRV_SWAP_INTERVAL=0` in the properties
-file. Restart Minecraft to apply the change.
+Configure → General. You can also set `METALGLDRV_MAILBOX=1` in the properties
+file. Remove any `METALGLDRV_SWAP_INTERVAL` override and restart Minecraft.
 
-This can cause tearing or uneven motion and increase power use. To restore the
-default, turn the option off or remove the property and restart.
+The display still refreshes at its normal rate. When several frames finish between
+refreshes, the driver presents the newest one available. Rendering extra frames can
+increase CPU and GPU load and power use. To restore the default, turn the option
+off or remove the property and restart.
 
 ### Minecraft 26.4+ graphics API: `prefer_opengl`
 

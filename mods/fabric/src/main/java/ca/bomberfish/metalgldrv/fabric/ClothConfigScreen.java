@@ -80,14 +80,11 @@ final class ClothConfigScreen {
                               "Strict / Super strict: extra accuracy that costs performance.",
                               "TURBOHAX / SPEEDDEMON: give up accuracy for speed (fast math,",
                               "lower anisotropic filtering; SPEEDDEMON also never waits on queries)."));
-        String swapInterval = cfg.get("METALGLDRV_SWAP_INTERVAL");
-        boolean uncapped = "0".equals(swapInterval);
-        add(general, toggle(entries, "Allow FPS above display refresh rate", uncapped, false,
-                            v -> {
-                                if (v != uncapped) cfg.set("METALGLDRV_SWAP_INTERVAL", v ? "0" : null);
-                            }, true,
-                            "Turn off VSync in Minecraft and raise its FPS limit too.",
-                            "May cause tearing or uneven motion and increase power use."));
+        add(general, toggle(entries, "Allow FPS above display refresh rate", cfg.isOn("METALGLDRV_MAILBOX"), false,
+                            v -> cfg.set("METALGLDRV_MAILBOX", v ? "1" : null), true,
+                            "Turn off Minecraft VSync and raise the FPS limit too.",
+                            "The display takes the latest frame each refresh.",
+                            "Rendering more frames can increase power use."));
         add(general, selector(entries, "Render resolution", SCALES, currentScale(cfg), "100%", true,
                               v -> cfg.set("METALGLDRV_RENDER_SCALE", v.equals("100%") ? null : scaleValue(v)),
                               "Renders at this fraction of the window's width and height",

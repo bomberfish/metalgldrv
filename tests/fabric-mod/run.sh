@@ -201,15 +201,16 @@ run "driver default: IMPLICIT_PATCHES off in config" -- -Dtest.env=METALGLDRV_IM
 expect "env METALGLDRV_IMPLICIT_PATCHES=0$"
 done_case
 
-# 9e. Display sync is opt-out, including when the configured value is zero.
+# 9e. Rendering ahead of the display is opt-in and leaves display sync alone.
 CONFIG_TEXT=""
-run "display sync by default" -- -Dtest.env=METALGLDRV_SWAP_INTERVAL
-expect "env METALGLDRV_SWAP_INTERVAL=null$"
+run "blocking presentation by default" -- -Dtest.env=METALGLDRV_MAILBOX
+expect "env METALGLDRV_MAILBOX=null$"
 done_case
 
-CONFIG_TEXT="METALGLDRV_SWAP_INTERVAL=0"
-run "allow FPS above display refresh rate" -- -Dtest.env=METALGLDRV_SWAP_INTERVAL
-expect "env METALGLDRV_SWAP_INTERVAL=0$"
+CONFIG_TEXT="METALGLDRV_MAILBOX=1"
+run "allow FPS above display refresh rate" -- -Dtest.env=METALGLDRV_MAILBOX,METALGLDRV_SWAP_INTERVAL
+expect "env METALGLDRV_MAILBOX=1$"
+expect "env METALGLDRV_SWAP_INTERVAL=null$"
 done_case
 
 # 10. GLFW already loaded: warned about, still activated.
