@@ -2309,11 +2309,17 @@ LinkResult Linker::run() {
     prog_->separable = in_.separable;
     prog_->strictLevel = in_.strictLevel;
     prog_->robustTexelFetch = in_.robustTexelFetch || in_.strict();
+    uint8_t defaults = 0;
     for (auto& sh : in_.shaders) {
         if (!sh) { error("attempt to link an uncompiled shader"); continue; }
+        defaults |= sh->opaqueDefaults;
         prog_->stages[(int)sh->stage].shaders.push_back(sh);
         prog_->stageMask |= 1u << (int)sh->stage;
     }
+    if ((defaults & Shader::BoundSampler) && (defaults & Shader::BindlessSampler))
+        error("conflicting global bound_sampler and bindless_sampler layouts");
+    if ((defaults & Shader::BoundImage) && (defaults & Shader::BindlessImage))
+        error("conflicting global bound_image and bindless_image layouts");
     if (!prog_->stageMask) error("no shaders attached");
     if ((prog_->stageMask & (1u << (int)Stage::Compute)) && (prog_->stageMask & ~(1u << (int)Stage::Compute)))
         error("a compute shader cannot be linked with other shader stages");

@@ -4,6 +4,7 @@
 #include "glsl/parser.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <unordered_map>
@@ -494,13 +495,15 @@ void Parser::finalize() {
                 if (!v.global || v.builtin != BuiltinVar::None || v.param) continue;
                 if (v.q.storage == Storage::Out && v.type.stripArrays().is64())
                     fail("fragment shader output '" + v.name + "' cannot be a 64-bit type", v.line);
+                if (v.q.storage == Storage::Out && v.type.containsOpaque())
+                    fail("fragment shader output '" + v.name + "' cannot contain opaque types", v.line);
                 if (v.q.storage != Storage::In) continue;
                 if (v.block) {
                     for (auto& m : v.block->members)
-                        if (m.type.stripArrays().base == BT::Double && m.q.interp != Interp::Flat && v.q.interp != Interp::Flat)
-                            fail("double-precision fragment shader input '" + m.name + "' must be flat", v.line);
-                } else if (v.type.stripArrays().base == BT::Double && v.q.interp != Interp::Flat) {
-                    fail("double-precision fragment shader input '" + v.name + "' must be flat", v.line);
+                        if ((m.type.base == BT::Double || m.type.containsOpaque()) && m.q.interp != Interp::Flat && v.q.interp != Interp::Flat)
+                            fail("fragment shader input '" + m.name + "' must be flat", v.line);
+                } else if ((v.type.base == BT::Double || v.type.containsOpaque()) && v.q.interp != Interp::Flat) {
+                    fail("fragment shader input '" + v.name + "' must be flat", v.line);
                 }
             }
         if (st == Stage::TessControl && sh_.outLayout.vertices != -1 && (sh_.outLayout.vertices <= 0 || sh_.outLayout.vertices > 32))
@@ -860,8 +863,14 @@ void Parser::applyStageLayout(const Qualifiers& q) {
         sh_.inLayout.interlockLayout = L.interlockLayout;
     }
     if (q.storage == Storage::Uniform) {
-        if (L.samplerBinding) defaultUbo_.layout.samplerBinding = L.samplerBinding;
-        if (L.imageBinding) defaultUbo_.layout.imageBinding = L.imageBinding;
+        if (L.samplerBinding) {
+            sh_.opaqueDefaults |= L.samplerBinding > 0 ? Shader::BindlessSampler : Shader::BoundSampler;
+            defaultUbo_.layout.samplerBinding = L.samplerBinding;
+        }
+        if (L.imageBinding) {
+            sh_.opaqueDefaults |= L.imageBinding > 0 ? Shader::BindlessImage : Shader::BoundImage;
+            defaultUbo_.layout.imageBinding = L.imageBinding;
+        }
         if (L.packing != Packing::None) defaultUbo_.layout.packing = L.packing;
         if (L.matrix) defaultUbo_.layout.matrix = L.matrix;
         return;
@@ -1000,8 +1009,14 @@ StructDef* Parser::parseStruct() {
     while (!accept("}")) {
         Qualifiers mq;
         parseQualifiers(mq);
-        if (nonPrecisionQuals_ && !preamble_) fail("structure members may only have precision qualifiers");
+        int qualifiers = nonPrecisionQuals_;
         Type mt = parseTypeSpecifier();
+        if (!preamble_) {
+            bool image = mt.base == BT::Image && extEnabled("GL_ARB_bindless_texture");
+            if (qualifiers && (!image || qualifiers != std::popcount(mq.memory)))
+                fail("structure members may only have precision qualifiers or bindless image memory qualifiers");
+            if (image) checkImageDecl(peek().text, mt, mq);
+        }
         do {
             Member m;
             m.line = line();

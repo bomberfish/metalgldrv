@@ -288,6 +288,9 @@ struct Shader {
     // xfb_buffer; block members their resolved xfb_offset (-1 = not captured).
     bool xfbMode = false;                // any xfb_* qualifier used
     int xfbStride[4] = {-1, -1, -1, -1}; // explicit xfb_stride per buffer
+    // Track every explicit global default, even if a later declaration overrides it.
+    enum : uint8_t { BoundSampler = 1, BindlessSampler = 2, BoundImage = 4, BindlessImage = 8 };
+    uint8_t opaqueDefaults = 0;
     bool hasMain = false;
     // redeclared gl_PerVertex members ("type name" each) for the in / out interface; empty = not redeclared
     std::vector<std::string> perVertexIn, perVertexOut;
