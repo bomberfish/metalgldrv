@@ -108,6 +108,17 @@ prefer_opengl=true  # 26.4+: try OpenGL (metalgldrv) before Vulkan for Default G
 * **`library=`** loads a local driver build, e.g. `build/libmetalgldrv.dylib`, which
   is handy while working on the driver.
 
+### Frame rates above the display refresh rate
+
+By default the driver synchronizes presentation to the display even when Minecraft
+VSync is off. To allow higher frame rates, turn off VSync, raise Minecraft's FPS
+limit and enable **Allow FPS above display refresh rate** under Mods → metalgldrv →
+Configure → General. You can also set `METALGLDRV_SWAP_INTERVAL=0` in the properties
+file. Restart Minecraft to apply the change.
+
+This can cause tearing or uneven motion and increase power use. To restore the
+default, turn the option off or remove the property and restart.
+
 ### Minecraft 26.4+ graphics API: `prefer_opengl`
 
 From Minecraft 26.4 on, Mojang's RenderPearl renderer bundles MoltenVK on macOS and makes

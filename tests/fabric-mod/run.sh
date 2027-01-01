@@ -201,7 +201,19 @@ run "driver default: IMPLICIT_PATCHES off in config" -- -Dtest.env=METALGLDRV_IM
 expect "env METALGLDRV_IMPLICIT_PATCHES=0$"
 done_case
 
+# 9e. Display sync is opt-out, including when the configured value is zero.
+CONFIG_TEXT=""
+run "display sync by default" -- -Dtest.env=METALGLDRV_SWAP_INTERVAL
+expect "env METALGLDRV_SWAP_INTERVAL=null$"
+done_case
+
+CONFIG_TEXT="METALGLDRV_SWAP_INTERVAL=0"
+run "allow FPS above display refresh rate" -- -Dtest.env=METALGLDRV_SWAP_INTERVAL
+expect "env METALGLDRV_SWAP_INTERVAL=0$"
+done_case
+
 # 10. GLFW already loaded: warned about, still activated.
+CONFIG_TEXT=""
 CONFIG_TEXT=""
 run "GLFW class already loaded" -- -Dtest.preloadGlfw=true --add-opens java.base/java.lang=ALL-UNNAMED
 expect "org.lwjgl.glfw.GLFW \(.*\) is already loaded"
