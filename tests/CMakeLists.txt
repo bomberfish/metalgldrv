@@ -15,6 +15,9 @@ else()
 endif()
 target_include_directories(mgltest PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_BINARY_DIR}/gen ${CMAKE_SOURCE_DIR}/tests/host)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+  add_executable(mglcpu cpu/driver.cpp)
+  target_include_directories(mglcpu PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
   # Sodium + Iris terrain with a tessellation shader pack (not part of mgltest): build/tests/tessbench --help
   add_executable(tessbench bench/tess_bench.cpp)
   target_link_libraries(tessbench PRIVATE metalgldrv)

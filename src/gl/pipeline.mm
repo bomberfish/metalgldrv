@@ -60,43 +60,7 @@ glsl::LinkResult PipelineCache::linkProgram(const glsl::LinkInput& input) {
 }
 
 ProgramVariant* PipelineCache::variant(ProgramObj* prog, const glsl::VariantKey& key) {
-    uint64_t h = hashBytes(&key.kind, sizeof key.kind);
-    h = hashBytes(&key.primitive, sizeof key.primitive, h);
-    h = hashBytes(&key.flatshadeLastVertex, 1, h);
-    h = hashBytes(&key.rasterDiscard, 1, h);
-    h = hashBytes(&key.attribSignFlip, sizeof key.attribSignFlip, h);
-    h = hashBytes(&key.manualFetch, 1, h);
-    h = hashBytes(&key.xfbInVertex, 1, h);
-    h = hashBytes(&key.sampleShading, 1, h);
-    h = hashBytes(&key.sampleMask, 1, h);
-    if (key.sparseImageSlots) h = hashBytes(&key.sparseImageSlots, sizeof key.sparseImageSlots, h);
-    if (key.msArraySlots) {
-        h = hashBytes(&key.msArraySlots, sizeof key.msArraySlots, h);
-        h = hashBytes(&key.msArray4, sizeof key.msArray4, h);
-    }
-    h = hashBytes(&key.advancedBlend, 1, h);
-    if (key.source1FromLocation1) h = hashBytes("s1", 2, h);
-    if (key.fsr) h = hashBytes(&key.fsr, 1, h);
-    if (key.softwareReduction) h = hashBytes("reduction", 9, h);
-    if (key.depthBounds) h = hashBytes(&key.depthBounds, 1, h ^ 0xdbc);
-    if (key.pdc) h = hashBytes(&key.pdc, 1, h);
-    if (key.tessComputePass) h = hashBytes("tcp", 3, h);
-    if (key.tessFused) h = hashBytes(&key.tessFused, 1, h ^ 0x7f);
-    if (key.tessMetal) h = hashBytes("mt", 2, h ^ 0x3b);
-    if (key.patchVertices) h = hashBytes(&key.patchVertices, 1, h ^ 0x5d);
-    if ((key.kind != glsl::PipelineKind::Classic && key.kind != glsl::PipelineKind::Compute) || key.manualFetch || key.xfbInVertex) {
-        // Field by field (VertexFetch has padding bytes with indeterminate contents), enabled attributes only, a word
-        // at a time: every tessellated draw looks its variant up.
-        for (size_t i = 0; i < std::size(key.attribs); i++) {
-            const glsl::VertexFetch& f = key.attribs[i];
-            if (!f.enabled) continue;
-            uint64_t w[3] = {i, (uint64_t)f.normalized << 1 | (uint64_t)f.integer << 2 | (uint64_t)f.isDouble << 3 | (uint64_t)f.size << 8 |
-                                    (uint64_t)f.binding << 16 | (uint64_t)f.glType << 32,
-                             f.relativeOffset};
-            for (uint64_t x : w) h = (h ^ x) * 0x100000001b3ull ^ (h >> 29);
-        }
-    }
-    auto it = prog->variants.find(h);
+    auto it = prog->variants.find(key);
     if (it != prog->variants.end()) return it->second.get();
     auto v = std::make_shared<ProgramVariant>();
     auto t0 = std::chrono::steady_clock::now();
@@ -118,7 +82,7 @@ ProgramVariant* PipelineCache::variant(ProgramObj* prog, const glsl::VariantKey&
                 v->entries = library.entries;
                 v->lib = library.lib;
                 v->ok = true;
-                prog->variants[h] = v;
+                prog->variants.emplace(key, v);
                 return v.get();
             }
             break;
@@ -206,7 +170,7 @@ ProgramVariant* PipelineCache::variant(ProgramObj* prog, const glsl::VariantKey&
         hitchCompile("Metal library compile", total - genMs);
     }
     ProgramVariant* r = v.get();
-    prog->variants[h] = std::move(v);
+    prog->variants.emplace(key, std::move(v));
     return r;
 }
 

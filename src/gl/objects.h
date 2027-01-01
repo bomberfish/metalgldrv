@@ -12,7 +12,7 @@
 #include <unordered_set>
 #include <vector>
 #include "glapi.h"
-#include "glsl/glsl.h"
+#include "gl/variant_cache.h"
 #include "gl/arb_program.h"
 #include "gl/gltypes.h"
 #include "mtl/device.h"
@@ -516,7 +516,7 @@ public:
     std::vector<int> storageBindings;
 
     // compiled pipeline variants
-    std::unordered_map<uint64_t, std::shared_ptr<ProgramVariant>> variants;
+    VariantCache<std::shared_ptr<ProgramVariant>> variants;
 
     // Program pipeline composite (separable programs per stage feeding a multi-pass pipeline):
     // a draw-only program whose variants are generated from the stage programs, each stage

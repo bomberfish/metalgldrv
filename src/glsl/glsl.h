@@ -389,10 +389,9 @@ enum class PipelineKind : uint8_t {
     Mesh,           // EXT_mesh_shader: optional task (object) + mesh, + fragment
 };
 
-struct VariantKey {
-    bool operator==(const VariantKey&) const = default;
+struct VariantOptions {
+    bool operator==(const VariantOptions&) const = default;
     PipelineKind kind = PipelineKind::Classic;
-    VertexFetch attribs[32];   // indexed by location; only used for manual fetch
     uint8_t primitive = 0;     // input GL primitive mode for GS/tess paths
     bool flatshadeLastVertex = true;
     bool rasterDiscard = false;
@@ -453,6 +452,24 @@ struct VariantKey {
     // without a TCS) get that many elements instead of gl_MaxPatchVertices, the TES's the TCS output vertex count;
     // indices into them are clamped.
     uint8_t patchVertices = 0;
+
+    bool usesVertexFetch() const {
+        return manualFetch || xfbInVertex || (kind != PipelineKind::Classic && kind != PipelineKind::Compute);
+    }
+};
+
+struct VariantKey : VariantOptions {
+    VertexFetch attribs[32];  // indexed by location
+    bool operator==(const VariantKey& other) const {
+        if (!VariantOptions::operator==(other)) return false;
+        // Ordinary draws use a Metal vertex descriptor. Avoid walking the
+        // whole VAO on every shader cache hit.
+        if (usesVertexFetch()) {
+            for (int i = 0; i < 32; ++i)
+                if (attribs[i] != other.attribs[i]) return false;
+        }
+        return true;
+    }
 };
 
 struct EntryPoint {
