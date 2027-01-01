@@ -457,9 +457,13 @@ TEST(program_queries_follow_relinks) {
     glGenBuffers(1, &ub);
     glBindBufferBase(GL_UNIFORM_BUFFER, 0, ub);
     glBufferData(GL_UNIFORM_BUFFER, 16, nullptr, GL_STATIC_DRAW);
+    GLuint vao;
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
     glClear(GL_COLOR_BUFFER_BIT);
     glDrawArrays(GL_TRIANGLES, 0, 3);
     CHECK_PIXEL(10, 10, 0, 255, 0, 255);
+    glDeleteVertexArrays(1, &vao);
     glDeleteBuffers(1, &ub);
     for (GLuint s : {vs, a, b}) glDeleteShader(s);
     glUseProgram(0);
