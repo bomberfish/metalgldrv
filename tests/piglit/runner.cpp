@@ -96,6 +96,11 @@ static void run() {
 int main(int argc, char** argv) {
     setenv("METALGLDRV_EXPERIMENTAL_BINDLESS", "1", 1);
     setenv("MGLTEST_CORE", "1", 1);
+    fs::current_path(PIGLIT_ROOT);
+    if (testRegistry().size() != 9) {
+        fprintf(stderr, "Missing Piglit API tests\n");
+        return 2;
+    }
     std::vector<string> names;
     for (auto dir : {"compiler", "linker", "execution"})
         for (auto& e : fs::recursive_directory_iterator(dir))
@@ -106,5 +111,14 @@ int main(int argc, char** argv) {
     }
     std::sort(names.begin(), names.end());
     for (auto& name : names) testRegistry().push_back({name.c_str(), run, 250, 250});
+    if (argc > 1) {
+        bool match = false;
+        for (auto& test : testRegistry())
+            for (int i = 1; i < argc; i++) match |= strstr(test.name, argv[i]) != nullptr;
+        if (!match) {
+            fprintf(stderr, "No Piglit tests matched\n");
+            return 2;
+        }
+    }
     return mglRunTests(argc, argv);
 }
