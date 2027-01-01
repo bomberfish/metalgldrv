@@ -586,16 +586,22 @@ struct HandleDescriptor {
 };
 static_assert(sizeof(HandleDescriptor) == 32);
 
-static uint64_t handleTable(Context* ctx, ProgramObj* prog, uint64_t* slots, bool inert) {
+static uint64_t handleTable(Context* ctx, ProgramObj* prog, uint64_t* slots, uint8_t* defaults, bool inert) {
     // The texture table belongs to the context, independent of which
     // program or handle uniforms a draw selects. Uniform1i fallbacks use
     // per-draw descriptors appended after the resident table.
+    // Patch only this draw's upload. Unit fallbacks refer to transient table
+    // entries, so their indices cannot be stored in the program's uniformData.
+    auto setHandle = [&](const glsl::Uniform& u, int j, uint64_t value) {
+        slots[u.handleSlot + j] = value;
+        if (u.offset >= 0) memcpy(defaults + u.offset + sizeof(value) * j, &value, sizeof value);
+    };
     size_t fallback = 0;
     for (const auto& u : prog->refl.uniforms) {
         if (u.handleSlot < 0) continue;
         for (int j = 0; j < u.arraySize; j++) {
             int i = u.handleSlot + j;
-            if (prog->samplerUnits[i] < 0) slots[i] = prog->uniformHandles[i];
+            if (prog->samplerUnits[i] < 0) setHandle(u, j, prog->uniformHandles[i]);
             else ++fallback;
         }
     }
@@ -662,7 +668,7 @@ static uint64_t handleTable(Context* ctx, ProgramObj* prog, uint64_t* slots, boo
             if (prog->samplerUnits[i] < 0) continue;
             int src = u.slot + j;
             auto& dst = table[n];
-            slots[i] = n++;
+            setHandle(u, j, n++);
             dst.texture = slots[src];
             if (prog->refl.slots[src].kind == glsl::SlotKind::Texture) {
                 dst.sampler = slots[src + u.handleGroupSize];
@@ -685,6 +691,7 @@ static uint64_t buildArguments(Context* ctx, ProgramObj* prog, bool forCompute, 
     uint64_t* slot = (uint64_t*)args.cpu;
     uint64_t serial = ctx->serial();
     uint64_t uniformsAddr = 0;
+    uint8_t* defaults = nullptr;
     for (size_t i = 0; i < nslots; i++) {
         const glsl::Slot& s = r.slots[i];
         uint64_t v = 0;
@@ -702,6 +709,7 @@ static uint64_t buildArguments(Context* ctx, ProgramObj* prog, bool forCompute, 
                 UploadAlloc u = ctx->upload(sz, 16);
                 memcpy(u.cpu, prog->uniformData.data(), prog->uniformData.size());
                 uniformsAddr = u.gpu;
+                defaults = (uint8_t*)u.cpu;
             }
             v = uniformsAddr;
             break;
@@ -912,7 +920,7 @@ static uint64_t buildArguments(Context* ctx, ProgramObj* prog, bool forCompute, 
             break;
         }
         case glsl::SlotKind::Handle: break;  // filled by the table after all ordinary bindings
-        case glsl::SlotKind::HandleTable: v = handleTable(ctx, prog, slot, inert); break;
+        case glsl::SlotKind::HandleTable: v = handleTable(ctx, prog, slot, defaults, inert); break;
         case glsl::SlotKind::SystemValues:
         case glsl::SlotKind::XfbBuffer:
             break;

@@ -1697,6 +1697,12 @@ void Parser::parseDeclarators(Qualifiers q, const Type& baseT, std::string name,
             (vq.layout.imageBinding && (t.base != BT::Image || q.storage != Storage::Uniform)))
             fail("bindless layout requires a matching sampler or image uniform");
         if (q.storage == Storage::Uniform && extEnabled("GL_ARB_bindless_texture")) {
+            // Struct fields are handle values. Honor explicit global bound defaults
+            // independently for each kind, including arrays of nested structs.
+            if (t.base == BT::Struct && t.containsOpaque()) {
+                vq.layout.samplerBinding = defaultUbo_.layout.samplerBinding < 0 ? -1 : 1;
+                vq.layout.imageBinding = defaultUbo_.layout.imageBinding < 0 ? -1 : 1;
+            }
             if (t.base == BT::Sampler && !vq.layout.samplerBinding) vq.layout.samplerBinding = defaultUbo_.layout.samplerBinding;
             if (t.base == BT::Image && !vq.layout.imageBinding) vq.layout.imageBinding = defaultUbo_.layout.imageBinding;
         }

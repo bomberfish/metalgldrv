@@ -1422,7 +1422,7 @@ std::pair<std::string, std::string> Emitter::texRef(const Expr* e) {
         while (root->kind == EK::Index || root->kind == EK::Field) root = root->args[0];
         const Variable* v = root->kind == EK::Var ? root->var : nullptr;
         if (!v || v->block || (v->param && v->type.base == BT::Struct) || (!v->param && v->q.storage != Storage::Uniform) ||
-            v->q.layout.samplerBinding > 0 || v->q.layout.imageBinding > 0) {
+            (e->type.base == BT::Sampler ? v->q.layout.samplerBinding : v->q.layout.imageBinding) > 0) {
             std::string h = ex(e);
             std::string table = "A->s" + std::to_string(P->handleTable);
             std::string ref = "mgl_handle<" + texType(e->type, e->imageMemory()) + ">(" + table + ", " + h + ")";

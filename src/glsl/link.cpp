@@ -235,6 +235,7 @@ private:
     std::shared_ptr<LinkedProgram> prog_;
     LinkResult res_;
     bool ok_ = true;
+    std::map<std::string, uint32_t> opaqueOffsets_;  // handle fields in the std430 default block
     std::map<std::string, int> explicitLoc_;  // uniform leaf path -> location derived from layout(location)
 
     void error(const std::string& m) {
@@ -617,7 +618,12 @@ void Linker::addUniformEntries(const std::string& name, const Type& t, TL L, uin
                               blockIndex, stageMask, ssbo, topArraySize, topArrayStride, location, usedLocs, nullptr);
         return;
     }
-    if (blockIndex < 0 && t.isOpaque()) return;  // default block opaque uniforms have their own slots
+    if (blockIndex < 0 && t.isOpaque()) {
+        // Opaque leaves have separate GL locations and argument slots. Their
+        // handles also need the original struct layout for dynamic indexing.
+        opaqueOffsets_[name] = off;
+        return;
+    }
     Type et = t.elem();
     bool elemIsAggregate = !t.dims.empty() && (et.base == BT::Struct || !et.dims.empty());
     if (!t.dims.empty() && elemIsAggregate) {
@@ -1122,6 +1128,8 @@ void Linker::assignUniforms() {
             for (int gi = 0; gi < groups; gi++) {
                 us[gi].handleSlot = slot + gi * inner;
                 us[gi].handleGroupSize = n;
+                if (auto it = opaqueOffsets_.find(lf.path); it != opaqueOffsets_.end())
+                    us[gi].offset = it->second + gi * inner * sizeof(uint64_t);
             }
             pushSlots(SlotKind::Handle);
         }
