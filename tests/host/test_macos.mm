@@ -301,6 +301,87 @@ static uint8_t* surfaceTexel(IOSurfaceRef s, int x, int y) {
     return (uint8_t*)IOSurfaceGetBaseAddress(s) + y * IOSurfaceGetBytesPerRow(s) + x * IOSurfaceGetBytesPerElement(s);
 }
 
+// Resident handles must keep sharing the original storage across CPU updates.
+TEST(bindless_iosurface) {
+    EGLRestore restore;
+    CGLPixelFormatObj pix = choose({kCGLPFAAccelerated, kCGLPFAOpenGLProfile, kCGLOGLPVersion_GL4_Core});
+    CHECK(pix);
+    if (!pix) return;
+    CGLContextObj ctx = nullptr;
+    CHECK_EQ(CGLCreateContext(pix, nullptr, &ctx), kCGLNoError);
+    CGLReleasePixelFormat(pix);
+    if (!ctx) return;
+    CHECK_EQ(CGLSetCurrentContext(ctx), kCGLNoError);
+    GLint n = 0;
+    glGetIntegerv(GL_NUM_EXTENSIONS, &n);
+    bool enabled = false;
+    for (int i = 0; i < n; ++i)
+        if (!strcmp((const char*)glGetStringi(GL_EXTENSIONS, i), "GL_ARB_bindless_texture")) enabled = true;
+    if (!enabled) {
+        printf("  (missing GL_ARB_bindless_texture, skipped)\n");
+        CGLSetCurrentContext(nullptr);
+        CGLReleaseContext(ctx);
+        return;
+    }
+    IOSurfaceRef src = newSurface(16, 8, 1, 'L008'), dst = newSurface(16, 8, 1, 'L008');
+    CHECK(src && dst);
+    GLuint tex[2];
+    glGenTextures(2, tex);
+    for (int i = 0; i < 2; ++i) {
+        glBindTexture(GL_TEXTURE_RECTANGLE, tex[i]);
+        CHECK_EQ(CGLTexImageIOSurface2D(ctx, GL_TEXTURE_RECTANGLE, GL_R8, 16, 8, GL_RED, GL_UNSIGNED_BYTE, i ? dst : src, 0),
+                 kCGLNoError);
+    }
+    glBindTexture(GL_TEXTURE_RECTANGLE, 0);
+    auto sampler = glGetTextureHandleARB(tex[0]);
+    auto image = glGetImageHandleARB(tex[1], 0, GL_FALSE, 0, GL_R8);
+    glMakeTextureHandleResidentARB(sampler);
+    glMakeImageHandleResidentARB(image, GL_WRITE_ONLY);
+    CHECK_GL();
+    const char* code = R"(#version 450
+        #extension GL_ARB_bindless_texture : require
+        layout(local_size_x=8, local_size_y=4) in;
+        layout(bindless_sampler) uniform sampler2DRect inputTex;
+        layout(bindless_image, r8) writeonly uniform image2DRect outputTex;
+        void main() {
+            ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+            imageStore(outputTex, p, vec4(1.0) - texelFetch(inputTex, p));
+        })";
+    GLuint p = glCreateShaderProgramv(GL_COMPUTE_SHADER, 1, &code);
+    GLint ok = 0;
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    CHECK(ok);
+    if (ok && src && dst) {
+        glUseProgram(p);
+        glUniformHandleui64ARB(glGetUniformLocation(p, "inputTex"), sampler);
+        glUniformHandleui64ARB(glGetUniformLocation(p, "outputTex"), image);
+        for (int start : {0, 128}) {
+            IOSurfaceLock(src, 0, nullptr);
+            for (int y = 0; y < 8; ++y) for (int x = 0; x < 16; ++x)
+                *surfaceTexel(src, x, y) = start + 16*y + x;
+            IOSurfaceUnlock(src, 0, nullptr);
+            glDispatchCompute(2, 2, 1);
+            glFinish();
+            IOSurfaceLock(dst, kIOSurfaceLockReadOnly, nullptr);
+            int errors = 0;
+            for (int y = 0; y < 8; ++y) for (int x = 0; x < 16; ++x)
+                errors += *surfaceTexel(dst, x, y) != 255 - start - 16*y - x;
+            IOSurfaceUnlock(dst, kIOSurfaceLockReadOnly, nullptr);
+            CHECK_EQ(errors, 0);
+        }
+    }
+    glUseProgram(0);
+    glDeleteProgram(p);
+    glMakeTextureHandleNonResidentARB(sampler);
+    glMakeImageHandleNonResidentARB(image);
+    glDeleteTextures(2, tex);
+    CHECK_GL();
+    if (src) CFRelease(src);
+    if (dst) CFRelease(dst);
+    CGLSetCurrentContext(nullptr);
+    CGLReleaseContext(ctx);
+}
+
 // Shares a texture's storage with an IOSurface both ways (Chromium, mpv, Syphon, OBS-style capture).
 TEST(cgl_iosurface) {
     EGLRestore restore;
