@@ -1,6 +1,9 @@
 #pragma once
 #include <algorithm>
 #include <utility>
+#include <string>
+#include <map>
+#include <cstdint>
 #include <vector>
 
 namespace mgl {
@@ -24,6 +27,34 @@ struct GpuTiming {
             until = end;
         }
         return sum;
+    }
+};
+
+// Pass profiling is optional. Charge an overlap to the earlier pass, since
+// a later pass can include time waiting on its leading barrier. Tessellation
+// pre-passes can execute concurrently and are measured separately.
+struct PassTiming {
+    struct Sample {
+        double start, end;
+        std::string label;
+    };
+    std::vector<Sample> samples;
+    using Totals = std::map<std::string, std::pair<double, uint64_t>>;
+    Totals totals() {
+        std::sort(samples.begin(), samples.end(), [](const Sample& a, const Sample& b) {
+            if (a.start != b.start) return a.start < b.start;
+            return a.end < b.end;
+        });
+        Totals result;
+        double until = 0;
+        for (auto& s : samples) {
+            auto& [time, count] = result[s.label];
+            ++count;
+            if (s.end <= until) continue;
+            time += s.end - std::max(s.start, until);
+            until = s.end;
+        }
+        return result;
     }
 };
 

@@ -70,6 +70,11 @@ static void busyTime() {
     timing.record(0, 10);  // unavailable start timestamp
     timing.record(10, 9);
     CHECK(timing.busySeconds() == 6);
+    mgl::PassTiming passes;
+    passes.samples = {{12, 13, "draw"}, {4, 7, "blit"}, {3, 4, "blit"}, {2, 6, "draw"}};
+    auto totals = passes.totals();
+    CHECK(totals.at("draw").first == 5 && totals.at("draw").second == 2);
+    CHECK(totals.at("blit").first == 1 && totals.at("blit").second == 2);
 }
 
 static void textureHistory() {

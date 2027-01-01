@@ -206,7 +206,6 @@ private:
     bool classicQueueTried_ = false;
     std::map<uint64_t, std::pair<double, double>> gpuTimes_;
     double maxGpuSeconds_ = 0, lastLongWarning_ = 0;
-    double gpuBusyUntil_ = 0;  // per-pass profiling only
 
     std::mutex mutex_;
     static constexpr int kRecycleClasses = 15;           // 256 B << 0 .. 14

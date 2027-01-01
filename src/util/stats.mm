@@ -30,10 +30,11 @@ struct WindowStats {
 };
 WindowStats windowStats;
 GpuTiming gpuTiming;
+std::unordered_map<uint64_t, std::string> passTags;
+PassTiming passTiming;
+uint64_t prepCount = 0;
 std::atomic<uint64_t> sessionId{1};
 }
-
-static void clearProfile();
 
 void setStatsEnabled(bool enabled) {
     std::lock_guard<std::mutex> lock(g_m);
@@ -41,7 +42,9 @@ void setStatsEnabled(bool enabled) {
     sessionId.fetch_add(1, std::memory_order_relaxed);
     windowStats = {};
     gpuTiming = {};
-    clearProfile();
+    passTags.clear();
+    passTiming = {};
+    prepCount = 0;
     g_counts.clear();
     g_last = std::chrono::steady_clock::now();
 }
@@ -50,10 +53,19 @@ uint64_t statsSession() {
     return g_statsEnabled.load(std::memory_order_relaxed) ? sessionId.load(std::memory_order_relaxed) : 0;
 }
 
-void statGpuInterval(uint64_t session, double start, double end, int tessStage) {
-    if (!session || start <= 0 || end <= start) return;
+void statGpuInterval(uint64_t session, uint64_t serial, double start, double end, int tessStage) {
     std::lock_guard<std::mutex> lock(g_m);
-    if (session != statsSession()) return;
+    if (!session || session != statsSession()) return;
+    bool valid = start > 0 && end > start;
+    if (g_profilePasses) {
+        if (tessStage == 0) {
+            if (valid) ++prepCount;
+        } else {
+            auto tag = passTags.extract(serial);
+            if (valid) passTiming.samples.push_back({start, end, tag.empty() ? "(untagged)" : std::move(tag.mapped())});
+        }
+    }
+    if (!valid) return;
     if (tessStage < 0) gpuTiming.record(start, end);
     else gpuTiming.tess[tessStage] += end - start;
 }
@@ -102,52 +114,19 @@ void statAddCaller(const char* event, void* ra, uint64_t amount) {
 
 // ---- METALGLDRV_PROFILE_PASSES ----
 bool g_profilePasses = false;
-namespace {
-std::mutex g_profMutex;
-std::unordered_map<uint64_t, std::string> g_profTags;          // serial -> label (pending)
-std::map<std::string, std::pair<double, uint64_t>> g_profTimes;  // label -> GPU seconds, count
-}  // namespace
-
-static void clearProfile() {
-    std::lock_guard<std::mutex> g(g_profMutex);
-    g_profTags.clear();
-    g_profTimes.clear();
-}
 
 void profileTag(uint64_t serial, const char* label) {
+    std::lock_guard<std::mutex> lock(g_m);
     if (!g_statsEnabled) return;
-    std::lock_guard<std::mutex> g(g_profMutex);
-    std::string& t = g_profTags[serial];
+    std::string& t = passTags[serial];
     if (t.empty()) t = label;
     else if (t.size() < 200) t += std::string(" + ") + label;
 }
 
-void profileComplete(uint64_t serial, double gpuSeconds) {
-    if (!g_statsEnabled) return;
-    std::lock_guard<std::mutex> g(g_profMutex);
-    auto it = g_profTags.find(serial);
-    std::string label = it == g_profTags.end() ? "(untagged)" : it->second;
-    if (it != g_profTags.end()) g_profTags.erase(it);
-    auto& e = g_profTimes[label];
-    e.first += gpuSeconds;
-    e.second++;
-}
-
-void profileAdd(const char* label, double gpuSeconds) {
-    if (!g_statsEnabled) return;
-    std::lock_guard<std::mutex> g(g_profMutex);
-    auto& e = g_profTimes[label];
-    e.first += gpuSeconds;
-    e.second++;
-}
-
-static std::string profileReport() {
-    std::vector<std::pair<std::string, std::pair<double, uint64_t>>> v;
-    {
-        std::lock_guard<std::mutex> g(g_profMutex);
-        v.assign(g_profTimes.begin(), g_profTimes.end());
-        g_profTimes.clear();
-    }
+static std::string profileReport(PassTiming& passes, double prepTime, uint64_t preps) {
+    auto totals = passes.totals();
+    if (preps) totals["tessellation pre-pass (VS + TCS)"] = {prepTime, preps};
+    std::vector<std::pair<std::string, std::pair<double, uint64_t>>> v(totals.begin(), totals.end());
     std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.second.first > b.second.first; });
     std::string out = "\n  GPU time by pass (5s):";
     char buf[320];
@@ -168,6 +147,8 @@ void statMaybeReport() {
     std::vector<std::pair<std::string, uint64_t>> v;
     WindowStats frames;
     GpuTiming timing;
+    PassTiming passes;
+    uint64_t preps = 0;
     double seconds;
     {
         std::lock_guard<std::mutex> g(g_m);
@@ -176,6 +157,8 @@ void statMaybeReport() {
         seconds = std::chrono::duration<double>(now - g_last).count();
         g_last = now;
         std::swap(timing, gpuTiming);
+        std::swap(passes, passTiming);
+        std::swap(preps, prepCount);
         frames = windowStats;
         windowStats = {};
         v.assign(g_counts.begin(), g_counts.end());
@@ -216,7 +199,7 @@ void statMaybeReport() {
                  frames.shown / seconds, frames.skipped, frames.mailbox, frames.vsync);
         out += rates;
     }
-    if (g_profilePasses) out += profileReport();
+    if (g_profilePasses) out += profileReport(passes, timing.tess[0], preps);
     for (size_t i = 0; i < v.size() && i < 25; i++) out += "\n  " + std::to_string(v[i].second) + "  " + v[i].first;
     MGL_INFO("%s", out.c_str());
 }

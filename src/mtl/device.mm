@@ -176,13 +176,6 @@ void Device::markComplete(uint64_t serial, NSError* error, double gpuStart, doub
             // long ones (at most every 10 s), which is where to look when that happens.
             double dt = gpuEnd - gpuStart;
             maxGpuSeconds_ = std::max(maxGpuSeconds_, dt);
-            // Exclusive time: the part of this command buffer's interval after the previous ones ended (a
-            // command buffer starting early mostly waits at its leading barrier).
-            if (profilePassesEnabled()) {
-                double exclusive = gpuEnd > gpuBusyUntil_ ? gpuEnd - std::max(gpuStart, gpuBusyUntil_) : 0;
-                profileComplete(serial, exclusive);
-                gpuBusyUntil_ = std::max(gpuBusyUntil_, gpuEnd);
-            }
             if (dt > 0.5 && gpuEnd - lastLongWarning_ > 10) {
                 lastLongWarning_ = gpuEnd;
                 MGL_WARN("command buffer %llu ran %.0f ms on the GPU", (unsigned long long)serial, dt * 1000);
@@ -253,7 +246,7 @@ void Device::submit(id<MTL4CommandBuffer> cb, id<MTL4CommandAllocator> alloc, ui
     MTL4CommitOptions* opts = [MTL4CommitOptions new];
     const uint64_t session = statsSession();
     [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
-        if (session) statGpuInterval(session, fb.GPUStartTime, fb.GPUEndTime);
+        if (session) statGpuInterval(session, serial, fb.GPUStartTime, fb.GPUEndTime);
         this->markComplete(serial, fb.error, fb.GPUStartTime, fb.GPUEndTime);
     }];
     std::lock_guard<std::mutex> g(mutex_);
@@ -320,8 +313,7 @@ void Device::commitClassic(id<MTLCommandBuffer> cb, bool render, uint64_t serial
     }
     const uint64_t session = statsSession();
     [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
-        if (session) statGpuInterval(session, c.GPUStartTime, c.GPUEndTime, render);
-        if (g_profilePasses && !render && c.GPUEndTime > 0) profileAdd("tessellation pre-pass (VS + TCS)", c.GPUEndTime - c.GPUStartTime);
+        if (session) statGpuInterval(session, serial, c.GPUStartTime, c.GPUEndTime, render);
         // METALGLDRV_PROFILE_PASSES: segments' render passes get their GPU time like Metal 4 passes
         // Timer queries need every command buffer's times. The stats line reports tessellation separately.
         if (serial) this->markComplete(serial, c.error, c.GPUStartTime, c.GPUEndTime, g_profilePasses);

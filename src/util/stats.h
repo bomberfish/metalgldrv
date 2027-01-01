@@ -12,7 +12,7 @@ void statWindowSwap(bool mailbox, bool vsync);
 // charged to the next period. Zero disables recording.
 uint64_t statsSession();
 void statPresentation(uint64_t session, bool shown);
-void statGpuInterval(uint64_t session, double start, double end, int tessStage = -1);
+void statGpuInterval(uint64_t session, uint64_t serial, double start, double end, int tessStage = -1);
 // Counts an event attributed to the calling function (resolved with dladdr).
 void statCaller(const char* event, void* returnAddress);
 void statCount(const char* event);
@@ -34,8 +34,6 @@ void hitchCompile(const char* what, double ms);
 extern bool g_profilePasses;
 inline bool profilePassesEnabled() { return g_profilePasses && g_statsEnabled.load(std::memory_order_relaxed); }
 void profileTag(uint64_t serial, const char* label);
-void profileComplete(uint64_t serial, double gpuSeconds);
-void profileAdd(const char* label, double gpuSeconds);  // time not tied to a serial (tessellation pre-passes)
 }  // namespace mgl
 #define MGL_STAT_CALLER(ev) do { if (::mgl::g_statsEnabled) ::mgl::statCaller(ev, __builtin_return_address(0)); } while (0)
 #define MGL_STAT(ev) do { if (::mgl::g_statsEnabled) ::mgl::statCount(ev); } while (0)
