@@ -1,5 +1,6 @@
 // GLSL front end and linker, checked through what the programs do.
 #include <unistd.h>
+#include <filesystem>
 #include <chrono>
 #include <thread>
 
@@ -522,8 +523,8 @@ TEST(glsl_failed_backend_relink) {
     glUseProgram(p);
     glUniform4f(glGetUniformLocation(p, "color"), 0, 1, 0, 1);
 
-    char path[] = "/tmp/mgl-relink-XXXXXX";
-    int fd = mkstemp(path);
+    std::string path = (std::filesystem::temp_directory_path() / "mgl-relink-XXXXXX").string();
+    int fd = mkstemp(path.data());
     CHECK(fd >= 0);
     if (fd < 0) return;
     const char rule[] = "using namespace metal;\n----\nusing namespace metal;\n#error relink test\n";
@@ -531,11 +532,11 @@ TEST(glsl_failed_backend_relink) {
     close(fd);
     bool suppressDump = !getenv("METALGLDRV_DUMP_FAILED_MSL");
     if (suppressDump) setenv("METALGLDRV_DUMP_FAILED_MSL", "0", 1);
-    setenv("METALGLDRV_MSL_OVERRIDE", path, 1);
+    setenv("METALGLDRV_MSL_OVERRIDE", path.c_str(), 1);
     glLinkProgram(p);
     unsetenv("METALGLDRV_MSL_OVERRIDE");
     if (suppressDump) unsetenv("METALGLDRV_DUMP_FAILED_MSL");
-    unlink(path);
+    unlink(path.c_str());
     GLint linked;
     glGetProgramiv(p, GL_LINK_STATUS, &linked);
     CHECK_EQ(linked, GL_FALSE);
