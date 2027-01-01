@@ -15,7 +15,8 @@ void statMaybeReport();
 void statsRefreshFromEnv();
 // METALGLDRV_HITCH_MS=<n>: called once per presented frame; when the frame took more than n ms, logs the time
 // spent in GL calls since the previous frame, per thread and entry point.
-extern int g_hitchMs;
+extern std::atomic<int> g_hitchMs;
+void setHitchThreshold(int ms);
 void hitchFrameEnd();
 // Shader work done on GL threads, reported with hitches: what (variant compile, pipeline creation...), how long.
 void hitchCompile(const char* what, double ms);

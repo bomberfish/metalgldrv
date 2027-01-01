@@ -695,9 +695,13 @@ Java_ca_bomberfish_metalgldrv_fabric_LiveSettings_update(JNIEnv* env, jobject, j
     if (name == "PRESENTATION") return edit(live::presentation, live::VSync);
     if (name == "MAX_FPS") return edit(live::maxFPS, 1000);
     if (name == "LOG") return edit(g_logLevel, LOG_TRACE);
+    if (name == "HITCH_MS") {
+        if (value >= 0 && value <= 5000) setHitchThreshold(value);
+        return g_hitchMs.load(std::memory_order_relaxed);
+    }
     if (name == "STATS") return edit(g_statsEnabled, 1);
     if (name == "LOG_UNSUPPORTED") return edit(g_logUnsupported, 1);
-    for (auto* f : {&live::metalFX, &live::implicitPatches, &live::lazyCompile, &live::optimizedTextures, &live::skipUnusedFS}) {
+    for (auto* f : live::flags) {
         if (name == f->name + (sizeof("METALGLDRV_") - 1)) {
             edit(f->value, 1);
             return f->enabled();

@@ -32,7 +32,7 @@ final class VideoOptions {
 
         int read(ConfigFile file) {
             String raw = ConfigFile.lower(file.get(property()));
-            if (key.equals("PROFILE")) {
+            if (key.equals("ACCURACY")) {
                 if (file.isOn(PREFIX + "STRICT")) {
                     String level = ConfigFile.lower(file.get(PREFIX + "STRICT"));
                     return level.startsWith("super") || level.equals("2") ? 2 : 1;
@@ -46,6 +46,7 @@ final class VideoOptions {
                 return file.isOn(PREFIX + "MAILBOX") ? 1 : 0;
             }
             if (raw == null || raw.isEmpty()) return initial;
+            if (key.equals("LOG_FILE")) return 1;
             if (toggle()) return Bootstrap.isFalse(raw) ? 0 : 1;
             for (int i = 0; i < values.length; ++i) if (raw.equals(values[i])) return i;
             if (key.equals("spoof_shader_os") && !Bootstrap.isTrue(raw)) return 3;
@@ -57,14 +58,16 @@ final class VideoOptions {
         }
 
         void write(ConfigFile file, int i) {
-            if (key.equals("PROFILE")) {
+            if (key.equals("ACCURACY")) {
                 for (String k : PROFILES) file.set(PREFIX + k, null);
-                if (i != 0) file.set(PREFIX + PROFILES[Math.max(0, i - 2)], i == 2 ? "2" : "1");
+                if (i == 1 || i == 2) file.set(PREFIX + "STRICT", Integer.toString(i));
+                if (i == 3) file.set(PREFIX + "TURBOHAX", "1");
+                if (i == 4) file.set(PREFIX + "SPEEDDEMON", "1");
             } else if (key.equals("PRESENTATION")) {
                 file.set(PREFIX + "SWAP_INTERVAL", i == 2 ? "0" : i == 3 ? "1" : null);
                 file.set(PREFIX + "MAILBOX", i == 1 ? "1" : null);
             } else {
-                file.set(property(), values[i]);
+                file.set(property(), values[i].equals("-") ? null : values[i]);
             }
         }
     }
@@ -105,7 +108,7 @@ final class VideoOptions {
         new Group("Driver", List.of(
             toggle("enabled", "Enable metalgldrv", true, Timing.RESTART, "Use the bundled Metal driver for OpenGL on macOS."),
             toggle("prefer_opengl", "Prefer OpenGL", true, Timing.RESTART, "Use OpenGL for the Default graphics API on Minecraft 26.4 and later."),
-            choices("PROFILE", "Accuracy and speed", "Default|Strict|Super strict|TURBOHAX|SPEEDDEMON", "0|1|2|3|4", 0, Timing.RESTART,
+            choices("ACCURACY", "Accuracy and speed", "Default|Strict|Super strict|TURBOHAX|SPEEDDEMON", "0|1|2|3|4", 0, Timing.RESTART,
                     "Strict modes favor compatibility. The two speed modes reduce filtering and precision. SPEEDDEMON also skips query waits."),
             toggle("MORALLY_WRONG", "Private Metal APIs", true, Timing.RESTART, "Allow additional Metal features on supported driver builds."),
             toggle("GPU_OPTIMIZED_TEXTURES", "Compress float textures", false, Timing.TEXTURES, "Allow lossless compression for 32-bit float textures. Scattered reads may be slower."),
@@ -116,13 +119,24 @@ final class VideoOptions {
             toggle("IMPLICIT_PATCHES", "Implicit patches", true, Timing.LIVE, "Allow tessellation on terrain drawn as triangles by Iris and Sodium."),
             toggle("LAZY_COMPILE", "Defer shader compilation", false, Timing.SHADERS, "Compile Metal programs on first use. Faster loading can cause a hitch on the first draw."))),
         new Group("Tessellation", List.of(
-            toggle("TESS_METAL", "Metal tessellation", true, Timing.RESTART, "Use the hardware tessellator when possible."),
-            toggle("TESS_FAST", "Fast tessellation", true, Timing.RESTART, "Optimize simple tessellation levels. Disable if edges look wrong."),
-            toggle("TESS_BATCH", "Batch patches", true, Timing.RESTART, "Group compatible tessellation draws to reduce overhead."),
-            toggle("TESS_SEGMENT_DRAWS", "Group nearby draws", true, Timing.RESTART, "Keep ordinary draws in an active tessellation pass."),
-            toggle("TESS_PREP_TRACK", "Track prepass reads", true, Timing.RESTART, "Wait only for dependencies used by the tessellation prepass."),
-            toggle("TESS_MTL_TRACK", "Track Metal writes", true, Timing.RESTART, "Avoid waiting for unrelated GPU writes before tessellation."),
-            choices("TESS_PASS1", "Patch preparation", "Automatic|Compute", "0|compute", 0, Timing.RESTART, "Force a compute prepass for compatibility."))),
+            toggle("TESS_METAL", "Metal tessellation", true, Timing.LIVE, "Use the hardware tessellator when possible."),
+            toggle("TESS_FAST", "Fast tessellation", true, Timing.LIVE, "Optimize simple tessellation levels. Disable if edges look wrong."),
+            toggle("TESS_BATCH", "Batch patches", true, Timing.LIVE, "Group compatible tessellation draws to reduce overhead."),
+            toggle("TESS_SEGMENT_DRAWS", "Group nearby draws", true, Timing.LIVE, "Keep ordinary draws in an active tessellation pass."),
+            toggle("TESS_PREP_TRACK", "Track prepass reads", true, Timing.LIVE, "Wait only for dependencies used by the tessellation prepass."),
+            toggle("TESS_MTL_TRACK", "Track Metal writes", true, Timing.LIVE, "Avoid waiting for unrelated GPU writes before tessellation."),
+            choices("TESS_PASS1", "Patch preparation", "Automatic|Compute", "0|compute", 0, Timing.LIVE, "Force a compute prepass for compatibility."))),
+        new Group("Compatibility", List.of(
+            choices("PROFILE", "OpenGL context", "Automatic|Core|Compatibility", "-|core|compat", 0, Timing.RESTART,
+                    "Override the context requested by Minecraft. Leave this on Automatic unless a mod requires a different profile."),
+            choices("GLSL_QUIRKS", "Shader compatibility", "Default|Warn on extensions|Invariant positions|Both",
+                    "-|force_glsl_extensions_warn|vs_position_always_invariant|force_glsl_extensions_warn,vs_position_always_invariant", 0, Timing.RESTART,
+                    "Allow unsupported extension requests with a warning or keep vertex positions consistent across passes."),
+            choices("VRAM_MB", "Reported video memory", "Automatic|2 GiB|4 GiB|6 GiB|8 GiB|12 GiB|16 GiB|24 GiB|32 GiB|48 GiB|64 GiB",
+                    "-|2048|4096|6144|8192|12288|16384|24576|32768|49152|65536", 0, Timing.RESTART,
+                    "Override the memory size reported to OpenGL applications. This does not reserve memory."),
+            toggle("SHARE_FRAMEBUFFERS", "Share framebuffers", false, Timing.RESTART,
+                    "Allow shared OpenGL contexts to use the same framebuffer objects. Only enable for mods that need this."))),
         new Group("Experimental", List.of(
             toggle("EXPERIMENTAL_BINDLESS", "Bindless textures", false, Timing.RESTART, "Expose texture handles to OpenGL. Some sparse images need expensive copies."),
             toggle("EXPERIMENTAL_DEPTH_BOUNDS", "Depth bounds fallback", false, Timing.RESTART, "Emulate depth bounds when hardware support is missing. Can require depth copies."),
@@ -132,7 +146,10 @@ final class VideoOptions {
             toggle("LOG_UNSUPPORTED", "Log unsupported calls", false, Timing.LIVE, "Report unsupported OpenGL calls and shader features."),
             toggle("STATS", "Performance statistics", false, Timing.LIVE, "Report memory, GPU time and driver counters every five seconds."),
             choices("HITCH_MS", "Slow frame threshold", "Off|8 ms|16 ms|33 ms|50 ms|100 ms|150 ms|250 ms|500 ms", "0|8|16|33|50|100|150|250|500",
-                    0, Timing.RESTART, "Record the calls and shader compiles that took time during a slow frame."),
+                    0, Timing.LIVE, "Record the calls and shader compiles that took time during a slow frame."),
+            choices("LOG_FILE", "Driver log file", "Off|Documents", "-|documents", 0, Timing.RESTART,
+                    "Write an additional log to metalgldrv.log in your Documents folder."),
+            toggle("TRACE_CALLS", "Count OpenGL calls", false, Timing.RESTART, "Log the most frequent calls every five seconds. This can reduce performance."),
             toggle("SHADER_STATS", "Shader statistics", false, Timing.RESTART, "Log Metal compiler statistics for new pipelines."),
             toggle("PROFILE_PASSES", "Profile GPU passes", false, Timing.RESTART, "Enable performance statistics too. Separating passes for timing slows rendering.")))
     );
@@ -153,7 +170,7 @@ final class VideoOptions {
         changes.forEach((option, index) -> {
             if (!option.restart()) {
                 String value = option.values[index];
-                int live = option.key.equals("spoof_shader_os") ? index : Integer.parseInt(value);
+                int live = option.key.equals("spoof_shader_os") || option.key.equals("TESS_PASS1") ? index : Integer.parseInt(value);
                 LiveSettings.apply(option.key, live, value);
             }
         });

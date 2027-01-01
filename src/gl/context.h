@@ -643,7 +643,7 @@ extern thread_local ThreadGL t_gl;
 // METALGLDRV_TRACE_CALLS=1: per-entry-point call counts logged every 5 s from a background thread
 // (stats.mm), also when the app makes no frames. METALGLDRV_HITCH_MS: time spent in each call, reported for
 // slow frames (hitchFrameEnd). One branch per call when both are off.
-extern bool g_traceCalls;
+extern std::atomic<bool> g_traceCalls;
 uint64_t traceCall(const char* name);  // returns the start time when hitches are timed, else 0
 void traceCallEnd(const char* name, uint64_t start);
 struct ApiName {
@@ -653,7 +653,7 @@ struct ApiName {
     explicit ApiName(const char* name) : tg(t_gl), saved(tg.apiName) {
         if (!*saved) {
             tg.apiName = name;
-            if (g_traceCalls) start = traceCall(name);
+            if (g_traceCalls.load(std::memory_order_relaxed)) start = traceCall(name);
         }
     }
     ~ApiName() {

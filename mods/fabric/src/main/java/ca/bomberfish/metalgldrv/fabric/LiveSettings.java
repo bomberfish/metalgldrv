@@ -22,7 +22,7 @@ final class LiveSettings {
     static boolean overridden(String key) {
         return switch (key) {
             case "PRESENTATION" -> overrides.contains("MAILBOX") || overrides.contains("SWAP_INTERVAL");
-            case "PROFILE" -> overrides.contains("STRICT") || overrides.contains("TURBOHAX") || overrides.contains("SPEEDDEMON");
+            case "ACCURACY" -> overrides.contains("STRICT") || overrides.contains("TURBOHAX") || overrides.contains("SPEEDDEMON");
             default -> overrides.contains(key.toUpperCase(Locale.ROOT));
         };
     }

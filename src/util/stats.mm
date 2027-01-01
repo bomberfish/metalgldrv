@@ -153,7 +153,7 @@ void statMaybeReport() {
 
 // ---- METALGLDRV_TRACE_CALLS ----
 // 1: the 30 most called entry points per report; N > 1: the N most called.
-bool g_traceCalls = envFlag("METALGLDRV_TRACE_CALLS", false);
+std::atomic<bool> g_traceCalls = envFlag("METALGLDRV_TRACE_CALLS", false);
 namespace {
 size_t g_traceTop = 30;
 int g_traceSeq = 0;  // METALGLDRV_TRACE_SEQ=N: also log the first N calls of each thread, in order
@@ -179,13 +179,14 @@ void callReporter() {
 }  // namespace
 
 // ---- METALGLDRV_HITCH_MS ----
-int g_hitchMs = 0;
+std::atomic<int> g_hitchMs = 0;
 namespace {
 bool g_countCalls = false;  // METALGLDRV_TRACE_CALLS / TRACE_SEQ (g_traceCalls is also set for hitch timing)
 struct CallTime {
     uint64_t ticks = 0, count = 0, maxTicks = 0;
 };
 std::mutex g_hitchMutex;
+uint64_t lastHitchFrame = 0;
 std::map<std::pair<uint64_t, const char*>, CallTime> g_hitchCalls;  // (thread, entry point)
 std::map<std::string, std::pair<double, int>> g_hitchCompiles;      // what -> ms, count
 double ticksToMs(uint64_t t) {
@@ -197,6 +198,15 @@ double ticksToMs(uint64_t t) {
     return (double)t * tb.numer / tb.denom / 1e6;
 }
 }  // namespace
+
+void setHitchThreshold(int ms) {
+    g_hitchMs = ms;
+    g_traceCalls = g_countCalls || ms > 0;
+    std::lock_guard<std::mutex> g(g_hitchMutex);
+    g_hitchCalls.clear();
+    g_hitchCompiles.clear();
+    lastHitchFrame = 0;
+}
 
 void traceCallEnd(const char* name, uint64_t start) {
     uint64_t dt = mach_absolute_time() - start;
@@ -218,17 +228,17 @@ void hitchCompile(const char* what, double ms) {
 
 void hitchFrameEnd() {
     if (g_hitchMs <= 0) return;
-    static uint64_t last = 0;
-    uint64_t now = mach_absolute_time();
+    uint64_t last, now = mach_absolute_time();
     std::map<std::pair<uint64_t, const char*>, CallTime> calls;
     std::map<std::string, std::pair<double, int>> compiles;
     {
         std::lock_guard<std::mutex> g(g_hitchMutex);
+        last = lastHitchFrame;
+        lastHitchFrame = now;
         calls.swap(g_hitchCalls);
         compiles.swap(g_hitchCompiles);
     }
     double frame = last ? ticksToMs(now - last) : 0;
-    last = now;
     if (frame <= g_hitchMs) return;
     std::map<uint64_t, double> perThread;
     std::vector<std::pair<double, std::string>> top;

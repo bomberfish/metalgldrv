@@ -3115,7 +3115,7 @@ static bool tessMetalWanted(Context* ctx, ProgramObj* prog, const glsl::VariantK
     if (vk.pdc || vk.fsr || ctx->rasterizerDiscard || ctx->statsQueriesActive || mglQueryVisibilityActive(ctx)) return false;
     if (ctx->drawPolygonMode() == GL_POINT) return false;
     // METALGLDRV_TESS_METAL=0: always the emulation (read per draw: tests switch it)
-    return envFlagCached("METALGLDRV_TESS_METAL", true) && ctx->dev->classicQueue();
+    return live::tessMetal.enabled() && ctx->dev->classicQueue();
 }
 
 static uint64_t g_tessMetalDraws = 0;
@@ -3157,7 +3157,7 @@ static bool tessPrepNeedsMain(Context* ctx, ProgramObj* prog) {
         if (b.stageMask & stages) return true;
     for (const auto& a : r.atomicCounterBuffers)
         if (a.stageMask & stages) return true;
-    if (!envFlagCached("METALGLDRV_TESS_PREP_TRACK", true)) {
+    if (!live::tessPrepTrack.enabled()) {
         for (const auto& u : r.uniforms)
             if (u.slot >= 0 && (u.stageMask & stages)) return true;
         return false;
@@ -3214,7 +3214,7 @@ static bool texIn(const std::vector<__unsafe_unretained id<MTLTexture>>& v, __un
 // targets, program pipelines.
 static bool tessNeedsMtl(Context* ctx, ProgramObj* prog, bool prep, const PassDesc* pass) {
     if (!ctx->tessMtlEvent) return true;  // before the first segment nothing was tracked
-    if (!envFlagCached("METALGLDRV_TESS_MTL_TRACK", true)) return true;  // =0: segments wait for all Metal 4 work
+    if (!live::tessMetalTrack.enabled()) return true;  // =0: segments wait for all Metal 4 work
     if (!ctx->mtlWorkPending() && ctx->tessPrepMtlWaited == ctx->tessMtlValue &&
         (prep || ctx->tessMainMtlWaited == ctx->tessMtlValue))
         return false;  // all Metal 4 work is ordered before
@@ -3393,7 +3393,7 @@ static bool segmentDraw(Context* ctx, ProgramObj* prog, ProgramVariant* var, Pro
                         const glsl::Reflection& frefl, const DrawParams& d, const IndexInfo& ii, uint32_t minIdx, uint32_t maxIdx,
                         uint64_t argAddr, uint64_t fsArgAddr) {
     Context::TessSegment& seg = ctx->tessSeg;
-    if (!seg.open || !envFlagCached("METALGLDRV_TESS_SEGMENT_DRAWS", true) || mglQueryVisibilityActive(ctx)) return false;
+    if (!seg.open || !live::tessSegment.enabled() || mglQueryVisibilityActive(ctx)) return false;
     if (!ctx->tessSegmentPassCurrent()) {
         PassDesc p;
         if (!ctx->resolvePass(p) || !(p == seg.pass) || ctx->pendingClear.any()) return false;
@@ -3825,7 +3825,7 @@ static bool validateDraw(Context* ctx, GLenum& mode) {
     // tessellation is active runs as patches, as Apple's and NVIDIA's drivers do. GL says
     // INVALID_OPERATION; Iris + Sodium draw terrain this way with tessellation shader packs.
     // (Read only on this would-be-error path, so it costs nothing in conformant use.)
-    if (hasTess && mode != GL_PATCHES && live::implicitPatches.enabled()) {
+    if (hasTess && mode != GL_PATCHES && live::implicitPatches.enabled(false)) {
         int n = mode == GL_TRIANGLES ? 3 : mode == GL_LINES ? 2 : mode == GL_POINTS ? 1 : 0;
         if (n && n == ctx->patchVertices) {
             static bool logged = false;
@@ -4083,7 +4083,7 @@ static bool tessFusedWanted(Context* ctx, ProgramObj* prog, const glsl::VariantK
     const glsl::Reflection& r = prog->refl;
     if (!r.tessFusable || prog->composite || ctx->patchVertices < 1 || ctx->patchVertices > 4) return false;
     if (vk.pdc || vk.fsr || ctx->rasterizerDiscard || ctx->statsQueriesActive) return false;
-    if (!envFlagCached("METALGLDRV_TESS_FAST", true)) return false;
+    if (!live::tessFast.enabled()) return false;
     if (tessLevelsTrivial(ctx, prog)) return true;
     // affine: the same filled triangles at any levels (polygon modes would draw the sub-triangles' edges or
     // vertices); the fused vertex function culls patches by their outer levels itself
@@ -4106,7 +4106,7 @@ static bool tessBatchable(Context* ctx) {
         ProgramObj* f = ctx->pipeline && !ctx->program ? ctx->pipeline->stages[(int)glsl::Stage::Fragment].get() : prog;
         if (f && f->refl.postDepthCoverage) return false;
     }
-    return envFlagCached("METALGLDRV_TESS_BATCH", true);
+    return live::tessBatch.enabled();
 }
 
 // Sodium draws many sections of the same region with one multi-draw. Keep separate Metal
@@ -4293,7 +4293,7 @@ static void executeDrawImpl(Context* ctx, const DrawParams& d, const DrawParams*
         }
     }
     if (hasTess) {  // METALGLDRV_TESS_PASS1=compute: VS + TCS in a compute pass even when the object stage could run them
-        vk.tessComputePass = envFlagCached("METALGLDRV_TESS_PASS1", false);
+        vk.tessComputePass = live::tessCompute.enabled();
         vk.patchVertices = (uint8_t)std::clamp(ctx->patchVertices, 0, 32);
     }
     bool xfbActive = ctx->xfb && ctx->xfb->active && !ctx->xfb->paused;
@@ -4472,7 +4472,7 @@ static void executeDrawImpl(Context* ctx, const DrawParams& d, const DrawParams*
     // open: consecutive segments stay on the classic queue, where a Metal 4 pass between them would cost a round trip
     // between the queues (the faces of a cube shadow map drawing untessellated objects first: Unigine Heaven).
     if (!vk.depthBounds && !fsrAddr && ctx->drawFb && ctx->drawFb->views == 1 && ctx->drawFb->tessHint && !ctx->rasterizerDiscard && !mglQueryVisibilityActive(ctx) &&
-        envFlagCached("METALGLDRV_TESS_SEGMENT_DRAWS", true)) {
+        live::tessSegment.enabled()) {
         PassDesc p;
         bool resolved = ctx->resolvePass(p);
         bool current = !ctx->pendingClear.any() && (ctx->tessSeg.open ? p == ctx->tessSeg.pass : ctx->passOpen && p == ctx->curPass);

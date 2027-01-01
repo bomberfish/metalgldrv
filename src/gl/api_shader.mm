@@ -274,7 +274,6 @@ API void APIENTRY glCompileShader(GLuint shader) {
     if (s->spirvBinary) return ctx->setError(GL_INVALID_OPERATION, "CompileShader on a SPIR-V shader");
     bool ok;
     glsl::Stage st = stageForType(s->type, &ok);
-    const AppProfile& app = appProfile();
     glsl::CompileResult r;
     if (s->type == GL_GEOMETRY_SHADER) {
         std::string joined;
@@ -287,7 +286,7 @@ API void APIENTRY glCompileShader(GLuint shader) {
     s->shader = r.shader;
     s->compiled = r.shader != nullptr;
     s->infoLog = r.infoLog;
-    if (app.logUnsupported)
+    if (g_logUnsupported)
         for (const auto& e : r.unsupportedExtensions) logUnsupportedOnce("unsupported GLSL #extension " + e);
     if (!s->compiled) {
         MGL_DBG("shader %u compile failed:\n%s", shader, r.infoLog.c_str());
@@ -296,7 +295,7 @@ API void APIENTRY glCompileShader(GLuint shader) {
             for (auto& x : s->sources) src += x;
             MGL_ERR("shader %u failed to compile:\n%s\n---- source ----\n%s", shader, r.infoLog.c_str(), src.c_str());
         }
-        if (app.logUnsupported) {
+        if (g_logUnsupported) {
             std::string path = dumpFailedShader("compile", shader, s->sources, r.infoLog);
             MGL_WARN("shader %u (type 0x%x) failed to compile%s%s:\n%s", shader, s->type, path.empty() ? "" : ", source in ",
                      path.c_str(), r.infoLog.c_str());
@@ -656,7 +655,7 @@ API void APIENTRY glLinkProgram(GLuint program) {
     if (!r.program) {
         p->linked = false;
         MGL_DBG("program %u link failed:\n%s", program, r.infoLog.c_str());
-        if (appProfile().logUnsupported) {
+        if (g_logUnsupported) {
             std::vector<std::string> srcs;
             for (auto& sh : p->attached) {
                 srcs.push_back("\n// ==== shader " + std::to_string(sh->name) + " (type 0x" + [&] {
@@ -712,7 +711,7 @@ API void APIENTRY glLinkProgram(GLuint program) {
     // Compile the common variant now so the MSL compile cost lands at link time, not mid-frame.
     uint32_t sm = p->refl.stageMask;
     bool multiPass = sm & ((1u << (int)glsl::Stage::Geometry) | (1u << (int)glsl::Stage::TessEval));
-    if (!multiPass && !live::lazyCompile.enabled()) {
+    if (!multiPass && !live::lazyCompile.enabled(false)) {
         glsl::VariantKey vk;
         vk.kind = (sm & (1u << (int)glsl::Stage::Compute)) ? glsl::PipelineKind::Compute
                 : (sm & (1u << (int)glsl::Stage::Mesh))    ? glsl::PipelineKind::Mesh

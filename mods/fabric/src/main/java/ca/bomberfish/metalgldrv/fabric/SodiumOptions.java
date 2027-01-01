@@ -18,6 +18,9 @@ public final class SodiumOptions implements ConfigEntryPoint {
     private enum Color { DISPLAY, SRGB, P3, UNTAGGED }
     private enum Os { WINDOWS, LINUX, UNKNOWN, MACOS }
     private enum LogLevel { ERROR, WARN, INFO, DEBUG, TRACE }
+    private enum Context { AUTO, CORE, COMPATIBILITY }
+    private enum Quirks { DEFAULT, WARN, INVARIANT, BOTH }
+    private enum Destination { OFF, DOCUMENTS }
     private enum Preparation { AUTO, COMPUTE }
 
     @Override
@@ -73,10 +76,13 @@ public final class SodiumOptions implements ConfigEntryPoint {
         }
         Class<? extends Enum<?>> type = switch (option.key()) {
             case "PRESENTATION" -> Presentation.class;
-            case "PROFILE" -> Profile.class;
+            case "ACCURACY" -> Profile.class;
             case "COLORSPACE" -> Color.class;
             case "spoof_shader_os" -> Os.class;
             case "LOG" -> LogLevel.class;
+            case "PROFILE" -> Context.class;
+            case "GLSL_QUIRKS" -> Quirks.class;
+            case "LOG_FILE" -> Destination.class;
             case "TESS_PASS1" -> Preparation.class;
             default -> null;
         };

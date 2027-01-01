@@ -83,7 +83,7 @@ API void APIENTRY glProgramStringARB(GLenum target, GLenum format, GLsizei len, 
     ctx->arbErrorString = tr.ok ? "" : tr.error;
     if (!tr.ok) {
         MGL_DBG("ARB program failed to load: %s", tr.error.c_str());
-        if (appProfile().logUnsupported) MGL_WARN("glProgramStringARB: %s", tr.error.c_str());
+        if (g_logUnsupported) MGL_WARN("glProgramStringARB: %s", tr.error.c_str());
         return ctx->setError(GL_INVALID_OPERATION);  // the program keeps what it had
     }
     ArbProgram* p = boundArb(ctx, target);
