@@ -105,7 +105,8 @@ prefer_opengl=true  # 26.4+: try OpenGL (metalgldrv) before Vulkan for Default G
 * **Driver settings:** `METALGLDRV_<NAME>=value` (or `metalgldrv.<name>=value`)
   becomes the environment variable `METALGLDRV_<NAME>` before the driver starts. The
   JVM argument `-Dmetalgldrv.<name>=value` does the same. An environment variable that
-  is already set wins over both.
+  is already set wins over both. In the file, the last spelling of a driver
+  option wins. Dots, underscores and hyphens in the option name are equivalent.
 * **`library=`** loads a local driver build, e.g. `build/libmetalgldrv.dylib`, which
   is handy while working on the driver.
 
@@ -122,9 +123,9 @@ Hover over a control to see when it takes effect.
 
 | When | Settings |
 |---|---|
-| While playing | Presentation, presentation limit, MetalFX, color space, implicit patches, tessellation, log detail, unsupported calls, performance statistics and slow frame threshold |
+| While playing | Presentation, presentation limit, MetalFX, color space, implicit patches, tessellation, skipping unused fragment shaders, log detail, unsupported calls, performance statistics and slow frame threshold |
 | On shader reload | Shader pack OS and deferred compilation |
-| On new textures or pipelines | Float texture compression and skipping unused fragment shaders |
+| On new textures | Float texture compression |
 | After restarting Minecraft | Render resolution, driver and backend selection, accuracy, private APIs, compatibility and experimental features, log file and detailed profiling |
 
 ### FIFO and Mailbox

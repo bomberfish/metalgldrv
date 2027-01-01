@@ -72,17 +72,27 @@ sRGB-capable. Not supported: accumulation/aux/stereo/float pixel formats,
 ## Command recording & synchronization (Metal 4)
 * One `MTL4CommandQueue` per process; each context records into a lazily begun
   `MTL4CommandBuffer` with a recycled `MTL4CommandAllocator`.
-* Every command buffer reserves a **serial**; resources record the serial that
-  last used/wrote them. Completion is reported per serial by `MTL4CommitFeedback`
-  handlers (contexts may submit out of order), which also yields GPU timestamps
-  used for timer queries.
+* Each command buffer reserves a **serial**. The device tracks outstanding
+  reservations and publishes the highest contiguous completed serial. An
+  idle context costs one entry even if other contexts finish many frames.
+  Metal feedback handlers also report GPU timestamps for timer queries.
+* Each Metal 4 submission keeps the pipeline and depth/stencil states it
+  bound until its serial completes. Programs can be deleted or relinked
+  while the GPU is still using their previous states. `glFinish` submits
+  pending work and waits for the calling context's last submission.
+* EGL reserves both read and draw surfaces for the current thread. A
+  drawable change flushes pending clears to the previous surface. An EGL
+  client wait holds a reference to its fence across concurrent deletion.
 * Metal 4 has no automatic hazard tracking. Every encoder starts with a
   conservative `barrierAfterQueueStages:All` barrier, which gives GL's in-order
   semantics; `glMemoryBarrier` maps to intra-encoder stage barriers.
 * CPU writes to buffers the GPU may still read either **rename** the storage
   (small buffers; earlier draws keep the old `MTLBuffer`) or stage a GPU copy in
-  stream order (large buffers). Texture uploads always stage through the upload
-  ring and copy in stream order. GL buffer storage (also `glBufferData`'s
+  stream order (large buffers). Compatible pixel buffer uploads copy directly
+  on the GPU. The driver validates the full transfer before redefining a
+  level or updating multiple cube faces. Converted views such as RGB32
+  buffer textures track content changes and refresh on use while mapped
+  for writing. GL buffer storage (also `glBufferData`'s
   orphaning) comes from power-of-two size classes that are recycled once the GPU
   is done with them (`Device::newBufferRecycled`), staying resident.
 * All resources live in one `MTLResidencySet` attached to the queue.
@@ -147,6 +157,12 @@ Metal 4 pipelines. All compiled through `MTL4Compiler`. Render pipelines are cac
 on the variant they were built from, so they go away with the program (deleted
 or relinked).
 
+Variant lookups compare the shader options and any relevant vertex fetch
+state even when hashes match. The last variant has a lock-free lookup.
+Cache misses synchronize per program or variant so contexts can use the
+same linked executable concurrently. A failed link-time Metal compilation
+keeps the previous current executable and its uniforms intact.
+
 Each context also keeps recent successful GLSL compilations and links in
 least-recently-used order. Stage identity includes the source string boundaries
 and shader type. Link identity includes the compiled stages, attribute and
@@ -207,14 +223,16 @@ tessellator (equal / fractional_even / fractional_odd spacing, triangles / quads
   other draws doesn't end a Metal 4 pass (storing and reloading every attachment); a segment that ends without
   a tessellated draw clears the hint. Any Metal 4 recording
   (`Context::commandBuffer`), a flush, `glMemoryBarrier` or `glTextureBarrier` ends a segment. A segment has a
-  serial of its own (`Context::serial()` while it is open), complete with its render command buffer; one
-  `MTLEvent` per context orders the work (`Context::TessSegment`): the pre-pass after earlier Metal 4 work, the
-  render pass after the pre-pass and the previous segment's render pass, Metal 4 work after the segments before
-  it (waited for lazily, when a Metal 4 command buffer is submitted). The pre-pass and the render pass wait for the
+  serial of its own (`Context::serial()` while it is open). Three events order the Metal 4 queue, classic
+  pre-passes and classic render passes. A render pass waits for its pre-pass and the previous render pass.
+  Metal 4 submissions wait for preceding segments. A segment joins independent Metal 4 work after rendering
+  and before signaling completion so that shared uploads remain valid. The pre-pass and the render pass wait for the
   Metal 4 work before them only when they touch what it wrote or read (draw.mm `tessNeedsMtl`): the context tracks
   the attachments of Metal 4 render passes and the textures Metal 4 draws sampled since the classic queue last waited
   (`Context::mtlUnwaitedWrites` / `Reads`), and treats compute, blits, transform feedback and shader stores as
-  touching everything (`mtlUnwaitedMemory`). So the pre-passes of a light's shadow faces run beside the lighting of
+  touching everything (`mtlUnwaitedMemory`). Tracking begins with the first segment. Each texture list
+  holds up to 128 distinct addresses and falls back to a conservative wait until the next synchronization.
+  So the pre-passes of a light's shadow faces run beside the lighting of
   the light before it, and their render pass waits only because that lighting read the shadow map it overwrites
   (Unigine Heaven's castle; `METALGLDRV_TESS_MTL_TRACK=0` restores waiting for all of it). The pre-pass only waits for the previous
   segment when the VS / TCS read textures, images or storage (or after a barrier), so the next frame's VS + TCS
@@ -309,6 +327,8 @@ emulation on the integer ALUs. Planned: move heavy ops into an
 `MTLDynamicLibrary`/binary functions to cut per-shader compile time.
 
 ## Testing
+* `cmake --build build --target mglcpu && ./build/tests/mglcpu` runs CPU-only checks of shader keys,
+  out-of-order completions, texture dependencies and timing reports. It creates no GL context.
 * `./build/tests/mgltest [filter]` – host GL tests (macOS, Metal 4).
 * `cmake --build build --target check-bindless` – host and [Piglit bindless tests](extensions.md#bindless-regression-suite-on-macos).
 * `scripts/ios-run.sh [filter]` – same suite on the connected iPad (builds,
@@ -426,7 +446,9 @@ Read by the driver at startup (`envFlag`/`envInt` in `src/util/log.mm`, or `gete
   `METALGLDRV_HIDE_EXTENSIONS`, `METALGLDRV_EXTRA_EXTENSIONS`, `METALGLDRV_EXTENSION_YEAR`, `METALGLDRV_VRAM_MB`,
   `METALGLDRV_GLSL_QUIRKS`, `METALGLDRV_SHARE_FRAMEBUFFERS`.
 * `METALGLDRV_STATS=1` – per-function event counters and the GPU's busy time (tessellation command buffers
-  separately, their VS + TCS pre-passes too), logged every 5 s.
+  separately, their VS + TCS pre-passes too), logged every 5 s. Each report merges overlapping
+  Metal 4 intervals in GPU timestamp order. Live toggles start a fresh statistics session and
+  discard late callbacks from older sessions.
   `METALGLDRV_PROFILE_PASSES=1` adds GPU time per render pass / compute dispatch (each is committed
   in its own command buffer, so it changes performance; labels name the framebuffer, the entry
   point that opened the pass, its draw count and first program), tessellation segments' render passes
