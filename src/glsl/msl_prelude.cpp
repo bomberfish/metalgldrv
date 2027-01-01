@@ -275,6 +275,87 @@ inline T mgl_sparse_val0(sparse_color<T> c, int alpha1, thread bool& resident) {
     return mgl_sparse_or0(c, alpha1);
 }
 )"});
+    // ARB_texture_filter_minmax on GPUs without sampler reduction. The
+    // nearest sampler handles texture coordinates outside the image. Form
+    // the footprint in texel space and exclude taps with zero weight.
+    c.push_back({{"mgl_reduce", "mgl_reduce_grad"}, R"(
+inline float4 mgl_tap(texture2d<float> t, sampler s, float3 p, uint, uint l, uint) {
+    return t.sample(s, p.xy, level(float(l)));
+}
+inline float4 mgl_tap(texture2d_array<float> t, sampler s, float3 p, uint a, uint l, uint) {
+    return t.sample(s, p.xy, a, level(float(l)));
+}
+inline float4 mgl_tap(texture3d<float> t, sampler s, float3 p, uint, uint l, uint) {
+    return t.sample(s, p, level(float(l)));
+}
+inline float3 mgl_face_dir(float2 p, uint face) {
+    float2 v = p * 2.f - 1.f;
+    switch (face) {
+        case 0: return float3(1, -v.y, -v.x);
+        case 1: return float3(-1, -v.y, v.x);
+        case 2: return float3(v.x, 1, v.y);
+        case 3: return float3(v.x, -1, -v.y);
+        case 4: return float3(v.x, -v.y, 1);
+        default: return float3(-v.x, -v.y, -1);
+    }
+}
+inline float4 mgl_tap(texturecube<float> t, sampler s, float3 p, uint, uint l, uint face) {
+    return t.sample(s, mgl_face_dir(p.xy, face), level(float(l)));
+}
+inline float4 mgl_tap(texturecube_array<float> t, sampler s, float3 p, uint a, uint l, uint face) {
+    return t.sample(s, mgl_face_dir(p.xy, face), a, level(float(l)));
+}
+template<typename T> inline float3 mgl_tex_size(T t, uint l) {
+    return float3(t.get_width(l), t.get_height(l), 1);
+}
+inline float3 mgl_tex_size(texture3d<float> t, uint l) {
+    return float3(t.get_width(l), t.get_height(l), t.get_depth(l));
+}
+inline float3 mgl_face_uv(float3 d, thread uint& face) {
+    float3 a = abs(d);
+    uint i = a.x >= max(a.y, a.z) ? 0u : a.y >= a.z ? 1u : 2u;
+    face = 2u * i + uint(d[i] < 0);
+    float2 v = i == 0 ? float2(-d.z, -d.y) : i == 1 ? float2(d.x, d.z) : float2(d.x, -d.y);
+    if ((face & 1u) != 0u) v[i == 1 ? 1 : 0] *= -1.f;
+    return float3(v * (0.5f / a[i]) + 0.5f, 0.5f);
+}
+template<typename T> inline float mgl_reduce_grad(T t, float3 d, float3 dx, float3 dy, bool cube) {
+    if (cube) {
+        uint f;
+        float3 c = mgl_face_uv(d, f);
+        dx = mgl_face_uv(d + dx, f) - c;
+        dy = mgl_face_uv(d + dy, f) - c;
+    }
+    float3 sz = mgl_tex_size(t, 0);
+    dx *= sz; dy *= sz;
+    return 0.5f * log2(max(1e-20f, max(dot(dx, dx), dot(dy, dy))));
+}
+template<typename T> inline float4 mgl_reduce(T t, sampler s, float3 p, uint a, float lod, float3 off, uint flags, bool cube) {
+    uint face = 0;
+    if (cube) p = mgl_face_uv(p, face);
+    lod = clamp(lod, float((flags >> 6) & 2047u) / 64.f, float((flags >> 17) & 2047u) / 64.f);
+    bool linear = (flags & (lod <= 0.f ? 4u : 8u)) != 0u;
+    float l = (flags & 16u) ? clamp(lod, 0.f, float(t.get_num_mip_levels() - 1u)) : 0.f;
+    if (!(flags & 32u)) l = floor(l + 0.5f);
+    float4 r = float4(0);
+    for (uint m = uint(l); m <= uint(ceil(l)); m++) {
+        float3 sz = mgl_tex_size(t, m);
+        float3 q = p * sz + off - (linear ? 0.5f : 0.f);
+        float3 lo = floor(q);
+        bool3 extra = linear ? q > lo : bool3(false);
+        for (uint z = 0; z <= uint(extra.z); ++z)
+        for (uint y = 0; y <= uint(extra.y); ++y)
+        for (uint x = 0; x <= uint(extra.x); ++x) {
+            float3 tap = (lo + float3(x,y,z) + 0.5f) / sz;
+            if (cube && (flags & (1u << 29))) tap = clamp(tap, 0.5f / sz, 1.f - 0.5f / sz);
+            float4 v = mgl_tap(t, s, tap, a, m, face);
+            if (m == uint(l) && (x|y|z) == 0) r = v;
+            else r = (flags & 2u) ? max(r, v) : min(r, v);
+        }
+    }
+    return r;
+}
+)"});
     // --- cube maps without TEXTURE_CUBE_MAP_SEAMLESS: keep the filter footprint inside the face ---
     c.push_back({{"mgl_cube_noseam"}, R"(inline float3 mgl_cube_noseam(float3 d, float size, float on) {
     if (on == 0.0f) return d;

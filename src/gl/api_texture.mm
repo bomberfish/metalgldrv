@@ -770,7 +770,7 @@ static bool samplerParam(Context* ctx, SamplerState& s, GLenum pname, const doub
         s.srgbDecode = e;
         return true;
     case GL_TEXTURE_REDUCTION_MODE_ARB:
-        if (!ctx->dev->caps.samplerReduction) return false;
+        if (!ctx->dev->caps.supportsReduction()) return false;
         if (e != GL_WEIGHTED_AVERAGE_ARB && e != GL_MIN && e != GL_MAX) return ctx->setError(GL_INVALID_ENUM), true;
         s.reductionMode = e;
         return true;
@@ -954,7 +954,7 @@ static bool getTexParam(Context* ctx, Texture* t, GLenum pname, double* out, int
     case GL_TEXTURE_COMPARE_MODE: out[0] = s.compareMode; return true;
     case GL_TEXTURE_COMPARE_FUNC: out[0] = s.compareFunc; return true;
     case GL_TEXTURE_MAX_ANISOTROPY: out[0] = s.maxAnisotropy; return true;
-    case GL_TEXTURE_REDUCTION_MODE_ARB: out[0] = s.reductionMode; return ctx->dev->caps.samplerReduction;
+    case GL_TEXTURE_REDUCTION_MODE_ARB: out[0] = s.reductionMode; return ctx->dev->caps.supportsReduction();
     case GL_TEXTURE_BORDER_COLOR: *n = 4; for (int k = 0; k < 4; k++) out[k] = s.borderColor[k]; return true;
     case GL_TEXTURE_BASE_LEVEL: out[0] = t->baseLevel; return true;
     case GL_TEXTURE_MAX_LEVEL: out[0] = t->maxLevel; return true;
@@ -2408,7 +2408,7 @@ static bool getSamplerParam(Context* ctx, GLuint sampler, GLenum pname, double* 
     case GL_TEXTURE_COMPARE_FUNC: out[0] = st.compareFunc; return true;
     case GL_TEXTURE_MAX_ANISOTROPY: out[0] = st.maxAnisotropy; return true;
     case GL_TEXTURE_REDUCTION_MODE_ARB:
-        if (!ctx->dev->caps.samplerReduction) return ctx->setError(GL_INVALID_ENUM), false;
+        if (!ctx->dev->caps.supportsReduction()) return ctx->setError(GL_INVALID_ENUM), false;
         out[0] = st.reductionMode;
         return true;
     case GL_TEXTURE_CUBE_MAP_SEAMLESS: out[0] = st.seamless; return true;

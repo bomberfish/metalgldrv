@@ -64,6 +64,7 @@ struct DeviceCaps {
     // Below 0, the speed profiles trade accuracy for performance: -1 TURBOHAX, -2 SPEEDDEMON (TURBOHAX plus
     // more). The strict profiles take precedence (parseAccuracyLevel).
     int strictLevel = 0;
+    bool supportsReduction() const { return samplerReduction || strict(); }
     bool depthBounds() const { return nativeDepthBounds || softwareDepthBounds; }
     bool strict() const { return strictLevel >= 1; }
     bool superStrict() const { return strictLevel >= 2; }

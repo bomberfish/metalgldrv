@@ -261,7 +261,13 @@ API void APIENTRY glGetInternalformativ(GLenum target, GLenum internalformat, GL
         return;
     }
     case GL_TEXTURE_REDUCTION_MODE_ARB:  // ARB_texture_filter_minmax: filterable formats
-        if (!ctx->dev->caps.samplerReduction) return ctx->setError(GL_INVALID_ENUM);
+        if (!ctx->dev->caps.supportsReduction()) return ctx->setError(GL_INVALID_ENUM);
+        if (target == GL_TEXTURE_BUFFER || target == GL_TEXTURE_2D_MULTISAMPLE || target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY ||
+            (!ctx->dev->caps.samplerReduction && (internalformat == GL_DEPTH_COMPONENT || internalformat == GL_DEPTH_STENCIL ||
+                                                  (f && (f->kind == FmtKind::Depth || f->kind == FmtKind::DepthStencil))))) {
+            params[0] = GL_FALSE;
+            return;
+        }
         if (!f)  // unsized base formats choose a filterable format
             params[0] = internalformat == GL_RED || internalformat == GL_RG || internalformat == GL_RGB || internalformat == GL_RGBA ||
                         internalformat == GL_DEPTH_COMPONENT || internalformat == GL_DEPTH_STENCIL;

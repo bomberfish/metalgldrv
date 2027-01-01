@@ -1351,3 +1351,73 @@ TEST(depth_bounds_msaa) {
     glDeleteProgram(p);
     CHECK_GL();
 }
+
+TEST(texture_filter_minmax_mips) {
+    if (!hasExtension("GL_ARB_texture_filter_minmax")) return;
+    GLuint p = compileProgram("#version 450 core\nin vec2 pos; void main(){ gl_Position = vec4(pos,0,1); }", R"(#version 450 core
+        uniform sampler2D tex;
+        out vec4 color;
+        float sampleLevel(sampler2D s, float l) { return textureLod(s, vec2(0.5), l).r; }
+        void main() {
+            color = vec4(sampleLevel(tex, 0.5), sampleLevel(tex, 1.0),
+                         textureGrad(tex, vec2(0.25), vec2(0), vec2(0)).r, 1);
+        })");
+    glUseProgram(p);
+    GLuint t, s;
+    glCreateTextures(GL_TEXTURE_2D, 1, &t);
+    glTextureStorage2D(t, 2, GL_R8, 2, 2);
+    const GLubyte data[] = {128, 64, 224, 64}, mip = 32;
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTextureSubImage2D(t, 0, 0, 0, 2, 2, GL_RED, GL_UNSIGNED_BYTE, data);
+    glTextureSubImage2D(t, 1, 0, 0, 1, 1, GL_RED, GL_UNSIGNED_BYTE, &mip);
+    glBindTextureUnit(0, t);
+    glCreateSamplers(1, &s);
+    glSamplerParameteri(s, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glSamplerParameteri(s, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glBindSampler(0, s);
+    glSamplerParameteri(s, GL_TEXTURE_REDUCTION_MODE_ARB, GL_MIN);
+    drawQuad(p);
+    CHECK_PIXEL(8, 8, 32, 32, 128, 255);
+    glSamplerParameteri(s, GL_TEXTURE_REDUCTION_MODE_ARB, GL_MAX);
+    drawQuad(p);
+    CHECK_PIXEL(8, 8, 224, 32, 128, 255);
+    glDeleteSamplers(1, &s);
+    glDeleteTextures(1, &t);
+    glUseProgram(0);
+    glDeleteProgram(p);
+    CHECK_GL();
+}
+
+TEST(texture_filter_minmax_shapes) {
+    if (!hasExtension("GL_ARB_texture_filter_minmax")) return;
+    GLuint p = compileProgram("#version 450 core\nin vec2 pos; void main(){ gl_Position = vec4(pos,0,1); }", R"(#version 450 core
+        layout(binding=0) uniform sampler2DArray a;
+        layout(binding=1) uniform sampler3D b;
+        layout(binding=2) uniform samplerCube c;
+        out vec4 color;
+        void main() {
+            color = vec4(texture(a, vec3(0.5,0.5,1)).r, texture(b, vec3(0.5)).r,
+                         texture(c, vec3(1,0,0)).r, 1);
+        })");
+    glUseProgram(p);
+    GLuint t[3];
+    const GLenum shapes[] = {GL_TEXTURE_2D_ARRAY, GL_TEXTURE_3D, GL_TEXTURE_CUBE_MAP};
+    const GLubyte data[] = {16, 64, 80, 92, 144, 160, 224, 192};
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    for (int i = 0; i < 3; i++) {
+        glCreateTextures(shapes[i], 1, &t[i]);
+        if (i == 2) glTextureStorage2D(t[i], 1, GL_R8, 2, 2);
+        else glTextureStorage3D(t[i], 1, GL_R8, 2, 2, 2);
+        glTextureSubImage3D(t[i], 0, 0, 0, 0, 2, 2, 2, GL_RED, GL_UNSIGNED_BYTE, data);
+        glTextureParameteri(t[i], GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTextureParameteri(t[i], GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTextureParameteri(t[i], GL_TEXTURE_REDUCTION_MODE_ARB, i ? GL_MAX : GL_MIN);
+        glBindTextureUnit(i, t[i]);
+    }
+    drawQuad(p);
+    CHECK_PIXEL(8, 8, 144, 224, 92, 255);
+    glDeleteTextures(3, t);
+    glUseProgram(0);
+    glDeleteProgram(p);
+    CHECK_GL();
+}

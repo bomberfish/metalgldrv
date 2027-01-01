@@ -435,6 +435,7 @@ struct VariantKey {
     // gl_PrimitiveID; the variant also has the pre-pass fragment function mgl_fs_pdc (writes 1 to color 0), and the
     // vertex position is invariant so that both passes rasterize the same samples.
     bool pdc = false;
+    bool softwareReduction = false;  // strict mode, a bound sampler requests MIN or MAX
     uint8_t depthBounds = 0;  // EXT_depth_bounds_test: 1 single sample, 2 multisampled
     // Tessellation: run pass 1 (VS + TCS) as the mgl_tcs compute kernel even when the patch fits the
     // object stage's payload (METALGLDRV_TESS_PASS1=compute; the counted paths always use the kernel).

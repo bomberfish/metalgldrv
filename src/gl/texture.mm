@@ -506,6 +506,11 @@ static bool mipmapCompleteWalk(const Texture* t, int base, int maxLevel, int* la
 
 // Texture completeness per GL 4.6 §8.17.
 bool textureComplete(const Texture* t, const SamplerState& s, int* firstLevel, int* lastLevel) {
+    if (s.reductionMode != GL_WEIGHTED_AVERAGE_ARB && t->storageFmt && !t->samples && t->target != GL_TEXTURE_BUFFER) {
+        FmtKind k = t->storageFmt->kind;
+        if (k == FmtKind::SInt || k == FmtKind::UInt || k == FmtKind::Stencil ||
+            ((k == FmtKind::Depth || k == FmtKind::DepthStencil) && !Device::get()->caps.samplerReduction)) return false;
+    }
     if (t->target == GL_TEXTURE_BUFFER) {
         *firstLevel = *lastLevel = 0;
         return t->buffer && t->buffer->mtl;
@@ -755,12 +760,22 @@ void samplerStateInto(const SamplerState& s, bool isInteger, __unsafe_unretained
     if (d.maxAnisotropy > 1 && d.mipFilter == MTLSamplerMipFilterNotMipmapped) d.maxAnisotropy = 1;
     if (s.compareMode == GL_COMPARE_REF_TO_TEXTURE) d.compareFunction = compareFunc(s.compareFunc);
     if (s.reductionMode != GL_WEIGHTED_AVERAGE_ARB && !isInteger) {
-        // ARB_texture_filter_minmax. Metal ignores the reduction mode without mipmap filtering,
-        // so a non-mipmapped GL_LINEAR lookup becomes a linear-mip one confined to the base level.
-        d.reductionMode = s.reductionMode == GL_MIN ? MTLSamplerReductionModeMinimum : MTLSamplerReductionModeMaximum;
-        if (d.mipFilter == MTLSamplerMipFilterNotMipmapped) {
-            d.mipFilter = MTLSamplerMipFilterLinear;
-            d.lodMinClamp = d.lodMaxClamp = 0;
+        if (!Device::get()->caps.samplerReduction) {
+            // The shader selects texels and mip levels. Let Metal handle
+            // addressing, border color, sRGB conversion and swizzles.
+            d.minFilter = d.magFilter = MTLSamplerMinMagFilterNearest;
+            d.mipFilter = MTLSamplerMipFilterNearest;
+            d.lodMinClamp = 0;
+            d.lodMaxClamp = 1000;
+            d.maxAnisotropy = 1;
+        } else {
+            // ARB_texture_filter_minmax. Metal ignores the reduction mode without mipmap filtering,
+            // so a non-mipmapped GL_LINEAR lookup becomes a linear-mip one confined to the base level.
+            d.reductionMode = s.reductionMode == GL_MIN ? MTLSamplerReductionModeMinimum : MTLSamplerReductionModeMaximum;
+            if (d.mipFilter == MTLSamplerMipFilterNotMipmapped) {
+                d.mipFilter = MTLSamplerMipFilterLinear;
+                d.lodMinClamp = d.lodMaxClamp = 0;
+            }
         }
     }
     // cube maps without TEXTURE_CUBE_MAP_SEAMLESS filter within the face (otherwise the shader does it; draw.mm LodBias)

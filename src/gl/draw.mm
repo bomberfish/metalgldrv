@@ -539,6 +539,37 @@ static id<MTLTexture> shaderImageView(Context* ctx, const ImageUnit& iu, GLenum 
     return view;
 }
 
+// SlotKind::LodBias.y is normally 0 or 1 (cube seam control). In the
+// software reduction variant bit 30 selects manual filtering, bit 29 keeps
+// the cube flag. Bits 6..27 store the two LOD limits in units of 1/64.
+static uint32_t reductionFlags(const SamplerState& s, bool noSeams) {
+    auto lod = [](float f) { return uint32_t(lroundf(std::clamp(f, 0.0f, 31.98f) * 64)); };
+    bool linear = s.minFilter == GL_LINEAR || s.minFilter == GL_LINEAR_MIPMAP_NEAREST || s.minFilter == GL_LINEAR_MIPMAP_LINEAR;
+    bool mipLinear = s.minFilter == GL_NEAREST_MIPMAP_LINEAR || s.minFilter == GL_LINEAR_MIPMAP_LINEAR;
+    return (1u << 30) | (uint32_t(noSeams) << 29) | (lod(s.maxLod) << 17) | (lod(s.minLod) << 6) |
+           (mipLinear ? 32 : 0) | (s.minFilter != GL_NEAREST && s.minFilter != GL_LINEAR ? 16 : 0) | (linear ? 8 : 0) |
+           (s.magFilter == GL_LINEAR ? 4 : 0) | (s.reductionMode == GL_MAX ? 2 : 0);
+}
+
+static bool softwareReduction(Context* ctx, ProgramObj* prog) {
+    if (!ctx->strict() || ctx->dev->caps.samplerReduction) return false;
+    if (prog->composite) return true;
+    const auto& slots = prog->refl.slots;
+    for (size_t i = 0; i < slots.size(); ++i) {
+        if (slots[i].kind == glsl::SlotKind::HandleTable) return true;
+        if (slots[i].kind != glsl::SlotKind::LodBias) continue;
+        int u = std::clamp(prog->samplerUnits[i], 0, kMaxTextureUnits - 1);
+        if (Sampler* so = ctx->samplers[u].get()) {
+            if (so->state.reductionMode != GL_WEIGHTED_AVERAGE_ARB) return true;
+        } else {
+            int ti = texTargetIndex(slots[i].textureTarget);
+            Texture* t = ti >= 0 ? ctx->textures[u][ti].get() : nullptr;
+            if (t && t->sampler.reductionMode != GL_WEIGHTED_AVERAGE_ARB) return true;
+        }
+    }
+    return false;
+}
+
 // Matches MGLHandle<T> in the MSL emitter. IDs are Metal resource IDs, not
 // CPU pointers. The table and views live with the submitting command buffer.
 struct HandleDescriptor {
@@ -589,6 +620,8 @@ static uint64_t handleTable(Context* ctx, ProgramObj* prog, uint64_t* slots, boo
             memcpy(&dst.sampler, &rid, 8);
             float bias = std::clamp(state.lodBias, -16.0f, 16.0f);
             memcpy(&dst.bias, &bias, 4);
+            if (state.reductionMode != GL_WEIGHTED_AVERAGE_ARB && !ctx->dev->caps.samplerReduction)
+                dst.bias |= uint64_t(reductionFlags(state, !(state.seamless && ctx->textureCubeSeamless))) << 32;
         }
     }
     for (const auto& u : prog->refl.uniforms) {
@@ -809,6 +842,12 @@ static uint64_t buildArguments(Context* ctx, ProgramObj* prog, bool forCompute, 
                     memcpy(&ob, &one, 4);
                     v |= (uint64_t)ob << 32;
                 }
+            }
+            if (ctx->strict() && !ctx->dev->caps.samplerReduction && t) {
+                Sampler* so = ctx->samplers[unit].get();
+                const SamplerState& st = so ? so->state : t->sampler;
+                if (st.reductionMode != GL_WEIGHTED_AVERAGE_ARB)
+                    v = bits | (uint64_t(reductionFlags(st, !(ctx->textureCubeSeamless && st.seamless))) << 32);
             }
             break;
         }
@@ -3811,6 +3850,7 @@ static glsl::VariantKey fragmentVariantKey(Context* ctx, const glsl::VariantKey&
     k.flatshadeLastVertex = vk.flatshadeLastVertex;
     k.sampleShading = vk.sampleShading;
     k.sampleMask = vk.sampleMask;
+    k.softwareReduction = softwareReduction(ctx, f);
     k.sparseImageSlots = sparseImageSlots(ctx, f);
     msArraySlots(ctx, f, k);
     k.advancedBlend = vk.advancedBlend;
@@ -4115,6 +4155,7 @@ static void executeDrawImpl(Context* ctx, const DrawParams& d, const DrawParams*
     vk.rasterDiscard = ctx->rasterizerDiscard;
     vk.sampleShading = ctx->sampleShading && ctx->minSampleShading > 0;
     vk.sampleMask = sampleMaskActive(ctx);
+    vk.softwareReduction = softwareReduction(ctx, prog);
     vk.sparseImageSlots = sparseImageSlots(ctx, prog);
     msArraySlots(ctx, prog, vk);
     vk.advancedBlend = advancedBlendKey(ctx);
@@ -4809,6 +4850,7 @@ static void executeMeshDraw(Context* ctx, ProgramObj* prog, ProgramObj* fsProg, 
     vk.rasterDiscard = ctx->rasterizerDiscard;
     vk.sampleShading = ctx->sampleShading && ctx->minSampleShading > 0;
     vk.sampleMask = sampleMaskActive(ctx);
+    vk.softwareReduction = softwareReduction(ctx, prog);
     vk.sparseImageSlots = sparseImageSlots(ctx, prog);
     msArraySlots(ctx, prog, vk);
     vk.advancedBlend = advancedBlendKey(ctx);
@@ -4940,6 +4982,7 @@ static void dispatch(Context* ctx, GLuint gx, GLuint gy, GLuint gz, Buffer* indi
     if (!mglCheckDrawConditional(ctx)) return;  // conditional rendering covers compute dispatches too
     glsl::VariantKey vk;
     vk.kind = glsl::PipelineKind::Compute;
+    vk.softwareReduction = softwareReduction(ctx, prog);
     vk.sparseImageSlots = sparseImageSlots(ctx, prog);
     msArraySlots(ctx, prog, vk);
     ProgramVariant* var = ctx->pipelines_->variant(prog, vk);

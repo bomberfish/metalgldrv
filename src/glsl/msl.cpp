@@ -1971,6 +1971,7 @@ std::string Emitter::textureFn(const Expr* e, const std::string& rawName) {
     auto [tex, smp] = texRef(A[0]);
     // GL_TEXTURE_LOD_BIAS of the bound sampler: Metal sampler states carry no bias (combining a
     // sampler lodBias with bias() loses LOD precision on Apple GPUs), so lookups add it here.
+    const std::string biasPair = texBias_;
     const std::string texBias = texBias_.empty() ? std::string("0.0f") : texBias_ + ".x";
     std::string pre;
     const bool sh = T.shadow, arr = T.arrayed, rect = T.dim == Dim::Rect;
@@ -2189,6 +2190,15 @@ std::string Emitter::textureFn(const Expr* e, const std::string& rawName) {
         return finish(withBorder(texCall(tex, sh ? "gather_compare" : "gather", args), coord,
                                  offset.empty() ? std::string("int2(0)") : offset, compIdx));
     }
+    // Capture each expression once. The ordinary lookup and the reduction
+    // are two branches of a uniform conditional in the reduction variant.
+    bool reduce = K.softwareReduction && !sh && T.sampled == BT::Float && !biasPair.empty() && sparseRes_.empty();
+    std::string reductionLod;
+    auto vec3 = [&](std::string x, bool pos) {
+        if (dim == Dim::D3 || dim == Dim::Cube) return "float3(" + x + ")";
+        return "float3(float2(" + x + "), " + (pos ? "0.5f)" : "0.f)");
+    };
+    const std::string cube = dim == Dim::Cube ? "true" : "false";
     std::string options, offset, shadowBias;
     bool fragment = stage_ == Stage::Fragment;
     std::string ct = (dim == Dim::D3 || dim == Dim::Cube) ? "float3" : "float2";
@@ -2197,13 +2207,21 @@ std::string Emitter::textureFn(const Expr* e, const std::string& rawName) {
     if (isLod) {
         std::string l = "(" + ex(A[ai++]) + ") + " + texBias;
         if (dim == Dim::Cube && !texBias_.empty()) l = cubeLevel = bind(l, "float", pre);
+        if (reduce) reductionLod = l;
         options = "level(" + l + ")";
     }
     else if (isGrad) {
         // scaling the gradients by 2^bias raises the LOD by exactly bias
         std::string sc = bind("exp2(" + texBias + ")", "float", pre);
         std::string dx = "(" + ex(A[ai++]) + ") * " + sc, dy = "(" + ex(A[ai++]) + ") * " + sc;
-        if (dim == Dim::D1) options = "gradient2d(float2(" + dx + ", 0.0f), float2(" + dy + ", 0.0f))";
+        if (reduce) {
+            std::string gc = dim == Dim::D1 ? "float" : ct;
+            dx = bind(dx, gc, pre);
+            dy = bind(dy, gc, pre);
+            if (dim == Dim::D1) { dx = "float2(" + dx + ",0.f)"; dy = "float2(" + dy + ",0.f)"; }
+            reductionLod = "mgl_reduce_grad(" + tex + ", " + vec3(coord, true) + ", " + vec3(dx, false) + ", " + vec3(dy, false) + ", " + cube + ")";
+        }
+        if (dim == Dim::D1 && !reduce) options = "gradient2d(float2(" + dx + ", 0.0f), float2(" + dy + ", 0.0f))";
         else if (dim == Dim::D3) options = "gradient3d(" + dx + ", " + dy + ")";
         else if (dim == Dim::Cube) options = "gradientcube(" + dx + ", " + dy + ")";
         else options = "gradient2d(" + dx + ", " + dy + ")";
@@ -2217,6 +2235,10 @@ std::string Emitter::textureFn(const Expr* e, const std::string& rawName) {
     if (!isLod && !isGrad) {
         std::string b = texBias;
         if (ai < A.size()) b = "(" + ex(A[ai++]) + ") + " + texBias;
+        if (reduce) {
+            b = bind(b, "float", pre);
+            reductionLod = fragment ? tex + ".calculate_unclamped_lod(" + smp + ", " + coord + ") + " + b : b;
+        }
         if (!fragment) {
             options = "level(" + (minLod.empty() ? b : "max(" + b + ", " + minLod + ")") + ")";  // implicit LOD is 0 outside fragment shaders
             minLod.clear();
@@ -2237,8 +2259,16 @@ std::string Emitter::textureFn(const Expr* e, const std::string& rawName) {
             options = gradFn + "(dfdx(" + coord + ") * exp2(" + shadowBias + "), dfdy(" + coord + ") * exp2(" + shadowBias + "))";
         }
     }
-    if (dim == Dim::Cube && !texBias_.empty())
-        coord = "mgl_cube_noseam(" + coord + ", float(" + tex + ".get_width(uint(max(" + cubeLevel + ", 0.0f)))), " + texBias_ + ".y)";
+    std::string reduction;
+    if (reduce) {
+        if (!minLod.empty()) reductionLod = "max(" + reductionLod + ", " + minLod + ")";
+        std::string flags = "as_type<uint>(" + biasPair + ".y)";
+        reduction = "((" + flags + " & (1u << 30)) ? mgl_reduce(" + tex + ", " + smp + ", " + vec3(coord, true) +
+                    ", " + (layer.empty() ? "0u" : layer) + ", " + reductionLod + ", " +
+                    (offset.empty() ? "float3(0)" : vec3(offset, false)) + ", " + flags + ", " + cube + ") : ";
+    }
+    if (dim == Dim::Cube && !biasPair.empty())
+        coord = "mgl_cube_noseam(" + coord + ", float(" + tex + ".get_width(uint(max(" + cubeLevel + ", 0.0f)))), " + biasPair + ".y)";
     std::string args = smp + ", " + coord;
     if (!layer.empty()) args += ", " + layer;
     if (sh) args += ", " + ref;
@@ -2258,7 +2288,8 @@ std::string Emitter::textureFn(const Expr* e, const std::string& rawName) {
     }
     if (!shadowBias.empty())
         return finish("(" + shadowBias + " == 0.0f ? " + texCall(tex, "sample_compare", plainArgs) + " : " + texCall(tex, "sample_compare", args) + ")");
-    return finish(texCall(tex, sh ? "sample_compare" : "sample", args));
+    std::string sampled = texCall(tex, sh ? "sample_compare" : "sample", args);
+    return finish(reduce ? reduction + sampled + ")" : sampled);
 }
 
 // ARB_sparse_texture2 lookups: the base lookup without the out texel argument, made with the
