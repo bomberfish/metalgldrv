@@ -2,10 +2,12 @@
 // include resolution) with the draw calls Minecraft 26 + Sodium + Iris issue, for reproducing driver problems with
 // real shaders. Run it under MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1.
 //
-//   packreplay PREFIX... [--frames N] [--regions N] [--uniform NAME=V] [--quads N] [--stream-mib N] [--reloads N]
+//   packreplay PREFIX... [--frames N] [--regions N] [--uniform NAME=V] [--quads N] [--stream-mib N | --persistent] [--sections N] [--reloads N]
 //
 // --quads fixes the size of each nonempty terrain draw (1..250). Use small draws to isolate submission cost.
 // --stream-mib updates the used part of a larger index buffer each frame, as when rebuilding chunks.
+// --persistent keeps the shared quad indices coherently mapped for writing as in RenderPearl.
+// --sections sets the number of sub-draws per region in each pass (default 7).
 // --reloads measures recompiling and linking the same sources in fresh GL objects, without file I/O or draws.
 // --uniform accepts one float or a comma-separated vector, e.g. --uniform direction=0,1,0.
 //
@@ -240,6 +242,8 @@ Program setup(const std::string& prefix, const std::vector<Uniform>& uniforms) {
 
 int main(int argc, char** argv) {
     std::vector<std::string> prefixes;
+    bool persistent = false;
+    int sections = 7;
     int frames = 3, regions = 40, quads = 0, streamMiB = 0, reloads = 0;
     std::vector<Uniform> uniforms;
     for (int i = 1; i < argc; i++) {
@@ -248,6 +252,8 @@ int main(int argc, char** argv) {
         else if (a == "--regions" && i + 1 < argc) regions = atoi(argv[++i]);  // Sodium multi-draws per pass (~3000 triangles each)
         else if (a == "--quads" && i + 1 < argc) quads = atoi(argv[++i]);
         else if (a == "--stream-mib" && i + 1 < argc) streamMiB = atoi(argv[++i]);
+        else if (a == "--persistent") persistent = true;
+        else if (a == "--sections" && i + 1 < argc) sections = atoi(argv[++i]);
         else if (a == "--reloads" && i + 1 < argc) reloads = atoi(argv[++i]);
         else if (a == "--uniform" && i + 1 < argc) {
             std::string v = argv[++i];
@@ -272,8 +278,9 @@ int main(int argc, char** argv) {
             prefixes.push_back(a);
         }
     }
-    if (prefixes.empty() || frames < 1 || regions < 0 || quads < 0 || quads > 250 || streamMiB < 0 || reloads < 0) {
-        fprintf(stderr, "usage: packreplay PREFIX... [--frames N] [--regions N] [--uniform NAME=V] [--quads N] [--stream-mib N] [--reloads N]\n");
+    if (prefixes.empty() || frames < 1 || regions < 0 || quads < 0 || quads > 250 || streamMiB < 0 || reloads < 0 ||
+        (persistent && streamMiB) || sections < 1 || sections > 2048) {
+        fprintf(stderr, "usage: packreplay PREFIX... [--frames N] [--regions N] [--uniform NAME=V] [--quads N] [--stream-mib N | --persistent] [--sections N] [--reloads N]\n");
         return 2;
     }
     setenv("METALGLDRV_IMPLICIT_PATCHES", "1", 1);
@@ -360,7 +367,14 @@ int main(int argc, char** argv) {
         glBindVertexArray(P.vao);
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ib32);
     }
-    if (streamMiB) glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)streamMiB << 20, nullptr, GL_DYNAMIC_DRAW);
+    if (persistent) {
+        const GLbitfield flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+        GLsizeiptr bytes = (GLsizeiptr)(idx32.size() * 4);
+        glBufferStorage(GL_ELEMENT_ARRAY_BUFFER, bytes, nullptr, flags);
+        void* data = glMapBufferRange(GL_ELEMENT_ARRAY_BUFFER, 0, bytes, flags);
+        if (!data) return 1;
+        memcpy(data, idx32.data(), bytes);
+    } else if (streamMiB) glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)streamMiB << 20, nullptr, GL_DYNAMIC_DRAW);
     else glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)(idx32.size() * 4), idx32.data(), GL_STATIC_DRAW);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ib16);
     glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)(idx16.size() * 2), idx16.data(), GL_STATIC_DRAW);
@@ -370,18 +384,18 @@ int main(int argc, char** argv) {
     glPatchParameteri(GL_PATCH_VERTICES, 3);
 
     // Sodium: 40 regions x 7 facings, sub-draws of 50..250 quads from the shared index buffer, some empty
+    std::vector<GLsizei> counts(sections);
+    std::vector<const void*> offs(sections);
+    std::vector<GLint> bv(sections);
     auto sodium = [&]() {
         for (int c = 0; c < regions; c++) {
-            GLsizei counts[7];
-            const void* offs[7];
-            GLint bv[7];
-            for (int s = 0; s < 7; s++) {
-                int q = (c * 7 + s) % 5 == 4 ? 0 : quads ? quads : 50 + (c * 37 + s * 11) % 200;
+            for (int s = 0; s < sections; s++) {
+                int q = (c * sections + s) % 5 == 4 ? 0 : quads ? quads : 50 + (c * 37 + s * 11) % 200;
                 counts[s] = q * 6;
                 offs[s] = (const void*)(uintptr_t)(((c + s) % 3) * 6 * 4);  // index offset: whole quads
-                bv[s] = ((c * 7 + s) * 4 * 3) % (kVerts - 4 * 260);
+                bv[s] = ((c * sections + s) * 4 * 3) % (kVerts - 4 * 260);
             }
-            glMultiDrawElementsBaseVertex(GL_TRIANGLES, counts, GL_UNSIGNED_INT, offs, 7, bv);
+            glMultiDrawElementsBaseVertex(GL_TRIANGLES, counts.data(), GL_UNSIGNED_INT, offs.data(), sections, bv.data());
         }
     };
     std::vector<double> frameMs, submitMs;
@@ -432,6 +446,7 @@ int main(int argc, char** argv) {
         }
         printf("packreplay %s: %d frames done, %ld pixels shaded\n", P.prefix.c_str(), frames, shaded);
     }
+    if (persistent) glUnmapNamedBuffer(ib32);
     std::sort(frameMs.begin(), frameMs.end());
     std::sort(submitMs.begin(), submitMs.end());
     printf("packreplay: median submission before glFinish %.3f ms\n", submitMs[submitMs.size() / 2]);
