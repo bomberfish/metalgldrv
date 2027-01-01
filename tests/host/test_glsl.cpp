@@ -66,6 +66,26 @@ const char* kFullscreen = "#version 330\nvoid main() { gl_Position = vec4(gl_Ver
 
 }  // namespace
 
+TEST(glsl_global_lookup_tables) {
+    auto r = run(R"(
+        vec2 offsets[2] = vec2[2](vec2(1, 2), vec2(3, 4));
+        vec2 modified[2] = vec2[2](vec2(1, 2), vec2(3, 4));
+        void update(inout vec2 v) { v.x += 10.0; }
+        float lookup(vec2 values[2], int index) { return values[index].y; }
+    )", R"(
+        int i = int(gl_GlobalInvocationID.x) + 1;
+        update(modified[i]);
+        r[0] = offsets[i].x;
+        r[1] = lookup(offsets, i);
+        r[2] = modified[i].x;
+        r[3] = modified[0].x;
+    )");
+    CHECK_EQ(r[0], 3);
+    CHECK_EQ(r[1], 4);
+    CHECK_EQ(r[2], 13);
+    CHECK_EQ(r[3], 1);
+}
+
 TEST(glsl_loop_condition_declares_variable) {
     auto r = run("", R"(
     int i = 0, n = 0;

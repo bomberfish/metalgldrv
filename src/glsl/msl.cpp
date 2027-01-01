@@ -284,6 +284,13 @@ private:
 
     // Constant arrays live once in the program's constant memory: a literal at each use costs Metal compile time and is
     // copied to the stack to be indexed.
+    // A single shader object has a complete write set (including out/inout
+    // arguments). Keep immutable lookup tables in Metal constant storage
+    // instead of copying a dynamically indexed array into every invocation.
+    bool constantTable(const Variable* v) const {
+        return v->global && v->q.storage == Storage::Temp && v->type.isArray() && !v->written &&
+               v->init && v->init->cv && sc_->shaders.size() == 1;
+    }
     std::map<const ConstVal*, std::string> constArrays_;
     std::map<std::string, std::string> constArrayByText_;
     std::string constArrayDecls_;
@@ -1168,6 +1175,7 @@ std::string Emitter::ex(const Expr* e) {
                     return "uint3(" + std::to_string(ls[0]) + "u, " + std::to_string(ls[1]) + "u, " + std::to_string(ls[2]) + "u)";
                 }
                 if (v->type.isOpaque() && !(P->handleTable >= 0 && v->type.isHandle())) fail("opaque variable '" + v->name + "' used as a value");
+                if (constantTable(v)) return constArray(v->type, *v->init->cv);
                 if (v->constVal && v->q.storage == Storage::Const && !v->param) {
                     if (v->type.isArray()) return constArray(v->type, *v->constVal);
                     size_t i = 0;
@@ -3063,7 +3071,7 @@ void Emitter::emitBody(Stage s, std::string& o, const std::string& preG, const s
     for (auto* v : sc_->globals) {
         if (declared.count(v->name)) continue;
         declared.insert(v->name);
-        if (v->q.storage == Storage::Uniform || v->q.storage == Storage::Buffer) continue;
+        if (v->q.storage == Storage::Uniform || v->q.storage == Storage::Buffer || constantTable(v)) continue;
         if (v->q.storage == Storage::TaskPayload) {
             payloadDecl += "    " + mt(v->type) + " g_" + v->name + ";\n";
             continue;
@@ -3145,7 +3153,7 @@ void Emitter::emitBody(Stage s, std::string& o, const std::string& preG, const s
     for (auto* v : sc_->globals) {
         if (!v->init || declared.count(v->name)) continue;
         declared.insert(v->name);
-        if (v->q.storage == Storage::Uniform) continue;
+        if (v->q.storage == Storage::Uniform || constantTable(v)) continue;
         initBody += "        " + varName(v) + " = " + ex(v->init) + ";\n";
     }
     init = "    void mgl_init() {\n";
