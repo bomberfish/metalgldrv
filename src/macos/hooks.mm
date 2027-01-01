@@ -693,6 +693,7 @@ Java_ca_bomberfish_metalgldrv_fabric_LiveSettings_update(JNIEnv* env, jobject, j
         return slot.load(std::memory_order_relaxed);
     };
     if (name == "PRESENTATION") return edit(live::presentation, live::VSync);
+    if (name == "COLORSPACE") return macos::viewColorOverride(value);
     if (name == "MAX_FPS") return edit(live::maxFPS, 1000);
     if (name == "LOG") return edit(g_logLevel, LOG_TRACE);
     if (name == "HITCH_MS") {

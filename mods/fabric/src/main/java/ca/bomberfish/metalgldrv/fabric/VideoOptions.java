@@ -103,7 +103,7 @@ final class VideoOptions {
                     "Limits displayed frames per second. Minecraft has a separate rendering limit."),
             resolution(),
             toggle("USE_METALFX", "MetalFX upscaling", false, Timing.LIVE, "Upscale a lower resolution image to the display's pixel size."),
-            choices("COLORSPACE", "Color space", "Display|sRGB|Display P3|Untagged", "display|srgb|displayp3|none", 0, Timing.RESTART,
+            choices("COLORSPACE", "Color space", "Display|sRGB|Display P3|Untagged", "display|srgb|displayp3|none", 0, Timing.LIVE,
                     "Display follows the current screen. Choose a specific color space if a shader pack targets it."))),
         new Group("Driver", List.of(
             toggle("enabled", "Enable metalgldrv", true, Timing.RESTART, "Use the bundled Metal driver for OpenGL on macOS."),
@@ -170,7 +170,10 @@ final class VideoOptions {
         changes.forEach((option, index) -> {
             if (!option.restart()) {
                 String value = option.values[index];
-                int live = option.key.equals("spoof_shader_os") || option.key.equals("TESS_PASS1") ? index : Integer.parseInt(value);
+                int live = switch (option.key) {
+                    case "spoof_shader_os", "TESS_PASS1", "COLORSPACE" -> index;
+                    default -> Integer.parseInt(value);
+                };
                 LiveSettings.apply(option.key, live, value);
             }
         });

@@ -47,7 +47,7 @@ public class VideoSettingsTest {
                     String expected = new String[]{"MC_OS_WINDOWS", "MC_OS_LINUX", "MC_OS_UNKNOWN", null}[i];
                     check(java.util.Objects.equals(ShaderOs.define(), expected), "Iris OS");
                 } else {
-                    int expected = key.equals("TESS_PASS1") ? i : Integer.parseInt(option.values()[i]);
+                    int expected = key.equals("TESS_PASS1") || key.equals("COLORSPACE") ? i : Integer.parseInt(option.values()[i]);
                     if (key.equals("LAZY_COMPILE")) expected = 1; // JVM override from run.sh
                     check(LiveSettings.update(key, -1) == expected, key + " live value at " + i);
                 }

@@ -18,6 +18,9 @@ namespace mgl::macos {
 // that wrap Apple's CGL handles keep Apple's implementation.
 void installNSOpenGLHooks();
 
+// Change the color tag on attached views. Pass -1 to read the current override.
+int viewColorOverride(int value);
+
 // Display of the window whose view one of our NSOpenGLContexts (with this CGL
 // context) is attached to; 0 when unknown or off the main thread.
 CGDirectDisplayID displayOfContext(CGLContextObj cgl);

@@ -19,6 +19,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#include <atomic>
 #include <mutex>
 #include <unordered_map>
 #include "gl/winsys.h"
@@ -323,22 +324,36 @@ BACKING_CONV(view_pointToBacking, NSPoint, true)
 BACKING_CONV(view_pointFromBacking, NSPoint, false)
 #undef BACKING_CONV
 
+enum ColorTag { FollowScreen, SRGB, DisplayP3, Untagged };
+std::atomic<int> colorOverride{-1};
+
 // The color space the layer's pixels are tagged with. Apple's NSOpenGL drawables aren't
 // color matched: their pixels go to the display as they are, and games rely on it (e.g. Iris
 // shaders' "Display P3" output for wide-gamut Macs). Tag the layer with the screen's own space
 // to match; an untagged layer would be matched from sRGB and look washed out.
 // METALGLDRV_COLORSPACE=srgb|displayp3|none overrides ("display", the default, follows the screen).
 CGColorSpaceRef layerColorSpace(NSView* view) {
-    static const char* mode = [] {
+    static const auto initial = [] {
         const char* v = getenv("METALGLDRV_COLORSPACE");
-        return v && *v ? v : "display";
+        if (v && !strcmp(v, "srgb")) return SRGB;
+        if (v && !strcmp(v, "displayp3")) return DisplayP3;
+        if (v && !strcmp(v, "none")) return Untagged;
+        return FollowScreen;
     }();
-    if (!strcmp(mode, "none")) return nullptr;
-    if (!strcmp(mode, "srgb")) return CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    if (!strcmp(mode, "displayp3")) return CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3);
+    int mode = colorOverride.load();
+    if (mode < 0) mode = initial;
+    if (mode == Untagged) return nullptr;
+    if (mode == SRGB) return CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (mode == DisplayP3) return CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3);
     NSScreen* screen = view.window.screen ?: NSScreen.mainScreen;
     CGColorSpaceRef cs = screen.colorSpace.CGColorSpace;
     return cs ? CGColorSpaceRetain(cs) : nullptr;
+}
+
+void tagLayer(NSView* view, CAMetalLayer* layer) {
+    CGColorSpaceRef cs = layerColorSpace(view);
+    if (!(cs && layer.colorspace && CFEqual(cs, layer.colorspace)) && cs != layer.colorspace) layer.colorspace = cs;
+    if (cs) CGColorSpaceRelease(cs);
 }
 
 // Lays the view's CAMetalLayer over the view: its bounds, at the backing scale when the
@@ -357,9 +372,7 @@ void layoutViewLayer(NSView* view, CAMetalLayer* layer) {
     [CATransaction setDisableActions:YES];
     if (!CGRectEqualToRect(layer.frame, parent.bounds)) layer.frame = parent.bounds;
     if (layer.contentsScale != scale) layer.contentsScale = scale;
-    CGColorSpaceRef cs = layerColorSpace(view);
-    if (!(cs && layer.colorspace && CFEqual(cs, layer.colorspace)) && cs != layer.colorspace) layer.colorspace = cs;
-    if (cs) CGColorSpaceRelease(cs);
+    tagLayer(view, layer);
     [CATransaction commit];
 }
 
@@ -555,6 +568,34 @@ void ctx_createTexture(id self, SEL _cmd, GLenum target, NSView* view, GLenum fo
 }  // namespace
 
 namespace mgl::macos {
+
+int viewColorOverride(int value) {
+    if (value < 0 || value > Untagged) return colorOverride.load();
+    if (colorOverride.exchange(value) == value) return value;
+    // A game can apply options on the render thread while AppKit waits for it.
+    // Queue the change without blocking that thread or polling on every frame.
+    auto refresh = ^{
+        @autoreleasepool {
+            NSMutableSet* views = [NSMutableSet set];
+            {
+                std::lock_guard<std::mutex> lock(g_mutex);
+                for (auto& [obj, st] : g_contexts) {
+                    NSView* view = objc_loadWeakRetained(&st->view);
+                    if (view) [views addObject:[view autorelease]];
+                }
+            }
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            for (NSView* view in views) {
+                if (MGLViewSurface* vs = objc_getAssociatedObject(view, &kViewSurfaceKey)) tagLayer(view, vs->layer);
+            }
+            [CATransaction commit];
+        }
+    };
+    if ([NSThread isMainThread]) refresh();
+    else dispatch_async(dispatch_get_main_queue(), refresh);
+    return value;
+}
 
 CGDirectDisplayID displayOfContext(CGLContextObj cgl) {
     if (![NSThread isMainThread]) return 0;  // NSWindow.screen is main-thread only
