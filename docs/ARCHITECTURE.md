@@ -96,6 +96,12 @@ sRGB-capable. Not supported: accumulation/aux/stereo/float pixel formats,
 * `glClear` is folded into render-pass load actions when nothing has been drawn
   yet; otherwise (scissor/masks/mid-pass) a quad clear is drawn.
 
+Multiview draws use Metal vertex amplification. Each amplification maps to the
+same viewport and a different relative slice. The attachment supplies its own
+base slice. An implicit multisample attachment owns a temporary renderbuffer
+with one slice per view. Pass stores resolve into the requested single-sample
+texture mip. Full clears skip the load blits.
+
 ## Binding model
 Each linked program owns an *argument buffer* of 8-byte slots (layout chosen by
 the linker, `glsl::Reflection::slots`): UBO/SSBO/atomic-counter GPU addresses,
@@ -108,6 +114,16 @@ running under Rosetta: tests/bench/draw_bench.cpp measures it). Argument-table
 buffer indices: 0 = slots, 1 = `MGLSys` (per-draw system values), 2..17 =
 vertex buffer bindings (stage_in with dynamic strides), 30 = current generic
 attribute values (constant step), 18..21 xfb, 22+ multi-pass scratch.
+
+With bindless enabled the linker allocates handle slots and a descriptor
+table pointer. Each 32-byte descriptor contains Metal texture and sampler IDs,
+LOD state and image sample information. Changes to residency invalidate the
+context cache. Dropping views advances a device-wide generation so shared
+contexts rebuild tables after storage migration. Fragment interlock gives
+the fragment argument buffer a device address space and a raster order group.
+The software depth-bounds variant uses buffer 25 for the stored depth texture
+and bounds. See [optional rendering features](extensions.md#optional-rendering-features)
+for switches, costs and limitations.
 
 For indexed triangle multi-draws such as Sodium terrain, `classicBatchable` in
 `draw.mm` checks whether all sections can share those bindings. Metal still
@@ -332,6 +348,9 @@ encoders for `glLineWidth` (1..16, as Apple's GL; otherwise lines are 1 pixel an
 without `GL_TEXTURE_CUBE_MAP_SEAMLESS` (otherwise the shader keeps those lookups inside the face). Built in with the CMake option `MGL_PRIVATE_API` (default ON; App
 Store review rejects private API, so apps shipped there turn it off), used unless `METALGLDRV_MORALLY_WRONG=0`, and
 each call checks that the object implements the selector.
+The public Metal 4 depth-bounds command requires a separate capability check.
+The driver probes the private device selector `supportsDepthBoundsTesting`
+when private API is enabled. Unsupported devices never receive that command.
 
 ## Environment variables
 Read by the driver at startup (`envFlag`/`envInt` in `src/util/log.mm`, or `getenv`).
@@ -352,6 +371,8 @@ Read by the driver at startup (`envFlag`/`envInt` in `src/util/log.mm`, or `gete
     context. By default only robust-access contexts pay for the size checks
     (GL leaves these reads undefined otherwise); they cost ~35% on a
     fetch-bound shader.
+  * On pre-Apple10 GPUs, MIN/MAX reduction uses an extra shader variant
+    with nearest-filtered taps for the contributing texels and mip levels.
   * Multisample images: `GL_MAX_IMAGE_SAMPLES` / `gl_MaxImageSamples` = 4
     (0 by default). `image2DMS[Array]` bind a per-sample 2D-array shadow
     (slice = layer * samples + sample). Each draw/dispatch copies the texture

@@ -5,6 +5,62 @@ Apple's own extensions, so code written against Apple's OpenGL runs unchanged, a
 extensions that games from the fixed-function and early-shader era look for. Each has a test in
 `tests/host/` (`test_extensions.cpp`, `test_compat.cpp`, `test_arb_program.cpp`).
 
+## Optional rendering features
+
+The driver detects hardware features when it creates the Metal device. Set environment
+variables before starting the application. The table describes the runtime extension
+list. The standalone `glslc` can also validate shaders that request these extensions.
+
+| Feature | Availability | Behavior |
+|---|---|---|
+| `GL_ARB_fragment_shader_interlock` | Metal raster order groups | Pixel and sample declarations, ordered and unordered. Metal orders the whole fragment's resource accesses. |
+| `GL_OVR_multiview` and `GL_OVR_multiview2` | Metal vertex amplification count 2 | Draw to one or two consecutive array slices. Vertex and fragment shaders can read `gl_ViewID_OVR`. |
+| `GL_OVR_multiview_multisampled_render_to_texture` | Same as multiview | Resolve 2× or 4× samples per view into a single-sample texture array, including the specified mip and base layer. |
+| `GL_EXT_multisampled_render_to_texture` | All modes | Implicit resolve for color attachment zero of a 2D texture or cube face. |
+| `GL_ARB_texture_filter_minmax` | Apple10 natively, older devices with `METALGLDRV_STRICT=1` or `2` | The software path selects texels and mip levels for MIN/MAX on floating-point and normalized color formats. |
+| `GL_EXT_depth_bounds_test` | Native when the device query confirms support. Otherwise opt in with `METALGLDRV_EXPERIMENTAL_DEPTH_BOUNDS=1` | Tests stored depth inclusively. The fallback snapshots the depth buffer and reuses it across read-only draws. |
+| `GL_ARB_bindless_texture` | `METALGLDRV_EXPERIMENTAL_BINDLESS=1` | Texture, texture/sampler and image handles with per-context residency. Tested with GLSL uniforms, buffer blocks, local sampler values, vertex attributes and image stores. |
+| `GL_EXT_direct_state_access` | `METALGLDRV_EXPERIMENTAL_EXT_DSA=1` | Legacy texture, multitexture, buffer, framebuffer, renderbuffer, matrix, vertex array, uniform and ARB assembly program operations. |
+
+### Limits and costs
+
+* Interlock synchronizes overlapping fragments at a screen location. Two disjoint
+  pixels writing to the same voxel still need atomics or a different synchronization scheme.
+* The view count in `layout(num_views=2) in;` must match the framebuffer. Attach
+  a single layer for readback. A full clear avoids reloading resolved images. A later
+  render pass can replicate the resolved value across samples, so individual samples
+  need not survive a flush. The maximum remains 4× on the M4 Pro.
+* Software min/max uses an isotropic filter footprint. Anisotropy, cube corners,
+  sparse lookups and coarse derivatives can differ from hardware. Query
+  `GL_TEXTURE_REDUCTION_MODE_ARB` per format. The fallback excludes depth/stencil
+  and integer formats.
+* Software depth bounds targets non-layered draws with read-only depth. It sees
+  pre-draw depth when several primitives in a draw write the same pixel. It does
+  not cover tessellation, mesh shaders or post-depth-coverage prepasses. Early
+  tests and stencil side effects may differ. Each depth-writing draw invalidates
+  the cached copy. Full-range or disabled bounds need no copy.
+* Bindless uses a GPU descriptor table indexed by handle. Immutable texture-only
+  tables can be reused within a command buffer. Image access, texture-unit
+  fallbacks, views and buffer textures require fresh descriptors. Nested opaque
+  aggregates, stage interfaces and mixed storage types have limited test coverage.
+* The legacy DSA switch controls advertising. Entry points are available for
+  applications that load them directly. Vendor dependencies such as NV integer
+  program parameters, coverage sampling and texture renderbuffers are outside
+  this implementation. Core and ARB direct state access remain available separately.
+* `GL_ARB_shader_clock` remains unavailable. This Metal toolchain has no supported
+  per-invocation timestamp source.
+
+### Reproduce the targeted tests
+
+After building the test target, run the following from the checkout.
+
+```sh
+METALGLDRV_STRICT=2 METALGLDRV_EXPERIMENTAL_BINDLESS=1 \
+METALGLDRV_EXPERIMENTAL_DEPTH_BOUNDS=1 METALGLDRV_EXPERIMENTAL_EXT_DSA=1 \
+MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 build/tests/mgltest \
+    bindless interlock depth_bounds minmax multiview multisampled_render legacy_dsa
+```
+
 ## Apple (`GL_APPLE_*`)
 
 All of Apple's OpenGL extensions, including two older ones its current driver no longer lists:
