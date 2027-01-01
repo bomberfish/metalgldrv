@@ -102,6 +102,7 @@ ProgramVariant* PipelineCache::variant(ProgramObj* prog, const glsl::VariantKey&
                     NSArray* parts = [blk componentsSeparatedByString:@"\n----\n"];
                     if (parts.count != 2) continue;
                     std::string from = [parts[0] UTF8String], to = [parts[1] UTF8String];
+                    if (from.empty()) continue;
                     size_t at = msl.source.find(from);
                     if (at == std::string::npos) {
                         MGL_WARN("MSL override: pattern not found: %s", from.c_str());

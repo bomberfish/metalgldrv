@@ -490,3 +490,21 @@ TEST(program_queries_follow_relinks) {
     glDeleteProgram(p);
     CHECK_GL();
 }
+
+TEST(glsl_patch_empty_pattern) {
+    const char* key = "METALGLDRV_GLSL_PATCH";
+    const char* previous = getenv(key);
+    std::string saved = previous ? previous : "";
+    bool restore = previous != nullptr;
+    setenv(key, "=>bad;;old=>new;;erase=>", 1);
+    GLuint s = glCreateShader(GL_VERTEX_SHADER);
+    const char* source = "old eraseold";
+    glShaderSource(s, 1, &source, nullptr);
+    if (restore) setenv(key, saved.c_str(), 1);
+    else unsetenv(key);
+    char out[32] = {};
+    glGetShaderSource(s, sizeof out, nullptr, out);
+    CHECK(std::string(out) == "new new");
+    glDeleteShader(s);
+    CHECK_GL();
+}
