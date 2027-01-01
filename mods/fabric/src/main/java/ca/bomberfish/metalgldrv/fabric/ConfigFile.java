@@ -1,6 +1,7 @@
 package ca.bomberfish.metalgldrv.fabric;
 
 import java.io.IOException;
+import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -8,48 +9,72 @@ import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Properties;
 
-/**
- * Line-based editing of config/metalgldrv.properties for the config screen: values are read from and written to
- * their own `key=value` lines, so comments and the rest of the file stay as the user left them.
- */
+/** Parse settings once in file order and keep the original text of untouched properties and comments. */
 final class ConfigFile {
     private final Path file;
     private boolean readable = true;
-    private final List<String> lines = new ArrayList<>();
+    private record Entry(String text, String key, String value) {}
+    private final List<Entry> lines = new ArrayList<>();
 
     ConfigFile(Path file) {
         this.file = file;
         try {
-            if (Files.exists(file)) lines.addAll(Files.readAllLines(file, StandardCharsets.UTF_8));
-        } catch (IOException e) {
+            if (!Files.exists(file)) return;
+            var physical = Files.readAllLines(file, StandardCharsets.UTF_8);
+            Properties parsed = new Properties();
+            for (int i = 0; i < physical.size(); ++i) {
+                String line = physical.get(i);
+                String start = line.stripLeading();
+                if (start.isEmpty() || start.startsWith("#") || start.startsWith("!")) {
+                    lines.add(new Entry(line, null, null));
+                    continue;
+                }
+                int first = i;
+                while (i + 1 < physical.size() && continues(physical.get(i))) ++i;
+                if (first != i) line = String.join("\n", physical.subList(first, i + 1));
+                parsed.clear();
+                parsed.load(new StringReader(line));
+                String key = parsed.stringPropertyNames().stream().findFirst().orElse(null);
+                lines.add(key == null ? new Entry(line, null, null)
+                        : new Entry(line, canonical(key), parsed.getProperty(key)));
+            }
+        } catch (IOException | IllegalArgumentException e) {
             readable = false;
             Log.warn("couldn't read " + file + " (" + e + ")");
         }
     }
 
-    // Index of the active (uncommented) line setting `key` (case-insensitive), or -1.
+    private static boolean continues(String line) {
+        int i = line.length();
+        while (i > 0 && line.charAt(i - 1) == '\\') --i;
+        return (line.length() - i) % 2 != 0;
+    }
+
     private static String canonical(String key) {
-        if (!key.regionMatches(true, 0, "metalgldrv.", 0, 11)) return key;
-        return "METALGLDRV_" + key.substring(11).replace('.', '_').replace('-', '_');
+        if (key.regionMatches(true, 0, "metalgldrv.", 0, 11) || key.regionMatches(true, 0, "METALGLDRV_", 0, 11))
+            return "METALGLDRV_" + LiveSettings.driverName(key.substring(11));
+        return key;
+    }
+
+    Properties properties() {
+        Properties result = new Properties();
+        for (var entry : lines) if (entry.key != null) result.setProperty(entry.key, entry.value);
+        return result;
     }
 
     private int find(String key) {
+        String name = canonical(key);
         for (int i = lines.size() - 1; i >= 0; i--) {
-            String l = lines.get(i).trim();
-            if (l.isEmpty() || l.startsWith("#") || l.startsWith("!")) continue;
-            int eq = l.indexOf('=');
-            if (eq > 0 && canonical(l.substring(0, eq).trim()).equalsIgnoreCase(key)) return i;
+            if (name.equals(lines.get(i).key)) return i;
         }
         return -1;
     }
 
-    /** The value of `key`, or null when it isn't set. */
     String get(String key) {
         int i = find(key);
-        if (i < 0) return null;
-        String l = lines.get(i);
-        return l.substring(l.indexOf('=') + 1).trim();
+        return i < 0 ? null : lines.get(i).value.trim();
     }
 
     boolean isOn(String key) {
@@ -68,7 +93,7 @@ final class ConfigFile {
                 --i;
             }
         }
-        if (value != null) lines.add(i < 0 ? lines.size() : i, key + "=" + value);
+        if (value != null) lines.add(i < 0 ? lines.size() : i, new Entry(key + "=" + value, canonical(key), value));
     }
 
     boolean save() {
@@ -77,7 +102,7 @@ final class ConfigFile {
             Files.createDirectories(file.getParent());
             Path tmp = Files.createTempFile(file.getParent(), "metalgldrv", ".tmp");
             try {
-                Files.write(tmp, lines, StandardCharsets.UTF_8);
+                Files.write(tmp, lines.stream().map(Entry::text).toList(), StandardCharsets.UTF_8);
                 Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
             } finally {
                 Files.deleteIfExists(tmp);

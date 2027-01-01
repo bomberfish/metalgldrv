@@ -116,17 +116,13 @@ bool Device::init() {
 int parseAccuracyLevel() {
     int strict = parseStrictLevel(getenv("METALGLDRV_STRICT"));
     if (strict > 0) return strict;  // accuracy wins over speed
-    auto on = [](const char* n) {
-        const char* v = getenv(n);
-        return v && *v && strcmp(v, "0") && strcasecmp(v, "false") && strcasecmp(v, "no");
-    };
-    if (on("METALGLDRV_SPEEDDEMON")) return -2;
-    if (on("METALGLDRV_TURBOHAX")) return -1;
+    if (envFlag("METALGLDRV_SPEEDDEMON")) return -2;
+    if (envFlag("METALGLDRV_TURBOHAX")) return -1;
     return 0;
 }
 
 int parseStrictLevel(const char* v) {
-    if (!v || !*v || !strcmp(v, "0") || !strcasecmp(v, "false") || !strcasecmp(v, "no")) return 0;
+    if (!parseFlag(v)) return 0;
     if (!strcasecmp(v, "super") || !strcasecmp(v, "superstrict") || !strcasecmp(v, "super-strict")) return 2;
     int n = atoi(v);
     return n >= 2 ? 2 : 1;

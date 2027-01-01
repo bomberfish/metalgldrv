@@ -61,11 +61,12 @@ void logf(int level, const char* fmt, ...) {
     os_log_with_type(mglLog(), t, "[%{public}s] %{public}s", tags[level], buf);
 }
 
-bool envFlag(const char* name, bool def) {
-    const char* v = getenv(name);
+bool parseFlag(const char* v, bool def) {
     if (!v || !*v) return def;
-    return !(strcmp(v, "0") == 0 || strcasecmp(v, "false") == 0 || strcasecmp(v, "no") == 0);
+    return !(strcmp(v, "0") == 0 || strcasecmp(v, "false") == 0 || strcasecmp(v, "no") == 0 || strcasecmp(v, "off") == 0);
 }
+
+bool envFlag(const char* name, bool def) { return parseFlag(getenv(name), def); }
 
 static std::atomic<uint32_t> g_envEpoch{1};
 

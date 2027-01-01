@@ -3,7 +3,6 @@ package ca.bomberfish.metalgldrv.fabric;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.io.Reader;
 import java.io.Writer;
 import java.lang.reflect.Method;
 import java.net.JarURLConnection;
@@ -199,7 +198,6 @@ final class Bootstrap {
         "");
 
     private Properties loadConfig() {
-        Properties p = new Properties();
         Path file = configDir.resolve(CONFIG_FILE);
         try {
             if (!Files.exists(file)) {
@@ -209,13 +207,11 @@ final class Bootstrap {
                 }
                 Log.info("wrote default config " + file);
             }
-            try (Reader r = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
-                p.load(r);
-            }
+            return new ConfigFile(file).properties();
         } catch (Exception e) {
             Log.warn("couldn't read " + file + " (" + e + "); using defaults");
         }
-        return p;
+        return new Properties();
     }
 
     // METALGLDRV_<NAME> / metalgldrv.<name> config entries become metalgldrv.<name> system
@@ -228,9 +224,8 @@ final class Bootstrap {
             if (prop.startsWith("metalgldrv.")) defined.add(LiveSettings.driverName(prop.substring(11)));
         }
         for (String key : cfg.stringPropertyNames()) {
-            if (!key.regionMatches(true, 0, "METALGLDRV_", 0, 11) &&
-                !key.regionMatches(true, 0, "metalgldrv.", 0, 11)) continue;
-            String name = LiveSettings.driverName(key.substring(11));
+            if (!key.startsWith("METALGLDRV_")) continue;
+            String name = key.substring(11);
             if (!name.isEmpty() && defined.add(name))
                 System.setProperty("metalgldrv." + name, cfg.getProperty(key).trim());
         }

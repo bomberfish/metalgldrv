@@ -11,6 +11,7 @@ extern std::atomic<int> g_logLevel;
 extern std::atomic<bool> g_logUnsupported;
 void logf(int level, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
 // Environment helpers (MGL_* variables)
+bool parseFlag(const char* value, bool def = false);
 bool envFlag(const char* name, bool def = false);
 int envInt(const char* name, int def);
 // envFlag for switches read on every draw: cached per thread until envChanged() (getenv scans the environment)

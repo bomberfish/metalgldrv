@@ -16,10 +16,14 @@ public class VideoSettingsTest {
         Path dir = Files.createDirectories(Path.of(args[0]));
         Path file = dir.resolve(Bootstrap.CONFIG_FILE);
         Files.writeString(file, "# keep this\nunknown=value\nmetalgldrv.mailbox=1\nMETALGLDRV_MAILBOX=1\n"
-                + "METALGLDRV_SWAP_INTERVAL=0\nMETALGLDRV_HITCH_MS=73\n");
+                + "METALGLDRV_SWAP-INTERVAL:1\nmetalgldrv.swap.interval 1\nMETALGLDRV_TESS_FAST=off\n"
+                + "metalgldrv.lazy-compile=0\nMETALGLDRV_SWAP_INTERVAL=\\\n    0\nMETALGLDRV_HITCH_MS=73\n");
         FakeLoader.install(new FakeLoader(dir, Set.of()));
         new MetalGLDrvPreLaunch().onPreLaunch();
         check("jni".equals(System.getProperty("metalgldrv.activation")), "driver unavailable");
+        check("0".equals(System.getProperty("metalgldrv.SWAP_INTERVAL")), "last alias did not win at startup");
+        check(LiveSettings.update("TESS_FAST", -1) == 0, "native driver ignored off");
+        check(LiveSettings.update("LAZY_COMPILE", -1) == 1, "launcher override lost");
         VideoOptions options = new VideoOptions(file);
         var present = VideoOptions.GROUPS.get(0).entries().get(0);
         check(present.read(options.read()) == 2, "swap interval override");
@@ -31,6 +35,7 @@ public class VideoSettingsTest {
         }
         String saved = Files.readString(file);
         check(!saved.contains("mailbox") && !saved.contains("MAILBOX") && !saved.contains("SWAP_INTERVAL"), "stale mode");
+        check(!saved.contains("SWAP-INTERVAL") && !saved.contains("swap.interval") && !saved.contains("    0"), "stale alias");
         check(saved.contains("METALGLDRV_HITCH_MS=73"), "unrelated custom setting lost");
 
         Set<String> ids = new HashSet<>();

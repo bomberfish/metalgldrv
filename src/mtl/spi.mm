@@ -14,8 +14,7 @@ namespace mgl::spi {
 bool enabled() {
 #if METALGLDRV_PRIVATE_API
     static const bool on = [] {
-        const char* v = getenv("METALGLDRV_MORALLY_WRONG");
-        bool off = v && (!strcmp(v, "0") || !strcasecmp(v, "false") || !strcasecmp(v, "no"));
+        bool off = !envFlag("METALGLDRV_MORALLY_WRONG", true);
         MGL_INFO("private Metal API %s", off ? "disabled (METALGLDRV_MORALLY_WRONG=0)" : "enabled");
         return !off;
     }();
