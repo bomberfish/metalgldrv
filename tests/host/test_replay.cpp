@@ -56,7 +56,7 @@ static void packPos(float x, float y, float z, uint32_t out[2]) {
     out[1] = (v[0] & 0x3ff) | (v[1] & 0x3ff) << 10 | (v[2] & 0x3ff) << 20;
 }
 
-static float drawTerrain(const std::string& vs, const std::string& fs) {
+static float drawTerrain(const std::string& vs, const std::string& fs, float* rightDepth = nullptr) {
     GLuint p = compileLink(vs, fs);
     glUseProgram(p);
     float id[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
@@ -70,10 +70,14 @@ static float drawTerrain(const std::string& vs, const std::string& fs) {
     glUniform1f(glGetUniformLocation(p, "far"), 100);
     glUniform1f(glGetUniformLocation(p, "near"), 0.05f);
     glUniform1i(glGetUniformLocation(p, "tex"), 0);
+    glUniform1i(glGetUniformLocation(p, "gtexture"), 0);
+    glUniform1f(glGetUniformLocation(p, "iris_currentAlphaTest"), 0.1f);
+    glUniform2i(glGetUniformLocation(p, "atlasSize"), 16, 16);
     // every other sampler on its own (empty) unit, as in the game
     GLint nu = 0;
     glGetProgramiv(p, GL_ACTIVE_UNIFORMS, &nu);
-    for (int i = 0, unit = 1; i < nu; i++) {
+    int unit = 1;
+    for (int i = 0; i < nu; i++) {
         char name[256];
         GLint size;
         GLenum type;
@@ -81,7 +85,7 @@ static float drawTerrain(const std::string& vs, const std::string& fs) {
         bool sampler = (type >= GL_SAMPLER_1D && type <= GL_SAMPLER_2D_RECT_SHADOW) || type == GL_SAMPLER_2D_ARRAY ||
                        type == GL_SAMPLER_2D_ARRAY_SHADOW || type == GL_SAMPLER_CUBE_SHADOW || type == GL_INT_SAMPLER_2D ||
                        type == GL_UNSIGNED_INT_SAMPLER_2D;
-        if (sampler && strcmp(name, "tex") != 0) glUniform1i(glGetUniformLocation(p, name), unit++);
+        if (sampler && strcmp(name, "tex") != 0 && strcmp(name, "gtexture") != 0) glUniform1i(glGetUniformLocation(p, name), unit++);
     }
     GLuint ubo;
     glGenBuffers(1, &ubo);
@@ -92,6 +96,42 @@ static float drawTerrain(const std::string& vs, const std::string& fs) {
     if (bi != GL_INVALID_INDEX) {
         glUniformBlockBinding(p, bi, 0);
         glBindBufferBase(GL_UNIFORM_BUFFER, 0, ubo);
+    }
+    GLint times = glGetUniformLocation(p, "u_SectionTimeInfo");
+    if (times >= 0) {
+        GLuint tex;
+        glGenTextures(1, &tex);
+        glActiveTexture(GL_TEXTURE0 + unit);
+        glBindTexture(GL_TEXTURE_BUFFER, tex);
+        glTexBuffer(GL_TEXTURE_BUFFER, GL_R32I, ubo);
+        glUniform1i(times, unit);
+    }
+    // Recent Iris builds put the camera and jitter parameters in uniform blocks.
+    GLuint binding = 1;
+    for (const char* name : {"iris_FrameUniforms", "u_Globals", "iris_SodiumPushConstants"}) {
+        GLuint block = glGetUniformBlockIndex(p, name);
+        if (block == GL_INVALID_INDEX) continue;
+        GLint bytes;
+        glGetActiveUniformBlockiv(p, block, GL_UNIFORM_BLOCK_DATA_SIZE, &bytes);
+        std::vector<float> data((bytes + 3) / 4, 0.0f);
+        for (GLuint i = 0; i < (GLuint)nu; ++i) {
+            GLint owner, offset, size;
+            glGetActiveUniformsiv(p, 1, &i, GL_UNIFORM_BLOCK_INDEX, &owner);
+            if (owner != (GLint)block) continue;
+            glGetActiveUniformsiv(p, 1, &i, GL_UNIFORM_OFFSET, &offset);
+            char field[256];
+            GLenum type;
+            glGetActiveUniform(p, i, sizeof field, nullptr, &size, &type, field);
+            if (offset < 0 || offset >= bytes) continue;
+            if (type == GL_FLOAT_MAT4 && offset + 64 <= bytes) memcpy(&data[offset / 4], id, sizeof id);
+            if (strstr(field, "viewWidth") || strstr(field, "viewHeight")) data[offset / 4] = 64;
+        }
+        GLuint buffer;
+        glGenBuffers(1, &buffer);
+        glBindBuffer(GL_UNIFORM_BUFFER, buffer);
+        glBufferData(GL_UNIFORM_BUFFER, bytes, data.data(), GL_STATIC_DRAW);
+        glUniformBlockBinding(p, block, binding);
+        glBindBufferBase(GL_UNIFORM_BUFFER, binding++, buffer);
     }
     // opaque white texture
     GLuint t;
@@ -141,7 +181,10 @@ static float drawTerrain(const std::string& vs, const std::string& fs) {
     ia("a_LightAndData", 4, GL_UNSIGNED_BYTE, 16);
     ia("mc_Entity", 1, GL_UNSIGNED_INT, 20);
     ia("iris_Normal", 1, GL_UNSIGNED_INT, 24);
-    fa("mc_midTexCoord", 2, GL_UNSIGNED_SHORT, false, 28);
+    if (vs.find("uvec2 mc_midTexCoord") != std::string::npos)
+        ia("mc_midTexCoord", 2, GL_UNSIGNED_SHORT, 28);
+    else
+        fa("mc_midTexCoord", 2, GL_UNSIGNED_SHORT, false, 28);
     uint32_t idx[6] = {0, 1, 2, 2, 1, 3};
     glGenBuffers(1, &ib);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ib);
@@ -198,6 +241,7 @@ static float drawTerrain(const std::string& vs, const std::string& fs) {
     fprintf(stderr, "  opaque side depth %f color %d,%d,%d,%d; transparent side depth %f color %d,%d,%d,%d\n", d, c[0], c[1], c[2],
             c[3], dr, c2[0], c2[1], c2[2], c2[3]);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (rightDepth) *rightDepth = dr;
     return d;
 }
 
@@ -234,7 +278,13 @@ TEST(replay_iris_terrain) {
             fprintf(stderr, "variant %s => %s\n", n.c_str(), d < 0.99f ? "GOOD" : "BAD");
         }
     }
-    float d1 = drawTerrain(vs, fs);
+    float rightDepth;
+    float d1 = drawTerrain(vs, fs, &rightDepth);
+    // The same terrain program can be captured with or without Iris alpha testing.
+    if (const char* cutout = getenv("METALGLDRV_REPLAY_CUTOUT")) {
+        CHECK(d1 > 0.499f && d1 < 0.501f);
+        CHECK(atoi(cutout) ? rightDepth == 1.0f : (rightDepth > 0.499f && rightDepth < 0.501f));
+    }
     std::string fs2 = fs;
     size_t at = fs2.find("if (color.a <= 0.5f) discard;");
     if (at != std::string::npos) fs2.replace(at, strlen("if (color.a <= 0.5f) discard;"), "if (color.a <= 0.5f) return;");
