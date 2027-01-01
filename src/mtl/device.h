@@ -53,6 +53,7 @@ struct DeviceCaps {
     uint32_t maxThreadgroupMemory = 32768;
     bool hasFamilyApple9 = false;
     bool bcCompression = false;
+    bool rasterOrderGroups = false;
     bool samplerReduction = false;  // MTLSamplerDescriptor.reductionMode honored (ARB_texture_filter_minmax)
     bool programmableBlending = false;  // fragment functions read color attachments (KHR_blend_equation_advanced)
     bool sparse = false;  // placement sparse textures/buffers (ARB_sparse_texture*, ARB_sparse_buffer)

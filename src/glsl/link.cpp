@@ -302,6 +302,9 @@ void Linker::collectStage(Stage s) {
             if (l.spacing) d.spacing = l.spacing;
             if (l.order) d.order = l.order;
             if (l.pointMode) d.pointMode = true;
+            if (l.interlockLayout && d.interlockLayout) error("multiple fragment interlock layout declarations");
+            if (l.interlockLayout) d.interlockLayout = l.interlockLayout;
+            if (l.interlock) d.interlock = true;
             if (l.earlyFragmentTests) d.earlyFragmentTests = true;
             if (l.postDepthCoverage) d.postDepthCoverage = true;
             d.blendSupport |= l.blendSupport;

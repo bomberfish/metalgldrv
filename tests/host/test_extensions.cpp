@@ -1191,3 +1191,83 @@ TEST(bindless_image_and_vertex) {
     glDeleteProgram(p);
     CHECK_GL();
 }
+
+TEST(fragment_interlock_order) {
+    if (!hasExtension("GL_ARB_fragment_shader_interlock")) return;
+    const char* vs = R"(#version 450 core
+        flat out uint n;
+        void main() {
+            n = uint(gl_InstanceID);
+            gl_Position = vec4((gl_VertexID == 1 ? 3 : -1), (gl_VertexID == 2 ? 3 : -1), 0, 1);
+        })";
+    const char* fs = R"(#version 450 core
+        #extension GL_ARB_fragment_shader_interlock : require
+        layout(pixel_interlock_ordered) in;
+        layout(std430, binding=0) coherent buffer Results { uint seq[]; };
+        layout(binding=0, r32ui) coherent uniform uimage2D counts;
+        flat in uint n;
+        out vec4 color;
+        void main() {
+            ivec2 xy = ivec2(gl_FragCoord.xy);
+            int i = xy.y*16 + xy.x;
+            beginInvocationInterlockARB();
+            uint a = seq[i], b = imageLoad(counts, xy).x;
+            seq[i] = a == n ? n+1u : 999u;
+            imageStore(counts, xy, uvec4(b == n ? n+1u : 999u));
+            endInvocationInterlockARB();
+            color = vec4(1);
+        })";
+    GLuint p = compileProgram(vs, fs), vao, t, buf;
+    glUseProgram(p);
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    GLuint zero[256] = {}, a[256] = {}, b[256] = {};
+    glCreateTextures(GL_TEXTURE_2D, 1, &t);
+    glTextureStorage2D(t, 1, GL_R32UI, 16, 16);
+    glTextureSubImage2D(t, 0, 0, 0, 16, 16, GL_RED_INTEGER, GL_UNSIGNED_INT, zero);
+    glBindImageTexture(0, t, 0, GL_FALSE, 0, GL_READ_WRITE, GL_R32UI);
+    glCreateBuffers(1, &buf);
+    glNamedBufferData(buf, sizeof zero, zero, GL_DYNAMIC_DRAW);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buf);
+    glViewport(0, 0, 16, 16);
+    glDrawArraysInstanced(GL_TRIANGLES, 0, 3, 64);
+    glMemoryBarrier(GL_ALL_BARRIER_BITS);
+    glGetNamedBufferSubData(buf, 0, sizeof a, a);
+    glGetTextureImage(t, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, sizeof b, b);
+    for (int i = 0; i < 256; i++) {
+        CHECK_EQ(a[i], 64u);
+        CHECK_EQ(b[i], 64u);
+        if (a[i] != 64 || b[i] != 64) break;
+    }
+    glDeleteBuffers(1, &buf);
+    glDeleteTextures(1, &t);
+    glDeleteVertexArrays(1, &vao);
+    glUseProgram(0);
+    glDeleteProgram(p);
+    CHECK_GL();
+}
+
+TEST(fragment_interlock_validation) {
+    if (!hasExtension("GL_ARB_fragment_shader_interlock")) return;
+    auto valid = [](const char* body, GLenum stage = GL_FRAGMENT_SHADER) {
+        const char* src[] = {"#version 450 core\n#extension GL_ARB_fragment_shader_interlock : require\n", body};
+        GLuint s = glCreateShader(stage);
+        glShaderSource(s, 2, src, nullptr);
+        glCompileShader(s);
+        GLint ok = 0;
+        glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+        glDeleteShader(s);
+        return ok;
+    };
+    const char* pair = "void main() { { beginInvocationInterlockARB(); endInvocationInterlockARB(); } }";
+    CHECK(valid(pair));
+    CHECK(!valid(pair, GL_VERTEX_SHADER));
+    CHECK(valid("layout(sample_interlock_unordered) in; void main() { beginInvocationInterlockARB(); endInvocationInterlockARB(); }"));
+    CHECK(!valid("layout(pixel_interlock_ordered, pixel_interlock_unordered) in; void main() {}"));
+    CHECK(!valid("void main() { beginInvocationInterlockARB(); }"));
+    CHECK(!valid("void main() { endInvocationInterlockARB(); beginInvocationInterlockARB(); }"));
+    CHECK(!valid("void main() { if (true) { beginInvocationInterlockARB(); endInvocationInterlockARB(); } }"));
+    CHECK(!valid("void main() { return; beginInvocationInterlockARB(); endInvocationInterlockARB(); }"));
+    CHECK(!valid("void f() { beginInvocationInterlockARB(); endInvocationInterlockARB(); } void main() {}"));
+    CHECK_GL();
+}

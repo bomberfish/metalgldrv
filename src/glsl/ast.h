@@ -87,6 +87,8 @@ struct Layout {
     uint32_t spacing = 0, order = 0;
     bool pointMode = false;
     bool originUpperLeft = false, pixelCenterInteger = false, earlyFragmentTests = false;
+    int interlockLayout = 0;  // ordered/unordered, pixel/sample
+    bool interlock = false;   // a matched critical section in main
     bool postDepthCoverage = false;  // ARB_post_depth_coverage (super strict only; implies early fragment tests)
     uint32_t depthLayout = 0;  // 0 none, 1 any, 2 greater, 3 less, 4 unchanged
     std::string format;        // image format qualifier

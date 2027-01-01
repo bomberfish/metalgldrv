@@ -75,6 +75,7 @@ struct DeviceExtension {
 };
 const DeviceExtension kDeviceExtensions[] = {
     {"GL_ARB_bindless_texture", true, [](const DeviceCaps&) { return envFlag("METALGLDRV_EXPERIMENTAL_BINDLESS"); }},
+    {"GL_ARB_fragment_shader_interlock", true, [](const DeviceCaps& c) { return c.rasterOrderGroups; }},
     {"GL_ARB_texture_filter_minmax", false, [](const DeviceCaps& c) { return c.samplerReduction; }},
     {"GL_KHR_blend_equation_advanced", true, [](const DeviceCaps& c) { return c.programmableBlending; }},
     {"GL_KHR_blend_equation_advanced_coherent", false, [](const DeviceCaps& c) { return c.programmableBlending; }},

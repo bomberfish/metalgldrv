@@ -2968,7 +2968,8 @@ void Emitter::emitBody(Stage s, std::string& o, const std::string& preG, const s
         structs += "};\n";
     }
 
-    members += "    constant MGLArgs* A;\n    constant MGLSys* sys;\n";
+    members += (s == Stage::Fragment && sc_->inLayout.interlock) ? "    device " : "    constant ";
+    members += "MGLArgs* A;\n    constant MGLSys* sys;\n";
     std::string sharedDecl, payloadDecl;
     std::set<std::string> declared;
     for (auto* v : sc_->globals) {
@@ -4186,7 +4187,12 @@ inline uint2 mgl_fsr_comb(uint2 a, uint2 b, uint op) {
     if (sc_->inLayout.earlyFragmentTests || sc_->inLayout.postDepthCoverage) e += "[[early_fragment_tests]]\n";
     e += std::string("fragment ") + (anyOut ? "fs::Out" : "void") + " mgl_fs(";
     if (anyIn) e += "fs::In in [[stage_in]], ";
-    e += "constant MGLArgs& A [[buffer(0)]], constant MGLSys& sys [[buffer(1)]]" + params + ") {\n";
+    // Ordering must cover the argument buffer itself. Decorating only the
+    // indirectly accessed resources loses updates on Apple9. Metal requires
+    // a device pointer here. Order the entire shader even for unordered sections.
+    e += sc_->inLayout.interlock ? "device MGLArgs& A [[buffer(0), raster_order_group(0)]], "
+                                 : "constant MGLArgs& A [[buffer(0)]], ";
+    e += "constant MGLSys& sys [[buffer(1)]]" + params + ") {\n";
     e += "    fs::G g;\n    g.mgl_zero();\n    g.A = " + argsOf(Stage::Fragment) + ";\n    g.sys = &sys;\n" + copyIn;
     e += fsrPost;
     e += "    g.mgl_init();\n    g." + si.mainName + "();\n";
@@ -4682,7 +4688,12 @@ void Emitter::emitMesh(std::string& o) {
     std::string bi = workgroupBuiltins(Stage::Mesh, ls, params);
     std::string e = "[[mesh]] void mgl_ms(ms::MeshT mgl_mo, ";
     if (msi.hasPayload && hasTask) e += "const object_data ms::MGLPayload& mgl_pl [[payload]], ";
-    e += "constant MGLArgs& A [[buffer(0)]], constant MGLSys& sys [[buffer(1)]]" + params + ") {\n";
+    // Ordering must cover the argument buffer itself. Decorating only the
+    // indirectly accessed resources loses updates on Apple9. Metal requires
+    // a device pointer here. Order the entire shader even for unordered sections.
+    e += sc_->inLayout.interlock ? "device MGLArgs& A [[buffer(0), raster_order_group(0)]], "
+                                 : "constant MGLArgs& A [[buffer(0)]], ";
+    e += "constant MGLSys& sys [[buffer(1)]]" + params + ") {\n";
     e += "    threadgroup ms::MGLShared mgl_shared;\n";
     e += "    if (mgl_lidx == 0u) {\n        mgl_shared.mgl_nv = 0u;\n        mgl_shared.mgl_np = 0u;\n    }\n";
     e += "    threadgroup_barrier(mem_flags::mem_threadgroup);\n";
@@ -5863,7 +5874,8 @@ MSLOutput Emitter::run() {
             o += "struct MGLArgs {\n";
             const uint32_t meshStages = (1u << (int)Stage::Task) | (1u << (int)Stage::Mesh);
             for (int i = 0; i < ((stageMask_ & meshStages) ? (int)Stage::Count : kClassicStageCount); i++)
-                o += argsEmitted_[i] ? std::string("    constant ") + kStageNs[i] + "::MGLArgs* " + kStageNs[i] + ";\n"
+                o += argsEmitted_[i] ? std::string(i == (int)Stage::Fragment && SC(Stage::Fragment).inLayout.interlock ?
+                                                  "    device " : "    constant ") + kStageNs[i] + "::MGLArgs* " + kStageNs[i] + ";\n"
                                      : std::string("    ulong ") + kStageNs[i] + ";\n";
             o += "};\n\n";
         }

@@ -358,6 +358,8 @@ private:
     Expr* parseUnary();
     // Source nested deeper than this is rejected instead of overflowing the stack (Metal's compiler takes 256 brackets).
     int stmtDepth_ = 0, exprDepth_ = 0;
+    int flowDepth_ = 0;
+    bool inInterlock_ = false, mainReturned_ = false;
     struct Nesting {
         int& depth;
         Nesting(Parser& p, int& d, int limit) : depth(d) {
@@ -794,6 +796,12 @@ void Parser::parseLayout(Qualifiers& q) {
             if (binding && binding != value) fail("conflicting opaque uniform layouts");
             binding = value;
         }
+        else if (lid == "pixel_interlock_ordered" || lid == "pixel_interlock_unordered" ||
+                 lid == "sample_interlock_ordered" || lid == "sample_interlock_unordered") {
+            if (hasVal || !extEnabled("GL_ARB_fragment_shader_interlock") || sh_.stage != Stage::Fragment || L.interlockLayout)
+                fail("invalid fragment interlock qualifier");
+            L.interlockLayout = 1 + (lid.starts_with("sample") ? 2 : 0) + (lid.ends_with("unordered") ? 1 : 0);
+        }
         else if (lid == "early_fragment_tests") L.earlyFragmentTests = true;
         else if (lid == "post_depth_coverage" && opts_.superStrict()) {
             // ARB_post_depth_coverage is advertised in super strict mode only; elsewhere the qualifier stays an
@@ -837,6 +845,10 @@ int primitiveVertexCount(uint32_t prim) {
 
 void Parser::applyStageLayout(const Qualifiers& q) {
     const Layout& L = q.layout;
+    if (L.interlockLayout) {
+        if (q.storage != Storage::In || sh_.inLayout.interlockLayout) fail("expected a single fragment interlock input layout");
+        sh_.inLayout.interlockLayout = L.interlockLayout;
+    }
     if (q.storage == Storage::Uniform) {
         if (L.samplerBinding) defaultUbo_.layout.samplerBinding = L.samplerBinding;
         if (L.imageBinding) defaultUbo_.layout.imageBinding = L.imageBinding;
@@ -1646,6 +1658,7 @@ void Parser::parseDeclarators(Qualifiers q, const Type& baseT, std::string name,
         }
         if (global && !preamble_ && (q.storage == Storage::In || q.storage == Storage::Out))
             checkComponent(t, q.layout.component, q.layout.location >= 0, ln);
+        if (q.layout.interlockLayout) fail("fragment interlock layout is a stage declaration");
         Qualifiers vq = q;
         if (global && !preamble_) {
             if (vq.storage == Storage::Out && vq.layout.xfbBuffer < 0) vq.layout.xfbBuffer = xfbCurBuffer_;
@@ -1817,6 +1830,7 @@ void Parser::parseFunction(const Qualifiers& q, const Type& ret, const std::stri
     Function* saved = curFn_;
     curFn_ = f;
     f->body = parseCompound(false);
+    if (inInterlock_) fail("missing endInvocationInterlockARB");
     curFn_ = saved;
     pop();
     GlobalDecl g;
@@ -1930,7 +1944,22 @@ Stmt* Parser::parseStatement() {
     if (isP("{")) return parseCompound(true);
     if (accept(";")) return S(SK::Empty);
     if (t.kind == PK::Ident) {
+        if ((t.text == "beginInvocationInterlockARB" || t.text == "endInvocationInterlockARB") &&
+            extEnabled("GL_ARB_fragment_shader_interlock")) {
+            if (sh_.stage != Stage::Fragment || !curFn_ || curFn_->name != "main" || flowDepth_ || mainReturned_)
+                fail("interlock calls must appear in fragment main outside control flow and before any return");
+            bool begin = t.text == "beginInvocationInterlockARB";
+            if (begin == inInterlock_ || sh_.inLayout.interlock) fail("invalid fragment interlock sequence");
+            inInterlock_ = begin;
+            if (!begin) sh_.inLayout.interlock = true;
+            p_++;
+            expect("(");
+            expect(")");
+            expect(";");
+            return S(SK::Empty);  // Metal orders the resources for the whole fragment
+        }
         if (acceptKw("if")) {
+            Nesting flow(*this, flowDepth_, 1000);
             Stmt* s = S(SK::If);
             s->line = ln;
             expect("(");
@@ -1949,6 +1978,7 @@ Stmt* Parser::parseStatement() {
             return s;
         }
         if (acceptKw("for")) {
+            Nesting flow(*this, flowDepth_, 1000);
             Stmt* s = S(SK::For);
             s->line = ln;
             expect("(");
@@ -1975,6 +2005,7 @@ Stmt* Parser::parseStatement() {
             return withCondVar(condVar, s);
         }
         if (acceptKw("while")) {
+            Nesting flow(*this, flowDepth_, 1000);
             Stmt* s = S(SK::While);
             s->line = ln;
             expect("(");
@@ -1991,6 +2022,7 @@ Stmt* Parser::parseStatement() {
             return withCondVar(condVar, s);
         }
         if (acceptKw("do")) {
+            Nesting flow(*this, flowDepth_, 1000);
             Stmt* s = S(SK::DoWhile);
             s->line = ln;
             loopDepth_++;
@@ -2008,6 +2040,7 @@ Stmt* Parser::parseStatement() {
             return s;
         }
         if (acceptKw("switch")) {
+            Nesting flow(*this, flowDepth_, 1000);
             Stmt* s = S(SK::Switch);
             s->line = ln;
             expect("(");
@@ -2058,6 +2091,7 @@ Stmt* Parser::parseStatement() {
             return s;
         }
         if (acceptKw("return")) {
+            if (curFn_->name == "main") mainReturned_ = true;
             Stmt* s = S(SK::Return);
             s->line = ln;
             if (!accept(";")) {

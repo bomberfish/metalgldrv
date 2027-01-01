@@ -75,6 +75,7 @@ bool Device::init() {
         caps.bcCompression = mtl.supportsBCTextureCompression;
         // Sampler min/max reduction: an Apple10 GPU (M5) applies reductionMode; an Apple9 one (M4 Pro)
         // accept the descriptor but always average.
+        caps.rasterOrderGroups = mtl.areRasterOrderGroupsSupported;
         caps.samplerReduction = [mtl supportsFamily:MTLGPUFamilyApple10];
         // Framebuffer fetch ([[color(n)]] inputs) is an Apple-family feature; every GPU that runs
         // Metal 4 is Apple7 or later.
