@@ -85,10 +85,14 @@ API void APIENTRY glCreateTextures(GLenum target, GLsizei n, GLuint* textures) {
 // Called under the share-group lock. Other contexts keep their resident
 // references until they explicitly evict them. Do not recycle a live slot.
 static void forgetHandles(Context* ctx, Texture* tex, Sampler* sampler) {
+    // Deleting a sampler name leaves resident texture/sampler pairs alive.
+    // Texture deletion must evict those pairs too, even if their share-group
+    // lookup entry was already retired with the sampler.
+    if (tex && std::erase_if(ctx->residentHandles, [&](const auto& entry) { return entry.second.handle->tex == tex; }))
+        ctx->handleTableCache.gpu = 0;
     auto& handles = ctx->share->handles;
     for (auto it = handles.begin(); it != handles.end();) {
         if ((tex && it->second->tex == tex) || (sampler && it->second->sampler == sampler)) {
-            if (ctx->residentHandles.erase(it->first)) ctx->handleTableCache.gpu = 0;
             if (it->second.use_count() == 1) ctx->share->freeHandleSlots.push_back((uint32_t)it->first);
             else ctx->share->retiringHandleSlots.emplace_back((uint32_t)it->first, it->second);
             it = handles.erase(it);
@@ -2477,8 +2481,11 @@ static GLuint64 getHandle(Context* ctx, GLuint name, GLuint sampler, GLint level
     auto reject = [&](GLenum error) -> GLuint64 { ctx->setError(error); return 0; };
     if (!name || !t || (sampler && !s)) return reject(GL_INVALID_VALUE);
     const SamplerState& state = s ? s->state : t->sampler;
+    if (format && (!isImageUnitFormat(format) || !formatInfo(format) || level < 0 || level >= Texture::kMaxLevels))
+        return reject(GL_INVALID_VALUE);
+    int first, last;
+    if (!textureComplete(t, state, &first, &last)) return reject(GL_INVALID_OPERATION);
     if (format) {
-        if (!isImageUnitFormat(format) || !formatInfo(format) || level < 0 || level >= Texture::kMaxLevels) return reject(GL_INVALID_VALUE);
         const auto& image = t->levels[0][level];
         if (t->target == GL_TEXTURE_BUFFER ? (level || !t->buffer) :
             t->immutable ? level >= t->immutableLevels : !image.defined() || !image.width || !image.height || !image.depth)
@@ -2495,8 +2502,6 @@ static GLuint64 getHandle(Context* ctx, GLuint name, GLuint sampler, GLint level
         if (b[0] != b[1] || b[0] != b[2] || (b[0] != 0 && b[0] != 1) || (b[3] != 0 && b[3] != 1))
             return reject(GL_INVALID_OPERATION);
     }
-    int first, last;
-    if (!textureComplete(t, state, &first, &last)) return reject(GL_INVALID_OPERATION);
     if (t->hasHandle) {
         for (const auto& [id, h] : group.handles)
             if (h->tex == t && h->sampler == s && h->level == level && h->layered == layered && h->layer == layer && h->format == format)
