@@ -270,8 +270,7 @@ static id<MTLTexture> metalfxUpscale(Context* ctx, Surface* s, int outW, int out
     return s->upscaled;
 }
 
-void presentSurface(Context* ctx, Surface* s, id<CAMetalDrawable> drawable) {
-    id<MTLTexture> dst = drawable.texture;
+void presentSurface(Context* ctx, Surface* s, id<MTLTexture> dst) {
     // Resolve MSAA default framebuffer first.
     ctx->endEncoder();
     if (s->msColor) {

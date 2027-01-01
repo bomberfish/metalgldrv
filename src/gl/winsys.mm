@@ -256,6 +256,85 @@ static void maybeCaptureSequence(Surface* surf) {
     frame++;
 }
 
+#if !TARGET_OS_IPHONE
+// nextDrawable can block for a whole refresh even with displaySyncEnabled off.
+// At interval zero, optionally let a worker wait for it. One texture holds the
+// latest swap, so an idle app still displays its final frame. Both writes and
+// copies go through the same Metal 4 queue with barriers in both directions.
+struct PresentMailbox {
+    std::mutex mutex;
+    id<MTLTexture> image = nil;
+    uint64_t lastUse = 0;
+    bool pending = false;
+
+    ~PresentMailbox() { Device::get()->releaseAfter(image, lastUse); }
+
+    void deliver(CAMetalLayer* layer) {
+        // A resize or sRGB transition while acquiring the drawable may
+        // invalidate its dimensions or format. Try once more in that case.
+        for (int attempt = 0; attempt < 2; attempt++) {
+            @autoreleasepool {
+                id<CAMetalDrawable> drawable = [layer nextDrawable];
+                std::lock_guard lock(mutex);
+                if (!pending) return;
+                id<MTLTexture> dst = drawable.texture;
+                if (!dst || image.width != dst.width || image.height != dst.height || image.pixelFormat != dst.pixelFormat) {
+                    if (!attempt) continue;
+                    pending = false;
+                    return;
+                }
+                Device* dev = Device::get();
+                id<MTL4CommandAllocator> alloc = dev->acquireAllocator();
+                id<MTL4CommandBuffer> cb = dev->newCommandBuffer();
+                [cb beginCommandBufferWithAllocator:alloc];
+                id<MTL4ComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+                [enc copyFromTexture:image toTexture:dst];
+                [enc endEncoding];
+                [cb endCommandBuffer];
+                lastUse = dev->reserveSerial();
+                dev->submit(cb, alloc, lastUse, drawable);
+                MGL_STAT("mailbox-present");
+                pending = false;
+                return;
+            }
+        }
+    }
+};
+
+static bool publishFrame(Context* ctx, Surface* surf) {
+    auto box = surf->mailbox;
+    CAMetalLayer* layer = surf->layer;
+    std::lock_guard lock(box->mutex);
+    NSUInteger w = surf->outWidth, h = surf->outHeight;
+    MTLPixelFormat format = layer.pixelFormat;
+    if (!box->image || box->image.width != w || box->image.height != h || box->image.pixelFormat != format) {
+        MTLTextureDescriptor* td = texture2DDescriptor(format, w, h);
+        td.usage = MTLTextureUsageRenderTarget;
+        td.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> image = [ctx->dev->mtl newTextureWithDescriptor:td];
+        if (!image) {
+            box->pending = false;
+            return false;
+        }
+        ctx->dev->makeResident(image);
+        ctx->dev->releaseAfter(box->image, box->lastUse);
+        box->image = image;
+    }
+    presentSurface(ctx, surf, box->image);
+    ctx->flush();
+    MGL_STAT("mailbox-swap");
+    box->lastUse = ctx->lastSubmittedSerial();
+    if (!box->pending) {
+        box->pending = true;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+            box->deliver(layer);
+        });
+    }
+    return true;
+}
+#endif
+
 void presentWindowSurface(Context* ctx, Surface* surf) {
     // Don't touch the drawable / GPU while backgrounded.
     Device::get()->waitForeground();
@@ -264,12 +343,13 @@ void presentWindowSurface(Context* ctx, Surface* surf) {
         if (currentContext() == ctx) maybeCaptureSequence(surf);
         hitchFrameEnd();
         ctx->applyClearNow();
-        id<CAMetalDrawable> drawable = [surf->layer nextDrawable];
-        if (drawable) {
-            presentSurface(ctx, surf, drawable);
+#if !TARGET_OS_IPHONE
+        if (!surf->mailbox || !publishFrame(ctx, surf))
+#endif
+        {
+            id<CAMetalDrawable> drawable = [surf->layer nextDrawable];
+            if (drawable) presentSurface(ctx, surf, drawable.texture);
             ctx->flush(drawable);
-        } else {
-            ctx->flush();
         }
         // At most kMaxFramesInFlight frames queued on the GPU. nextDrawable doesn't always hold the CPU back: when
         // the display sleeps or the window is hidden, drawables come back at once, and a GPU-bound app (Unigine
@@ -293,8 +373,8 @@ void presentWindowSurface(Context* ctx, Surface* surf) {
 void setSurfaceSwapInterval(Surface* s, int interval) {
     // Presenting without display sync (CAMetalLayer.displaySyncEnabled = NO) shows frames out of turn: the image
     // jumps back and forth and tears, also in windows (Unigine Heaven, 2026-10-11). Apple's GL composites its windows
-    // and never shows that, so swap interval 0 presents with display sync too: frame rates above the display's
-    // refresh rate are capped. METALGLDRV_SWAP_INTERVAL=<n> overrides the app's interval, and only an explicit 0 there
+    // and never shows that, so swap interval 0 presents with display sync too. The optional mailbox
+    // lets rendering run ahead. METALGLDRV_SWAP_INTERVAL=<n> overrides the app's interval, and only an explicit 0 there
     // presents without display sync.
     const char* e = getenv("METALGLDRV_SWAP_INTERVAL");
     if (e && *e) interval = atoi(e);
@@ -302,12 +382,23 @@ void setSurfaceSwapInterval(Surface* s, int interval) {
     s->swapInterval = interval;
 #if !TARGET_OS_IPHONE
     if (s->layer) {
+        bool mailbox = interval == 0 && displaySync && envFlag("METALGLDRV_MAILBOX");
+        // CGL reapplies the interval after every swap. Setting layer properties
+        // again would wait on the worker inside nextDrawable.
+        if (mailbox && s->mailbox) return;
+        if (mailbox) s->mailbox = std::make_shared<PresentMailbox>();
+        if (!mailbox && s->mailbox) {
+            auto box = std::move(s->mailbox);
+            std::lock_guard lock(box->mutex);
+            box->pending = false;
+        }
         s->layer.displaySyncEnabled = displaySync;
         // Without display sync, a window the display scans out directly (full screen, Game Mode: the Metal HUD
         // says "Direct") tears, and with framebuffer-only (losslessly compressed) drawables the tear shows
         // half-written compressed tiles: flickering bands of colored noise. Shader-readable drawables aren't
         // compressed that way, so the tear is a plain line.
-        s->layer.framebufferOnly = displaySync;
+        // The mailbox blits to the drawable, which also requires framebufferOnly off.
+        s->layer.framebufferOnly = displaySync && !mailbox;
     }
 #endif
 }

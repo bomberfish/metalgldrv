@@ -317,6 +317,7 @@ int main(int argc, char** argv) {
 
         GLint one = 1, got = 0;
         unsetenv("METALGLDRV_SWAP_INTERVAL");
+        unsetenv("METALGLDRV_MAILBOX");
         [ctx setValues:&one forParameter:NSOpenGLContextParameterSwapInterval];
         [ctx getValues:&got forParameter:NSOpenGLContextParameterSwapInterval];
         CHECK(got == 1);
@@ -324,10 +325,30 @@ int main(int argc, char** argv) {
         // Swap interval 0 still presents with display sync; only METALGLDRV_SWAP_INTERVAL=0 turns it off.
         GLint zero = 0;
         [ctx setValues:&zero forParameter:NSOpenGLContextParameterSwapInterval];
-        CHECK(layer && layer.displaySyncEnabled);
+        CHECK(layer && layer.displaySyncEnabled && layer.framebufferOnly);
+        // An interval-zero mailbox keeps display sync and blits to the drawable.
+        // Exercise coalescing, resizing and a return to blocking swaps mid-stream.
+        setenv("METALGLDRV_MAILBOX", "1", 1);
+        [ctx setValues:&zero forParameter:NSOpenGLContextParameterSwapInterval];
+        CHECK(layer && layer.displaySyncEnabled && !layer.framebufferOnly);
+        for (int i = 0; i < 48; i++) {
+            if (i == 16 || i == 32) {
+                [win setContentSize:i == 16 ? NSMakeSize(380, 240) : NSMakeSize(320, 200)];
+                [ctx update];
+            }
+            glClearColor_(0, i / 47.0f, 0, 1);
+            glClear_(GL_COLOR_BUFFER_BIT);
+            [ctx flushBuffer];
+        }
+        glReadPixels_(10, 10, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        CHECK(px[0] == 0 && px[1] == 255 && px[2] == 0);
+        CHECK(glGetError_() == GL_NO_ERROR);
+        [ctx setValues:&one forParameter:NSOpenGLContextParameterSwapInterval];
+        CHECK(layer && layer.displaySyncEnabled && layer.framebufferOnly);
         setenv("METALGLDRV_SWAP_INTERVAL", "0", 1);
         [ctx setValues:&one forParameter:NSOpenGLContextParameterSwapInterval];
         CHECK(layer && !layer.displaySyncEnabled);
+        unsetenv("METALGLDRV_MAILBOX");
         unsetenv("METALGLDRV_SWAP_INTERVAL");
         [ctx setValues:&zero forParameter:NSOpenGLContextParameterSwapInterval];
         [ctx flushBuffer];

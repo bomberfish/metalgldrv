@@ -6,6 +6,7 @@
 #include <deque>
 #include <array>
 #include <functional>
+#include <memory>
 #include <vector>
 #include "gl/objects.h"
 #include "mtl/device.h"
@@ -74,6 +75,9 @@ public:
     bool dsUsed = false;
     bool srgbCapable = false;
     int swapInterval = 1;
+#if !TARGET_OS_IPHONE
+    std::shared_ptr<struct PresentMailbox> mailbox;
+#endif
     id<MTLTexture> color = nil, depthStencil = nil, msColor = nil;
     // Non-sRGB views of color/msColor: GL_FRAMEBUFFER_SRGB disabled writes an sRGB-capable
     // default framebuffer without encoding (linearWriteView). Rebuilt on resize.

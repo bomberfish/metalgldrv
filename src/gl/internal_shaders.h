@@ -6,8 +6,8 @@
 
 namespace mgl {
 
-// Copies (with vertical flip) the surface's color image into the drawable and presents it.
-void presentSurface(Context* ctx, Surface* s, id<CAMetalDrawable> drawable);
+// Resolve, flip and optionally upscale into the presentation target.
+void presentSurface(Context* ctx, Surface* s, id<MTLTexture> dst);
 
 // Clears the given attachments of the current pass with a quad, honoring
 // scissor + color/depth/stencil write masks. `drawBufferMask` selects color

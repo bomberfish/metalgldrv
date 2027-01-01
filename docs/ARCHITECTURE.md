@@ -452,9 +452,12 @@ Read by the driver at startup (`envFlag`/`envInt` in `src/util/log.mm`, or `gete
 * `METALGLDRV_WINDOW_SCREEN=<index>|builtin` – moves an NSOpenGL app's window to that screen (testing on a
   particular display).
 * `METALGLDRV_SWAP_INTERVAL=<n>` – overrides the app's swap interval. Apps asking for 0 still present with display
-  sync (without it frames show out of turn: the image jumps back and forth and tears, which Apple's GL, compositing
-  its windows, never shows), so they are capped at the display's refresh rate; only an explicit
-  `METALGLDRV_SWAP_INTERVAL=0` presents without display sync.
+  sync by default. An explicit `METALGLDRV_SWAP_INTERVAL=0` disables display sync and can cause tearing or
+  out-of-order frames. Acquiring the next drawable can still block for a refresh.
+* `METALGLDRV_MAILBOX=1` – on macOS, when the app requests interval 0 and no swap interval override is set,
+  render independently of the display refresh rate. Each swap publishes to one extra texture per window.
+  One worker waits for a drawable and copies the newest frame on the Metal 4 queue, keeping display sync on.
+  Intermediate frames may be replaced. The existing limit of three frames in flight still applies.
 * `METALGLDRV_COLORSPACE=display|srgb|displayp3|none` – how NSOpenGL views' layers are tagged; `display` (default) is the
   screen's own space, so that pixels aren't color matched, as with Apple's OpenGL.
 * `METALGLDRV_LAZY_COMPILE=1` – `glLinkProgram` leaves the Metal library to the first draw.
