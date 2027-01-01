@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -14,6 +15,7 @@ import java.util.Locale;
  */
 final class ConfigFile {
     private final Path file;
+    private boolean readable = true;
     private final List<String> lines = new ArrayList<>();
 
     ConfigFile(Path file) {
@@ -21,17 +23,23 @@ final class ConfigFile {
         try {
             if (Files.exists(file)) lines.addAll(Files.readAllLines(file, StandardCharsets.UTF_8));
         } catch (IOException e) {
+            readable = false;
             Log.warn("couldn't read " + file + " (" + e + ")");
         }
     }
 
     // Index of the active (uncommented) line setting `key` (case-insensitive), or -1.
+    private static String canonical(String key) {
+        if (!key.regionMatches(true, 0, "metalgldrv.", 0, 11)) return key;
+        return "METALGLDRV_" + key.substring(11).replace('.', '_').replace('-', '_');
+    }
+
     private int find(String key) {
-        for (int i = 0; i < lines.size(); i++) {
+        for (int i = lines.size() - 1; i >= 0; i--) {
             String l = lines.get(i).trim();
             if (l.isEmpty() || l.startsWith("#") || l.startsWith("!")) continue;
             int eq = l.indexOf('=');
-            if (eq > 0 && l.substring(0, eq).trim().equalsIgnoreCase(key)) return i;
+            if (eq > 0 && canonical(l.substring(0, eq).trim()).equalsIgnoreCase(key)) return i;
         }
         return -1;
     }
@@ -52,22 +60,32 @@ final class ConfigFile {
     /** Sets `key` (replacing its line, else appending one); null removes the line. */
     void set(String key, String value) {
         int i = find(key);
-        if (value == null) {
-            if (i >= 0) lines.remove(i);
-            return;
+        if (i >= 0) {
+            lines.remove(i);
+            int previous;
+            while ((previous = find(key)) >= 0) {
+                lines.remove(previous);
+                --i;
+            }
         }
-        String line = key + "=" + value;
-        if (i >= 0) lines.set(i, line);
-        else lines.add(line);
+        if (value != null) lines.add(i < 0 ? lines.size() : i, key + "=" + value);
     }
 
-    void save() {
+    boolean save() {
+        if (!readable) return false;
         try {
             Files.createDirectories(file.getParent());
-            Files.write(file, lines, StandardCharsets.UTF_8);
-            Log.info("saved " + file);
+            Path tmp = Files.createTempFile(file.getParent(), "metalgldrv", ".tmp");
+            try {
+                Files.write(tmp, lines, StandardCharsets.UTF_8);
+                Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } finally {
+                Files.deleteIfExists(tmp);
+            }
+            return true;
         } catch (IOException e) {
             Log.warn("couldn't write " + file + " (" + e + ")");
+            return false;
         }
     }
 
