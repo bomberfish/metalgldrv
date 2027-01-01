@@ -796,6 +796,11 @@ void Parser::parseLayout(Qualifiers& q) {
             if (binding && binding != value) fail("conflicting opaque uniform layouts");
             binding = value;
         }
+        else if (lid == "num_views") {
+            if ((!extEnabled("GL_OVR_multiview") && !extEnabled("GL_OVR_multiview2")) || sh_.stage != Stage::Vertex ||
+                !hasVal || val < 1 || val > 2 || (L.numViews && L.numViews != val)) fail("invalid multiview layout");
+            L.numViews = int(val);
+        }
         else if (lid == "pixel_interlock_ordered" || lid == "pixel_interlock_unordered" ||
                  lid == "sample_interlock_ordered" || lid == "sample_interlock_unordered") {
             if (hasVal || !extEnabled("GL_ARB_fragment_shader_interlock") || sh_.stage != Stage::Fragment || L.interlockLayout)
@@ -845,6 +850,11 @@ int primitiveVertexCount(uint32_t prim) {
 
 void Parser::applyStageLayout(const Qualifiers& q) {
     const Layout& L = q.layout;
+    if (L.numViews) {
+        if (q.storage != Storage::In || (sh_.inLayout.numViews && sh_.inLayout.numViews != L.numViews))
+            fail("invalid or conflicting num_views qualifier");
+        sh_.inLayout.numViews = L.numViews;
+    }
     if (L.interlockLayout) {
         if (q.storage != Storage::In || sh_.inLayout.interlockLayout) fail("expected a single fragment interlock input layout");
         sh_.inLayout.interlockLayout = L.interlockLayout;
@@ -1658,6 +1668,7 @@ void Parser::parseDeclarators(Qualifiers q, const Type& baseT, std::string name,
         }
         if (global && !preamble_ && (q.storage == Storage::In || q.storage == Storage::Out))
             checkComponent(t, q.layout.component, q.layout.location >= 0, ln);
+        if (q.layout.numViews) fail("num_views is a stage declaration");
         if (q.layout.interlockLayout) fail("fragment interlock layout is a stage declaration");
         Qualifiers vq = q;
         if (global && !preamble_) {
@@ -2391,6 +2402,7 @@ Variable* Parser::lazyBuiltin(const std::string& name) {
     if (name.compare(0, 3, "gl_") != 0) return nullptr;
     const Type U = Type::scalar(BT::UInt), U4 = Type::vector(BT::UInt, 4), U64 = Type::scalar(BT::UInt64);
     static const struct { const char* name; BuiltinVar b; int type /*0 uint, 1 uvec4, 2 uint64_t*/; bool computeOnly; } kVars[] = {
+        {"gl_ViewID_OVR", BuiltinVar::ViewID, 0, false},
         {"gl_SubgroupSize", BuiltinVar::SubgroupSize, false, false},
         {"gl_SubgroupInvocationID", BuiltinVar::SubgroupInvocationID, false, false},
         {"gl_SubgroupEqMask", BuiltinVar::SubgroupEqMask, 1, false},
@@ -2411,6 +2423,9 @@ Variable* Parser::lazyBuiltin(const std::string& name) {
     };
     for (auto& k : kVars) {
         if (name != k.name) continue;
+        if (k.b == BuiltinVar::ViewID &&
+            ((sh_.stage != Stage::Vertex && sh_.stage != Stage::Fragment) ||
+             (!extEnabled("GL_OVR_multiview") && !extEnabled("GL_OVR_multiview2")))) return nullptr;
         if (k.computeOnly && sh_.stage != Stage::Compute) return nullptr;
         Qualifiers q;
         q.storage = Storage::In;

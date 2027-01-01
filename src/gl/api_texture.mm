@@ -1641,6 +1641,7 @@ static void copySubImageChecked(Context* ctx, Texture* t, GLenum target, int dim
     GLenum status;
     if (!fb || !mglFramebufferComplete(ctx, fb, &status))
         return ctx->setError(GL_INVALID_FRAMEBUFFER_OPERATION, "%s", framebufferIncompleteReason(ctx, fb));
+    if (fb->views > 1) return ctx->setError(GL_INVALID_FRAMEBUFFER_OPERATION);
     if (readFbMultisampled(fb)) return ctx->setError(GL_INVALID_OPERATION, "copy: multisampled read framebuffer");
     if (dsa && tt == GL_TEXTURE_CUBE_MAP) {
         if (zo < 0 || zo > 5) return ctx->setError(GL_INVALID_VALUE);
@@ -1677,6 +1678,7 @@ static void copyTexImage(Context* ctx, GLenum target, GLint level, GLenum intern
     GLenum status;
     if (!fb || !mglFramebufferComplete(ctx, fb, &status))
         return ctx->setError(GL_INVALID_FRAMEBUFFER_OPERATION, "%s", framebufferIncompleteReason(ctx, fb));
+    if (fb->views > 1) return ctx->setError(GL_INVALID_FRAMEBUFFER_OPERATION);
     if (readFbMultisampled(fb)) return ctx->setError(GL_INVALID_OPERATION, "copy: multisampled read framebuffer");
     bool depthReq = internalformat == GL_DEPTH_COMPONENT || internalformat == GL_DEPTH_COMPONENT16 || internalformat == GL_DEPTH_COMPONENT24 ||
                     internalformat == GL_DEPTH_COMPONENT32 || internalformat == GL_DEPTH_COMPONENT32F;

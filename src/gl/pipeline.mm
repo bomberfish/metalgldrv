@@ -335,6 +335,7 @@ static id<MTLRenderPipelineState> newRenderPipeline(Device* dev, const RenderPip
     } else {
         MTL4RenderPipelineDescriptor* d = [MTL4RenderPipelineDescriptor new];
         if (!vs) return nil;
+        if (key.views > 1) d.maxVertexAmplificationCount = key.views;
         d.vertexFunctionDescriptor = fn(v->lib, vs->name);
         if (fs && key.rasterEnabled && (key.pdcPrepass || fragmentStageNeeded(key, key.fsVariantUid ? key.fsVariant : v, fs)))
             d.fragmentFunctionDescriptor = fn(fsLib, fs->name);

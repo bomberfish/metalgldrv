@@ -87,6 +87,7 @@ struct Layout {
     uint32_t spacing = 0, order = 0;
     bool pointMode = false;
     bool originUpperLeft = false, pixelCenterInteger = false, earlyFragmentTests = false;
+    int numViews = 0;  // OVR_multiview
     int interlockLayout = 0;  // ordered/unordered, pixel/sample
     bool interlock = false;   // a matched critical section in main
     bool postDepthCoverage = false;  // ARB_post_depth_coverage (super strict only; implies early fragment tests)
@@ -154,7 +155,7 @@ struct ConstVal {
 enum class BuiltinVar : uint16_t {
     None,
     // vertex
-    VertexID, InstanceID, BaseVertex, BaseInstance, DrawID, Position, PointSize, ClipDistance, CullDistance, ClipVertex,
+    ViewID, VertexID, InstanceID, BaseVertex, BaseInstance, DrawID, Position, PointSize, ClipDistance, CullDistance, ClipVertex,
     // compat vertex inputs
     Vertex, Normal, Color, SecondaryColor, MultiTexCoord, FogCoord,
     // compat varyings

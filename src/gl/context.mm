@@ -880,7 +880,7 @@ bool Context::resolvePass(PassDesc& p) {
     p.width = w;
     p.height = h;
     p.samples = std::max(1, samples);
-    p.layers = layered ? layers : 1;
+    p.layers = layered ? layers : fb->views;
     return true;
 }
 

@@ -97,6 +97,15 @@ template <class E>
 static void applyDynamicState(Context* ctx, E e, GLenum mode, bool viewportArray = false, bool noWrites = false) {
     auto& es = ctx->enc;
     const PassDesc& p = ctx->curPass;
+    if (es.amplified && (!ctx->drawFb || ctx->drawFb->views == 1)) {
+        [e setVertexAmplificationCount:1 viewMappings:nullptr];
+        es.amplified = false;
+    } else if (!es.amplified && ctx->drawFb && ctx->drawFb->views > 1) {
+        // Keep the same viewport, offset the attachment slice by the view ID.
+        const MTLVertexAmplificationViewMapping mappings[] = {{0, 0}, {0, 1}};
+        [e setVertexAmplificationCount:2 viewMappings:mappings];
+        es.amplified = true;
+    }
     // Viewport 0, or all of them when the last pre-rasterization stage writes gl_ViewportIndex
     // (y is not flipped: GL row 0 == Metal row 0, see glsl.h)
     int n = viewportArray ? kMaxViewports : 1;
@@ -1409,6 +1418,7 @@ static void fillColorKey(Context* ctx, RenderPipelineKey& key, const glsl::Refle
         // A fragment output must exist for the attachment; if the shader doesn't
         // write it, Metal leaves it unchanged (writes are masked by output presence).
     }
+    key.views = ctx->drawFb ? ctx->drawFb->views : 1;
     key.sampleCount = std::max(1, p.samples);
     key.alphaToCoverage = ctx->sampleAlphaToCoverage && key.sampleCount > 1;
     key.alphaToOne = ctx->sampleAlphaToOne && key.sampleCount > 1;
@@ -3696,6 +3706,12 @@ static bool validateDraw(Context* ctx, GLenum& mode) {
         if (!pp->stages[(int)glsl::Stage::Vertex]) return false;  // missing stages: undefined rendering, no error
     }
     ProgramObj* prog = mglPipelineDrawProgram(ctx);
+    if (prog && (fb->views != prog->refl.numViews ||
+        (fb->views > 1 && ((prog->refl.stageMask & ((1u << (int)glsl::Stage::Geometry) | (1u << (int)glsl::Stage::TessEval))) ||
+                           (ctx->xfb && ctx->xfb->active && !ctx->xfb->paused))))) {
+        ctx->setError(GL_INVALID_OPERATION, "incompatible multiview draw");
+        return false;
+    }
     if (ctx->advancedBlendUsed)
         if (const char* err = advancedBlendError(ctx, prog)) {
             ctx->setError(GL_INVALID_OPERATION, "%s", err);
@@ -4363,7 +4379,7 @@ static void executeDrawImpl(Context* ctx, const DrawParams& d, const DrawParams*
     // A new pass into a framebuffer whose last pass drew tessellation starts in a segment, also when another segment is
     // open: consecutive segments stay on the classic queue, where a Metal 4 pass between them would cost a round trip
     // between the queues (the faces of a cube shadow map drawing untessellated objects first: Unigine Heaven).
-    if (!vk.depthBounds && !fsrAddr && ctx->drawFb && ctx->drawFb->tessHint && !ctx->rasterizerDiscard && !mglQueryVisibilityActive(ctx) &&
+    if (!vk.depthBounds && !fsrAddr && ctx->drawFb && ctx->drawFb->views == 1 && ctx->drawFb->tessHint && !ctx->rasterizerDiscard && !mglQueryVisibilityActive(ctx) &&
         envFlagCached("METALGLDRV_TESS_SEGMENT_DRAWS", true)) {
         PassDesc p;
         bool resolved = ctx->resolvePass(p);
@@ -4375,7 +4391,8 @@ static void executeDrawImpl(Context* ctx, const DrawParams& d, const DrawParams*
             ctx->openTessSegment(p, false, false, tessNeedsMtl(ctx, nullptr, false, &p));
         }
     }
-    if (!vk.depthBounds && !fsrAddr && segmentDraw(ctx, prog, var, fsProg, fsVar, mixedFs, frefl, d, ii, minIdx, maxIdx, argAddr, fsArgAddr)) return;
+    if (!vk.depthBounds && !fsrAddr && ctx->drawFb && ctx->drawFb->views == 1 &&
+        segmentDraw(ctx, prog, var, fsProg, fsVar, mixedFs, frefl, d, ii, minIdx, maxIdx, argAddr, fsArgAddr)) return;
     uint64_t boundsAddr = vk.depthBounds ? depthBoundsUpload(ctx) : 0;
     if (vk.depthBounds && !boundsAddr) return;
     // owned by the context for the draw

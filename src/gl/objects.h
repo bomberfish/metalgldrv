@@ -341,10 +341,11 @@ struct Attachment {
     Ref<Renderbuffer> rb;
     int level = 0;
     int layer = 0;          // layer / cube face (cube: face index), -1 = layered
+    int views = 0;  // OVR_multiview, layer is the first slice
     bool layered = false;
     bool operator==(const Attachment& o) const {
         return type == o.type && tex.get() == o.tex.get() && rb.get() == o.rb.get() && level == o.level && layer == o.layer &&
-               layered == o.layered;
+               views == o.views && layered == o.layered;
     }
 };
 
@@ -352,6 +353,7 @@ enum { kMaxDrawBuffers = 8, kAttDepth = 8, kAttStencil = 9, kNumAttachments = 10
 
 class Framebuffer : public Object {
 public:
+    int views = 1;  // populated by the completeness check
     Attachment att[kNumAttachments];  // color 0..7, depth, stencil
     GLenum drawBuffers[kMaxDrawBuffers] = {GL_COLOR_ATTACHMENT0, GL_NONE, GL_NONE, GL_NONE, GL_NONE, GL_NONE, GL_NONE, GL_NONE};
     GLenum readBuffer = GL_COLOR_ATTACHMENT0;

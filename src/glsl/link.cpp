@@ -302,6 +302,8 @@ void Linker::collectStage(Stage s) {
             if (l.spacing) d.spacing = l.spacing;
             if (l.order) d.order = l.order;
             if (l.pointMode) d.pointMode = true;
+            if (l.numViews && d.numViews && d.numViews != l.numViews) error("conflicting num_views declarations");
+            if (l.numViews) d.numViews = l.numViews;
             if (l.interlockLayout && d.interlockLayout) error("multiple fragment interlock layout declarations");
             if (l.interlockLayout) d.interlockLayout = l.interlockLayout;
             if (l.interlock) d.interlock = true;
@@ -1367,6 +1369,7 @@ void Linker::checkVaryings() {
 void Linker::stageMetadata() {
     auto& r = prog_->refl;
     r.stageMask = prog_->stageMask;
+    r.numViews = std::max(1, prog_->stages[(int)Stage::Vertex].inLayout.numViews);
     if (auto& cs = prog_->stages[(int)Stage::Compute]; cs.main) {
         for (int i = 0; i < 3; i++) r.localSize[i] = std::max(1, cs.inLayout.localSize[i]);
         if (cs.inLayout.localSize[0] < 0 && cs.inLayout.localSize[1] < 0 && cs.inLayout.localSize[2] < 0)

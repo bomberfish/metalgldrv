@@ -74,6 +74,8 @@ struct DeviceExtension {
     bool (*supported)(const DeviceCaps&);
 };
 const DeviceExtension kDeviceExtensions[] = {
+    {"GL_OVR_multiview", true, [](const DeviceCaps& c) { return c.multiview; }},
+    {"GL_OVR_multiview2", true, [](const DeviceCaps& c) { return c.multiview; }},
     {"GL_EXT_depth_bounds_test", false, [](const DeviceCaps& c) { return c.depthBounds(); }},
     {"GL_ARB_bindless_texture", true, [](const DeviceCaps&) { return envFlag("METALGLDRV_EXPERIMENTAL_BINDLESS"); }},
     {"GL_ARB_fragment_shader_interlock", true, [](const DeviceCaps& c) { return c.rasterOrderGroups; }},
@@ -283,6 +285,7 @@ static bool getState(Context* ctx, GLenum pname, int index, Value& v) {
     case GL_MAX_TEXTURE_SIZE: case GL_MAX_CUBE_MAP_TEXTURE_SIZE: case GL_MAX_RENDERBUFFER_SIZE: case GL_MAX_RECTANGLE_TEXTURE_SIZE:
         v = I(16384); return true;
     case GL_MAX_3D_TEXTURE_SIZE: v = I(2048); return true;
+    case GL_MAX_VIEWS_OVR: v = I(2); return ctx->dev->caps.multiview;
     case GL_MAX_ARRAY_TEXTURE_LAYERS: v = I(2048); return true;
     case GL_MAX_SPARSE_TEXTURE_SIZE_ARB: v = I(kMaxSparseTextureSize); return ctx->dev->caps.sparse;
     case GL_MAX_SPARSE_3D_TEXTURE_SIZE_ARB: v = I(kMaxSparse3DTextureSize); return ctx->dev->caps.sparse;

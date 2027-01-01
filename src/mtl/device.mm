@@ -75,6 +75,7 @@ bool Device::init() {
         caps.bcCompression = mtl.supportsBCTextureCompression;
         caps.nativeDepthBounds = spi::supportsDepthBounds(mtl);
         caps.softwareDepthBounds = !caps.nativeDepthBounds && envFlag("METALGLDRV_EXPERIMENTAL_DEPTH_BOUNDS");
+        caps.multiview = [mtl supportsVertexAmplificationCount:2];
         caps.rasterOrderGroups = mtl.areRasterOrderGroupsSupported;
         // Apple9 accepts the sampler descriptor but always averages.
         caps.samplerReduction = [mtl supportsFamily:MTLGPUFamilyApple10];

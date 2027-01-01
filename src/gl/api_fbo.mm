@@ -38,6 +38,7 @@ static GLenum attachmentStatus(Context* ctx, const Attachment& a, bool isColor, 
         if (isDepth && !(f->kind == FmtKind::Depth || f->kind == FmtKind::DepthStencil)) return GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
         if (isStencil && !(f->kind == FmtKind::Stencil || f->kind == FmtKind::DepthStencil)) return GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
         if (t->immutable && a.level >= t->immutableLevels) return GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
+        if (a.views && a.layer + a.views > L.depth) return GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
         if (t->target == GL_TEXTURE_3D && !a.layered && a.layer >= L.depth) return GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
         if ((t->target == GL_TEXTURE_2D_ARRAY || t->target == GL_TEXTURE_CUBE_MAP_ARRAY) && !a.layered && a.layer >= L.depth)
             return GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
@@ -80,6 +81,7 @@ GLenum framebufferStatus(Context* ctx, Framebuffer* fb) {
 static GLenum framebufferStatusUncached(Context* ctx, Framebuffer* fb) {
     bool any = false;
     int samples = -1;
+    fb->views = 1;
     int layeredState = -1;
     GLenum layerTarget = 0;
     for (int i = 0; i < kNumAttachments; i++) {
@@ -89,6 +91,9 @@ static GLenum framebufferStatusUncached(Context* ctx, Framebuffer* fb) {
         bool layered;
         GLenum st = attachmentStatus(ctx, a, i < kMaxDrawBuffers, i == kAttDepth, i == kAttStencil, &w, &h, &s, &layers, &layered);
         if (st != GL_FRAMEBUFFER_COMPLETE) return st;
+        int views = std::max(1, a.views);
+        if (any && fb->views != views) return GL_FRAMEBUFFER_INCOMPLETE_VIEW_TARGETS_OVR;
+        fb->views = views;
         any = true;
         if (samples < 0) samples = s;
         else if (samples != s) return GL_FRAMEBUFFER_INCOMPLETE_MULTISAMPLE;
@@ -440,15 +445,18 @@ static void setAttachment(Context* ctx, Framebuffer* fb, GLenum attachment, cons
 enum class FbTexCall { Texture, TextureND, TextureLayer };
 
 static void framebufferTexture(Context* ctx, Framebuffer* fb, GLenum attachment, GLenum textarget, GLuint texture, GLint level, GLint layer,
-                               bool layered, FbTexCall call = FbTexCall::TextureND) {
+                               bool layered, FbTexCall call = FbTexCall::TextureND, int views = 0) {
     Attachment a;
     if (texture) {
+        a.views = views;
         Texture* t = ctx->share->textures.get(texture);
         // Missing textures: INVALID_VALUE for (Named)FramebufferTexture, INVALID_OPERATION
         // for the others (GL 4.6 9.2.8; Mesa does the same).
         if (!t || !t->target)
             return ctx->setError(call == FbTexCall::Texture ? GL_INVALID_VALUE : GL_INVALID_OPERATION, "texture %u does not exist", texture);
         if (t->target == GL_TEXTURE_BUFFER) return ctx->setError(GL_INVALID_OPERATION);
+        if (views && t->target != GL_TEXTURE_2D_ARRAY) return ctx->setError(GL_INVALID_OPERATION);
+        if (views && layer > 2048 - views) return ctx->setError(GL_INVALID_VALUE);
         if (call == FbTexCall::TextureLayer) {
             switch (t->target) {
             case GL_TEXTURE_3D: case GL_TEXTURE_2D_ARRAY: case GL_TEXTURE_1D_ARRAY: case GL_TEXTURE_CUBE_MAP_ARRAY:
@@ -535,6 +543,24 @@ API void APIENTRY glFramebufferTexture3D(GLenum target, GLenum attachment, GLenu
     if (texture && textarget != GL_TEXTURE_3D) return ctx->setError(GL_INVALID_OPERATION, "textarget 0x%x", textarget);
     if (texture && (zoffset < 0 || zoffset >= 2048)) return ctx->setError(GL_INVALID_VALUE, "zoffset %d out of range", zoffset);
     framebufferTexture(ctx, fb, attachment, texture ? textarget : 0, texture, level, zoffset, false);
+}
+
+static void multiviewAttachment(Context* ctx, Framebuffer* fb, GLenum attachment, GLuint texture, GLint level, GLint base, GLsizei count) {
+    if (!ctx->dev->caps.multiview || !fb || fb->isDefault) return ctx->setError(GL_INVALID_OPERATION);
+    if (count < 1 || count > 2) return ctx->setError(GL_INVALID_VALUE);
+    framebufferTexture(ctx, fb, attachment, 0, texture, level, base, false, FbTexCall::TextureLayer, count);
+}
+
+API void APIENTRY glFramebufferTextureMultiviewOVR(GLenum target, GLenum attachment, GLuint texture, GLint level, GLint base, GLsizei count) {
+    MGL_CTX();
+    Framebuffer* fb = fbTarget(ctx, target);
+    if (!fb && ctx->error) return;
+    multiviewAttachment(ctx, fb, attachment, texture, level, base, count);
+}
+
+API void APIENTRY glNamedFramebufferTextureMultiviewOVR(GLuint name, GLenum attachment, GLuint texture, GLint level, GLint base, GLsizei count) {
+    MGL_CTX();
+    multiviewAttachment(ctx, ctx->framebuffers.get(name), attachment, texture, level, base, count);
 }
 
 API void APIENTRY glFramebufferTextureLayer(GLenum target, GLenum attachment, GLuint texture, GLint level, GLint layer) {
@@ -685,6 +711,8 @@ static void fbAttachmentParam(Context* ctx, Framebuffer* fb, GLenum attachment, 
         if (a.type != GL_TEXTURE) break;
         *params = a.tex->target == GL_TEXTURE_CUBE_MAP ? 0 : a.layer;  // the face is TEXTURE_CUBE_MAP_FACE
         return;
+    case GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_NUM_VIEWS_OVR: *params = a.views; return;
+    case GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_BASE_VIEW_INDEX_OVR: *params = a.views ? a.layer : 0; return;
     case GL_FRAMEBUFFER_ATTACHMENT_LAYERED: if (a.type != GL_TEXTURE) break; *params = a.layered; return;
     case GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE: *params = f ? f->rBits : 0; return;
     case GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE: *params = f ? f->gBits : 0; return;
@@ -1254,6 +1282,7 @@ static void readPixels(Context* ctx, GLint x, GLint y, GLsizei w, GLsizei h, GLe
     GLenum status;
     if (!mglFramebufferComplete(ctx, fb, &status))
         return ctx->setError(GL_INVALID_FRAMEBUFFER_OPERATION, "%s", framebufferIncompleteReason(ctx, fb));
+    if (fb->views > 1) return ctx->setError(GL_INVALID_FRAMEBUFFER_OPERATION);
     if (framebufferMultisampled(fb)) return ctx->setError(GL_INVALID_OPERATION, "read from a multisample framebuffer");
     if (w == 0 || h == 0) return;
     readFramebufferPixels(ctx, fb, x, y, w, h, format, type, pixels, ctx->pack, bufSize);
@@ -1291,6 +1320,7 @@ API void APIENTRY glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, 
     if (!rfb || !dfb) return ctx->setError(GL_INVALID_FRAMEBUFFER_OPERATION);
     GLenum st;
     if (!mglFramebufferComplete(ctx, rfb, &st) || !mglFramebufferComplete(ctx, dfb, &st)) return ctx->setError(GL_INVALID_FRAMEBUFFER_OPERATION);
+    if (rfb->views > 1) return ctx->setError(GL_INVALID_FRAMEBUFFER_OPERATION);
     if (ctx->rasterizerDiscard) return;
     if (dfb->isDefault && dfb->surface) {
         static int logged = 0;

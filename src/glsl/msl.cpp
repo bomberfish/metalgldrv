@@ -3600,6 +3600,7 @@ void Emitter::emitClassicVS(std::string& o) {
     e += "constant MGLArgs& A [[buffer(0)]], constant MGLSys& sys [[buffer(1)]], uint mgl_vid [[vertex_id]], uint mgl_iid [[instance_id]]";
     // VariantKey::pdc: draws split per instance pass the instance as Metal's base instance (per-instance
     // attributes), so gl_InstanceID / gl_BaseInstance count from the draw's base instance in MGLSys
+    if (si.bi.count(BuiltinVar::ViewID)) e += ", uint mgl_view [[amplification_id]]";
     if (!K.pdc) e += ", uint mgl_bi [[base_instance]]";
     if (K.manualFetch) e += ", constant MGLDrawInfo& D [[buffer(22)]]";
     if (si.bi.count(BuiltinVar::BaseVertex)) e += ", uint mgl_bv [[base_vertex]]";
@@ -3607,6 +3608,7 @@ void Emitter::emitClassicVS(std::string& o) {
     if (K.pdc) e += "    uint mgl_bi = uint(sys.baseInstance);\n";
     e += copyIn;
     for (auto* v : si.builtins) {
+        if (v->builtin == BuiltinVar::ViewID) e += "    g.bi_" + v->name + " = mgl_view;\n";
         if (v->builtin == BuiltinVar::VertexID) e += "    g.bi_" + v->name + " = int(mgl_vid);\n";
         if (v->builtin == BuiltinVar::InstanceID) e += "    g.bi_" + v->name + " = int(mgl_iid - mgl_bi);\n";
         if (v->builtin == BuiltinVar::BaseVertex) e += "    g.bi_" + v->name + " = (sys.flags & 16u) ? 0 : int(mgl_bv);\n";
@@ -3809,6 +3811,10 @@ void Emitter::emitFS(std::string& o, bool meshInput) {
     };
     for (auto* v : si.builtins) {
         switch (v->builtin) {
+            case BuiltinVar::ViewID:
+                if (!biByKind.count(BuiltinVar::Layer)) params += ", uint mgl_layer [[render_target_array_index]]";
+                copyIn += "    g.bi_" + v->name + " = mgl_layer;\n";
+                break;
             case BuiltinVar::FragCoord: {
                 needFc();
                 // coarse shading: the centre of the coarse fragment, depth and 1/w from their planes
@@ -3916,7 +3922,7 @@ void Emitter::emitFS(std::string& o, bool meshInput) {
     if (K.sampleShading) needSid();
     if (pdcMask || pdcPrim) {
         params += ", constant fs::MGLPdc& mgl_P [[buffer(" + std::to_string(kBufPdc) + ")]]";
-        if (pdcMask && !biByKind.count(BuiltinVar::Layer)) params += ", uint mgl_layer [[render_target_array_index]]";
+        if (pdcMask && !biByKind.count(BuiltinVar::Layer) && !biByKind.count(BuiltinVar::ViewID)) params += ", uint mgl_layer [[render_target_array_index]]";
         inS = R"(struct MGLPdc {
     texture2d_ms_array<float> covMS;
     texture2d_array<float> cov;

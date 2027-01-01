@@ -530,6 +530,7 @@ public:
         int numViewports = 0, numScissors = 0;
         MTLScissorRect sc[kMaxViewports];
         int cull = -1, winding = -1, fill = -1, depthClip = -1;
+        bool amplified = false;
         bool depthSnapshotValid = false;
         float minBound = 0, maxBound = 1;
         float depthBias[3] = {NAN, NAN, NAN};

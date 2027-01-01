@@ -1421,3 +1421,70 @@ TEST(texture_filter_minmax_shapes) {
     glDeleteProgram(p);
     CHECK_GL();
 }
+
+TEST(multiview_stereo) {
+    if (!hasExtension("GL_OVR_multiview2")) return;
+    GLuint f, t;
+    glCreateFramebuffers(1, &f);
+    glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &t);
+    glTextureStorage3D(t, 1, GL_RGBA8, 16, 16, 4);
+    GLubyte blue[] = {0, 0, 255, 255};
+    glClearTexImage(t, 0, GL_RGBA, GL_UNSIGNED_BYTE, blue);
+    glNamedFramebufferTextureMultiviewOVR(f, GL_COLOR_ATTACHMENT0, t, 0, 1, 2);
+    glBindFramebuffer(GL_FRAMEBUFFER, f);
+    CHECK_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
+    GLint v;
+    glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_BASE_VIEW_INDEX_OVR, &v);
+    CHECK_EQ(v, 1);
+    glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_NUM_VIEWS_OVR, &v);
+    CHECK_EQ(v, 2);
+    glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, t, 0, 0);
+    CHECK_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER), GL_FRAMEBUFFER_INCOMPLETE_VIEW_TARGETS_OVR);
+    glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, 0, 0, 0);
+    glFramebufferTextureMultiviewOVR(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, t, 0, 3, 2);
+    CHECK_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER), GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT);
+    glFramebufferTextureMultiviewOVR(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, t, 0, 1, 2);
+    glFramebufferTextureMultiviewOVR(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, t, 0, -1, 2);
+    CHECK_EQ(glGetError(), GL_INVALID_VALUE);
+    glFramebufferTextureMultiviewOVR(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, t, 0, 1, 3);
+    CHECK_EQ(glGetError(), GL_INVALID_VALUE);
+    GLuint p = compileProgram(R"(#version 450 core
+        #extension GL_OVR_multiview2 : require
+        layout(num_views=2) in;
+        in vec2 pos;
+        void main() { gl_Position = vec4(0.5*pos.x + float(gl_ViewID_OVR) - 0.5, pos.y, 0, 1); })",
+        R"(#version 450 core
+        #extension GL_OVR_multiview2 : require
+        out vec4 color;
+        void main() { color = gl_ViewID_OVR == 0u ? vec4(1,0,0,1) : vec4(0,1,0,1); })");
+    glUseProgram(p);
+    glViewport(0, 0, 16, 16);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    drawQuad(p);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, 16, 2);
+    glClearColor(1, 1, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDisable(GL_SCISSOR_TEST);
+    GLubyte px[4];
+    glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    CHECK_EQ(glGetError(), GL_INVALID_FRAMEBUFFER_OPERATION);
+    for (int i = 0; i < 4; ++i) {
+        glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, t, 0, i);
+        if (i == 0) {
+            drawQuad(p);
+            CHECK_EQ(glGetError(), GL_INVALID_OPERATION);
+        }
+        if (i == 1 || i == 2) {
+            CHECK_PIXEL(4, 0, 255, 255, 255, 255);
+            CHECK_PIXEL(4, 8, i == 1 ? 255 : 0, 0, 0, 255);
+            CHECK_PIXEL(12, 8, 0, i == 2 ? 255 : 0, 0, 255);
+        } else CHECK_PIXEL(4, 8, 0, 0, 255, 255);
+    }
+    glUseProgram(0);
+    glDeleteProgram(p);
+    glDeleteFramebuffers(1, &f);
+    glDeleteTextures(1, &t);
+    CHECK_GL();
+}

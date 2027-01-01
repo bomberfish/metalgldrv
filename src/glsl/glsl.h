@@ -286,6 +286,7 @@ struct StageSubroutines {
 };
 
 struct Reflection {
+    int numViews = 1;
     uint32_t stageMask = 0;
     std::vector<Attribute> attributes;
     std::vector<FragOutput> fragOutputs;
