@@ -287,6 +287,8 @@ static void texImage(Context* ctx, GLenum target, GLint level, GLint internalfor
         d = 1;
     }
     if (target == GL_TEXTURE_CUBE_MAP_ARRAY && (w != h || d % 6)) return ctx->setError(GL_INVALID_VALUE);
+    if (ctx->pixelUnpackBuffer && w && h && d &&
+        !validateUnpackRange(ctx, pixels, clientImageSize(format, type, w, h, d, pixelStoreFor(ctx->unpack, target)))) return;
     // A generic compressed internal format reports the specific format chosen.
     GLenum reported = f->comp == Comp::Compressed ? f->internalFormat : (GLenum)internalformat;
     defineLevel(t, face, level, w, h, d, reported, f);
@@ -330,10 +332,11 @@ static void texSubImage(Context* ctx, Texture* t, GLenum target, GLint level, GL
             if (x < 0 || y < 0 || (int64_t)x + w > L.width || (int64_t)y + h > L.height) return ctx->setError(GL_INVALID_VALUE);
             if (GLenum e = texImageFormatError(L.fmt, format, type, t->target)) return ctx->setError(e);
         }
-        if (!w || !h || (!pixels && !ctx->pixelUnpackBuffer)) return;
+        if (!w || !h || !d || (!pixels && !ctx->pixelUnpackBuffer)) return;
+        if (ctx->pixelUnpackBuffer && !validateUnpackRange(ctx, pixels, clientImageSize(format, type, w, h, d, ctx->unpack))) return;
         const size_t stride = clientLayout(format, type, w, h, ctx->unpack).imageStride;
         for (int i = 0; i < d; i++)
-            uploadTexSubImage(ctx, t, level, z + i, x, y, 0, w, h, 1, format, type, (const uint8_t*)pixels + (ctx->unpack.skipImages + i) * stride);
+            uploadTexSubImage(ctx, t, level, z + i, x, y, 0, w, h, 1, format, type, (const void*)((uintptr_t)pixels + ((size_t)ctx->unpack.skipImages + i) * stride));
         return;
     }
     const TexImageLevel& L = t->levels[face][level];
@@ -419,6 +422,10 @@ static void compressedTexImage(Context* ctx, GLenum target, GLint level, GLenum 
     if (t->immutable || t->hasHandle) return ctx->setError(GL_INVALID_OPERATION);
     int face = faceIndex(target);
     if (dims == 2) d = 1;
+    if (ctx->pixelUnpackBuffer && w && h && d) {
+        const auto cl = compressedLayout(f, w, h, dims, ctx->unpack);
+        if (!validateUnpackRange(ctx, data, std::max((size_t)imageSize, cl.extent(d)))) return;
+    }
     defineLevel(t, face, level, w, h, d, internalformat, f);
     if ((data || ctx->pixelUnpackBuffer) && w && h && d) uploadCompressedSubImage(ctx, t, level, face, 0, 0, 0, w, h, d, imageSize, data);
 }
@@ -488,9 +495,11 @@ static void compressedSubImage(Context* ctx, Texture* t, GLenum target, GLint le
     if (cubeLayers) {
         const size_t image = storageImageBytes(f, w, h);
         const CompressedLayout cl = compressedLayout(f, w, h, 3, ctx->unpack);
+        if (ctx->pixelUnpackBuffer && !validateUnpackRange(ctx, data, std::max((size_t)imageSize, cl.extent(d)))) return;
+        const size_t skip = cl.skipBytes - compressedLayout(f, w, h, 2, ctx->unpack).skipBytes;
         for (int i = 0; i < d; i++)  // face images are 2D: the skipped images go into the address
             uploadCompressedSubImage(ctx, t, level, z + i, x, y, 0, w, h, 1, (GLsizei)image,
-                                     (const uint8_t*)data + cl.skipBytes - compressedLayout(f, w, h, 2, ctx->unpack).skipBytes + i * cl.imageStride);
+                                     (const void*)((uintptr_t)data + skip + i * cl.imageStride));
         return;
     }
     uploadCompressedSubImage(ctx, t, level, face, x, y, z, w, h, d, imageSize, data);
@@ -1363,7 +1372,7 @@ static void getTexImage(Context* ctx, Texture* t, GLenum target, GLint level, GL
     if (Buffer* pbo = ctx->pixelPackBuffer.get()) {
         if (pboOffsetMisaligned(pbo, pixels, type)) return ctx->setError(GL_INVALID_OPERATION, "unaligned PBO offset");
         if (pbo->mapped && !(pbo->mapAccess & GL_MAP_PERSISTENT_BIT)) return ctx->setError(GL_INVALID_OPERATION);
-        if ((size_t)pixels + need > (size_t)pbo->size) return ctx->setError(GL_INVALID_OPERATION);
+        if (!pbo->containsRange((size_t)pixels, need)) return ctx->setError(GL_INVALID_OPERATION);
         if (pbo->lastUse && !ctx->dev->isComplete(pbo->lastUse)) ctx->waitForResource(pbo->lastUse);
         dst = staging.begin(ctx, pbo, (size_t)pixels, need);
     } else if (bufSize >= 0 && need > (size_t)bufSize) {
@@ -1487,7 +1496,7 @@ static void getCompressedImage(Context* ctx, Texture* t, GLenum target, GLint le
     PackStaging staging;
     if (Buffer* pbo = ctx->pixelPackBuffer.get()) {
         if (pbo->mapped && !(pbo->mapAccess & GL_MAP_PERSISTENT_BIT)) return ctx->setError(GL_INVALID_OPERATION, "pack buffer is mapped");
-        if ((size_t)pixels + need > (size_t)pbo->size) return ctx->setError(GL_INVALID_OPERATION, "pack buffer too small");
+        if (!pbo->containsRange((size_t)pixels, need)) return ctx->setError(GL_INVALID_OPERATION, "pack buffer too small");
         if (pbo->lastUse && !ctx->dev->isComplete(pbo->lastUse)) ctx->waitForResource(pbo->lastUse);
         dst = staging.begin(ctx, pbo, (size_t)pixels, need);
     } else {

@@ -1180,7 +1180,7 @@ bool readFramebufferPixels(Context* ctx, Framebuffer* fb, int x, int y, int w, i
                                                     (format == GL_RGBA || format == GL_BGRA) &&
                                                     (type == GL_UNSIGNED_BYTE || type == GL_UNSIGNED_INT_8_8_8_8_REV)) {
         bool swapRB = (format == GL_BGRA) != bgraStorage, opaque = f->baseFormat == GL_RGB;
-        if ((size_t)pixels + need > (size_t)pbo->size) {
+        if (!pbo->containsRange((size_t)pixels, need)) {
             ctx->setError(GL_INVALID_OPERATION, "pack buffer %u too small", pbo->name);
             return false;
         }
@@ -1214,7 +1214,7 @@ bool readFramebufferPixels(Context* ctx, Framebuffer* fb, int x, int y, int w, i
                                                     f->baseFormat != GL_LUMINANCE_ALPHA && f->baseFormat != GL_INTENSITY &&
                                                     f->baseFormat != GL_ALPHA && f->kind != FmtKind::UInt && f->kind != FmtKind::SInt && f->kind != FmtKind::Snorm &&
                                                     !(ctx->clampReadColor == GL_TRUE && f->kind != FmtKind::Unorm)) {
-        if ((size_t)pixels + need > (size_t)pbo->size) {
+        if (!pbo->containsRange((size_t)pixels, need)) {
             ctx->setError(GL_INVALID_OPERATION, "pack buffer %u too small", pbo->name);
             return false;
         }
@@ -1241,7 +1241,7 @@ bool readFramebufferPixels(Context* ctx, Framebuffer* fb, int x, int y, int w, i
     uint8_t* dst;
     PackStaging staging;
     if (Buffer* pbo = ctx->pixelPackBuffer.get()) {
-        if ((size_t)pixels + need > (size_t)pbo->size) {
+        if (!pbo->containsRange((size_t)pixels, need)) {
             ctx->setError(GL_INVALID_OPERATION);
             return false;
         }

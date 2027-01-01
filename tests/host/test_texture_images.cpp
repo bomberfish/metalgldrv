@@ -172,6 +172,15 @@ TEST(cube_map_compressed_sub_image) {
     CHECK_GL();
     glGetCompressedTextureImage(t, 0, 384, o.data());
     CHECK(o == d);
+    GLuint b;
+    glGenBuffers(1, &b);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, b);
+    glBufferData(GL_PIXEL_UNPACK_BUFFER, 64, d.data(), GL_STATIC_DRAW);
+    glCompressedTextureSubImage3D(t, 0, 0, 0, 2, 8, 8, 2, GL_COMPRESSED_RGBA_S3TC_DXT5_EXT, 128, nullptr);
+    CHECK_ERROR(GL_INVALID_OPERATION);
+    glGetCompressedTextureImage(t, 0, 384, o.data());
+    CHECK(o == d);
+    glDeleteBuffers(1, &b);
     glCompressedTextureSubImage3D(t, 0, 0, 0, 3, 8, 8, 1, GL_COMPRESSED_RGBA_S3TC_DXT5_EXT, 64, d.data());
     glGetCompressedTextureImage(t, 0, 384, o.data());
     CHECK_EQ((int)o[3 * 64], 1);
@@ -643,5 +652,58 @@ TEST(texture_buffer_rgb32_updates) {
     glDeleteBuffers(1, &b);
     glDeleteVertexArrays(1, &vao);
     glDeleteProgram(p);
+    CHECK_GL();
+}
+
+TEST(cube_map_unpack_is_atomic) {
+    GLuint t, b;
+    glCreateTextures(GL_TEXTURE_CUBE_MAP, 1, &t);
+    glTextureStorage2D(t, 1, GL_RGBA8, 2, 2);
+    auto initial = solid(24, 1, 2, 3, 4);
+    auto update = solid(8, 9, 9, 9, 9);
+    glTextureSubImage3D(t, 0, 0, 0, 0, 2, 2, 6, GL_RGBA, GL_UNSIGNED_BYTE, initial.data());
+    glGenBuffers(1, &b);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, b);
+    glBufferData(GL_PIXEL_UNPACK_BUFFER, update.size(), update.data(), GL_STATIC_DRAW);
+    glPixelStorei(GL_UNPACK_SKIP_IMAGES, 1);
+    glTextureSubImage3D(t, 0, 0, 0, 0, 2, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    CHECK_ERROR(GL_INVALID_OPERATION);
+    Bytes out(initial.size());
+    glGetTextureImage(t, 0, GL_RGBA, GL_UNSIGNED_BYTE, out.size(), out.data());
+    CHECK(out == initial);
+
+    // Include both an offset and a skipped image. The last face ends
+    // exactly at the end of the buffer.
+    update = solid(13, 9, 8, 7, 6);
+    memset(update.data(), 0, 20);
+    glBufferData(GL_PIXEL_UNPACK_BUFFER, update.size(), update.data(), GL_STATIC_DRAW);
+    glTextureSubImage3D(t, 0, 0, 0, 2, 2, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, (void*)4);
+    glGetTextureImage(t, 0, GL_RGBA, GL_UNSIGNED_BYTE, out.size(), out.data());
+    memcpy(initial.data() + 32, update.data() + 20, 32);
+    CHECK(out == initial);
+    glPixelStorei(GL_UNPACK_SKIP_IMAGES, 0);
+    CHECK_GL();
+    glDeleteTextures(1, &t);
+    glDeleteBuffers(1, &b);
+    CHECK_GL();
+}
+
+TEST(texture_unpack_redefinition_errors) {
+    GLuint t, b;
+    glGenTextures(1, &t);
+    glBindTexture(GL_TEXTURE_2D, t);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glGenBuffers(1, &b);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, b);
+    glBufferData(GL_PIXEL_UNPACK_BUFFER, 8, nullptr, GL_STATIC_DRAW);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    CHECK_ERROR(GL_INVALID_OPERATION);
+    glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RGBA_S3TC_DXT5_EXT, 4, 4, 0, 16, nullptr);
+    CHECK_ERROR(GL_INVALID_OPERATION);
+    GLint w = 0;
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &w);
+    CHECK_EQ(w, 1);
+    glDeleteBuffers(1, &b);
+    glDeleteTextures(1, &t);
     CHECK_GL();
 }

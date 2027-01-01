@@ -110,6 +110,9 @@ public:
         lastUse = lastGpuWrite = serial;
         ++contentVersion;
     }
+    bool containsRange(size_t offset, size_t bytes) const {
+        return offset <= (size_t)size && bytes <= (size_t)size - offset;
+    }
     bool mappedForWrite() const { return mapped && (mapAccess & GL_MAP_WRITE_BIT); }
     // Flat-shading provoking-vertex emulation. Pages of whole primitives are rotated
     // on demand at their original offsets (draw.mm, rotatedIndexBuffer).

@@ -26,7 +26,7 @@ id<MTLTexture> dummyTexture(Context* ctx, MTLTextureType type, FmtKind kind);
 PixelStore pixelStoreFor(const PixelStore& ps, GLenum target);
 // Whether the offset `pixels` into the bound pixel buffer isn't a multiple of the size of `type`'s data.
 bool pboOffsetMisaligned(const Buffer* pbo, const void* pixels, GLenum type);
-const void* resolveUnpackSource(Context* ctx, const void* pixels, size_t needed, bool* err);
+bool validateUnpackRange(Context* ctx, const void* pixels, size_t needed);
 void uploadTexSubImage(Context* ctx, Texture* t, int level, int face, int x, int y, int z, int w, int h, int d, GLenum format,
                        GLenum type, const void* pixels);
 void uploadCompressedSubImage(Context* ctx, Texture* t, int level, int face, int x, int y, int z, int w, int h, int d,

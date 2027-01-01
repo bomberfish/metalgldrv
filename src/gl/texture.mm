@@ -887,20 +887,25 @@ PixelStore pixelStoreFor(const PixelStore& ps, GLenum target) {
     return r;
 }
 
-const void* resolveUnpackSource(Context* ctx, const void* pixels, size_t needed, bool* err) {
-    *err = false;
+// Preflight multi-image transfers and level redefinitions before mutating any
+// texture state. Checking the range must not wait for pending GPU writes.
+bool validateUnpackRange(Context* ctx, const void* pixels, size_t needed) {
+    Buffer* pbo = ctx->pixelUnpackBuffer.get();
+    if (!pbo) return true;
+    if (pbo->mapped && !(pbo->mapAccess & GL_MAP_PERSISTENT_BIT)) {
+        ctx->setError(GL_INVALID_OPERATION, "unpack buffer is mapped");
+        return false;
+    }
+    if (!pbo->containsRange((size_t)pixels, needed)) {
+        ctx->setError(GL_INVALID_OPERATION, "unpack buffer too small");
+        return false;
+    }
+    return true;
+}
+
+static const void* resolveUnpackSource(Context* ctx, const void* pixels, size_t needed) {
     if (Buffer* pbo = ctx->pixelUnpackBuffer.get()) {
         size_t off = (size_t)pixels;
-        if (pbo->mapped && !(pbo->mapAccess & GL_MAP_PERSISTENT_BIT)) {
-            ctx->setError(GL_INVALID_OPERATION, "unpack buffer is mapped");
-            *err = true;
-            return nullptr;
-        }
-        if (off + needed > (size_t)pbo->size) {
-            ctx->setError(GL_INVALID_OPERATION, "unpack buffer too small");
-            *err = true;
-            return nullptr;
-        }
         if (pbo->lastGpuWrite && !ctx->dev->isComplete(pbo->lastGpuWrite)) ctx->waitForResource(pbo->lastGpuWrite);
         return pbo->cpu ? pbo->cpu + off : bufferBytes(ctx, pbo, off, needed);
     }
@@ -958,12 +963,11 @@ static void copyStagingToTexture(Context* ctx, Texture* t, const UploadAlloc& up
 // byte offset of the first block/pixel, `rowStride`/`imageStride` the source pitches; `unit` the bytes of
 // one block (compressed) or pixel, which Metal requires offsets and pitches to be multiples of.
 // Returns false (nothing done) when the copy can't be expressed; the caller then takes the CPU path.
-static bool copyFromUnpackBuffer(Context* ctx, Texture* t, size_t off, size_t extent, size_t rowStride, size_t imageStride,
+static bool copyFromUnpackBuffer(Context* ctx, Texture* t, size_t off, size_t rowStride, size_t imageStride,
                                  size_t unit, int level, int slice, int x, int y, int z, int w, int h, int d) {
     Buffer* pbo = ctx->pixelUnpackBuffer.get();
     if (!pbo || !pbo->mtl || !pbo->cpu || pbo->sparse || !t->mtl || t->sparse) return false;
-    if (pbo->mapped && !(pbo->mapAccess & GL_MAP_PERSISTENT_BIT)) return false;  // the CPU path reports the error
-    if (off + extent > (size_t)pbo->size || !unit || off % unit || rowStride % unit || imageStride % unit || off % 4 || rowStride % 4 || imageStride % 4)
+    if (!unit || off % unit || rowStride % unit || imageStride % unit || off % 4 || rowStride % 4 || imageStride % 4)
         return false;
     id<MTL4ComputeCommandEncoder> e = ctx->computeEncoder();
     // The buffer may have been written by a dispatch earlier in this encoder (shader storage or image
@@ -999,14 +1003,14 @@ void uploadTexSubImage(Context* ctx, Texture* t, int level, int face, int x, int
     const PixelStore ps = pixelStoreFor(ctx->unpack, t->target);
     ClientLayout cl = clientLayout(format, type, w, h, ps);
     size_t need = clientImageSize(format, type, w, h, d, ps);
+    if (ctx->pixelUnpackBuffer && !validateUnpackRange(ctx, pixels, need)) return;
     if (ctx->pixelUnpackBuffer && f->comp != Comp::D32F_S8 && f->comp != Comp::Compressed && !ctx->unpack.swapBytes &&
         directUploadCompatible(f, format, type) && t->target != GL_TEXTURE_1D_ARRAY && need >= cl.skipBytes &&
-        copyFromUnpackBuffer(ctx, t, (size_t)pixels + cl.skipBytes, need - cl.skipBytes, cl.rowStride, cl.imageStride, f->bytesPerPixel, level,
+        copyFromUnpackBuffer(ctx, t, (size_t)pixels + cl.skipBytes, cl.rowStride, cl.imageStride, f->bytesPerPixel, level,
                              sliceBase, mx, my, mz, mw, mh, md))
         return;
-    bool err;
-    const uint8_t* src = (const uint8_t*)resolveUnpackSource(ctx, pixels, need, &err);
-    if (err || !src) return;
+    const uint8_t* src = (const uint8_t*)resolveUnpackSource(ctx, pixels, need);
+    if (!src) return;
     src += cl.skipBytes;
     size_t rowBytes = storageRowBytes(f, w);
     size_t imageBytes = rowBytes * h;
@@ -1078,13 +1082,14 @@ void uploadCompressedSubImage(Context* ctx, Texture* t, int level, int face, int
     // Metal requires block-aligned copy sizes clamped to the level size.
     int lw = std::max(1, t->storageW >> level), lh = std::max(1, t->storageH >> level);
     int cw = std::min(w, lw - x), ch = std::min(h, lh - y);
+    const size_t need = std::max((size_t)imageSize, cl.extent(d));
+    if (ctx->pixelUnpackBuffer && !validateUnpackRange(ctx, data, need)) return;
     if (ctx->pixelUnpackBuffer && cl.rowBytes == rowBytes &&
-        copyFromUnpackBuffer(ctx, t, (size_t)data + cl.skipBytes, std::max((size_t)imageSize, cl.extent(d)) - cl.skipBytes, cl.rowStride,
+        copyFromUnpackBuffer(ctx, t, (size_t)data + cl.skipBytes, cl.rowStride,
                              d > 1 ? cl.imageStride : cl.rowStride * cl.rows, storageRowBytes(f, f->blockW), level, slice, x, y, mz, cw, ch, d))
         return;
-    bool err;
-    const uint8_t* src = (const uint8_t*)resolveUnpackSource(ctx, data, std::max((size_t)imageSize, cl.extent(d)), &err);
-    if (err || !src) return;
+    const uint8_t* src = (const uint8_t*)resolveUnpackSource(ctx, data, need);
+    if (!src) return;
     UploadAlloc up = ctx->upload(imgBytes * d, 16);
     if (cl.skipBytes == 0 && cl.rowStride == rowBytes && cl.imageStride == imgBytes) {
         memcpy(up.cpu, src, imgBytes * d);
