@@ -341,11 +341,13 @@ struct Attachment {
     Ref<Renderbuffer> rb;
     int level = 0;
     int layer = 0;          // layer / cube face (cube: face index), -1 = layered
+    Ref<Renderbuffer> implicitMS;  // EXT/OVR multisampled render to texture, shared by packed depth + stencil
     int views = 0;  // OVR_multiview, layer is the first slice
     bool layered = false;
     bool operator==(const Attachment& o) const {
         return type == o.type && tex.get() == o.tex.get() && rb.get() == o.rb.get() && level == o.level && layer == o.layer &&
-               views == o.views && layered == o.layered;
+               views == o.views && layered == o.layered &&
+               (implicitMS ? implicitMS->samples : 0) == (o.implicitMS ? o.implicitMS->samples : 0);
     }
 };
 

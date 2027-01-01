@@ -342,6 +342,7 @@ id<MTL4RenderCommandEncoder> Context::newRenderEncoder(MTL4RenderPassDescriptor*
         mtlNoteWrite(rp.depthAttachment.texture);
         mtlNoteWrite(rp.depthAttachment.resolveTexture);
         mtlNoteWrite(rp.stencilAttachment.texture);
+        mtlNoteWrite(rp.stencilAttachment.resolveTexture);
         return e;
     }
 }
@@ -517,6 +518,14 @@ id<MTLBuffer> Context::uploadBuffer(uint64_t gpu, NSUInteger* offset) {
 // Fills a render pass descriptor (Metal 4 or classic) for pass `p`, with the pending clears as load actions.
 template <class RP>
 static void fillPassDescriptor(RP* rp, const PassDesc& p, const PendingClear& clear) {
+    auto store = [](MTLRenderPassAttachmentDescriptor* dst, const PassAttachment& a) {
+        if (a.resolve) {
+            dst.resolveTexture = a.resolve;
+            dst.resolveLevel = a.resolveLevel;
+            dst.resolveSlice = a.resolveSlice;
+            dst.storeAction = MTLStoreActionMultisampleResolve;
+        } else dst.storeAction = MTLStoreActionStore;
+    };
     for (int i = 0; i < kMaxDrawBuffers; i++) {
         if (!p.color[i].tex) continue;
         MTLRenderPassColorAttachmentDescriptor* c = rp.colorAttachments[i];
@@ -524,7 +533,7 @@ static void fillPassDescriptor(RP* rp, const PassDesc& p, const PendingClear& cl
         c.level = p.color[i].level;
         c.slice = p.color[i].slice;
         c.depthPlane = p.color[i].depthPlane;
-        c.storeAction = MTLStoreActionStore;
+        store(c, p.color[i]);
         if (clear.colorMask & (1u << i)) {
             c.loadAction = MTLLoadActionClear;
             const FormatInfo* f = formatInfoForMTL(p.color[i].tex.pixelFormat);
@@ -545,7 +554,7 @@ static void fillPassDescriptor(RP* rp, const PassDesc& p, const PendingClear& cl
         d.texture = p.depth.tex;
         d.level = p.depth.level;
         d.slice = p.depth.slice;
-        d.storeAction = MTLStoreActionStore;
+        store(d, p.depth);
         d.loadAction = clear.depth ? MTLLoadActionClear : MTLLoadActionLoad;
         d.clearDepth = clear.depthValue;
     }
@@ -554,7 +563,7 @@ static void fillPassDescriptor(RP* rp, const PassDesc& p, const PendingClear& cl
         s.texture = p.stencil.tex;
         s.level = p.stencil.level;
         s.slice = p.stencil.slice;
-        s.storeAction = MTLStoreActionStore;
+        store(s, p.stencil);
         s.loadAction = clear.stencil ? MTLLoadActionClear : MTLLoadActionLoad;
         s.clearStencil = clear.stencilValue;
     }
@@ -788,6 +797,50 @@ void Context::waitForResource(uint64_t lastUse, uint64_t timeoutNs) {
 // ---------------------------------------------------------------------------
 // render passes
 // ---------------------------------------------------------------------------
+// The GL texture stays single sampled. Allocate only the selected views
+// of the implicit MS buffer. Resolve to the original mip and slice range.
+static bool implicitTarget(Context* ctx, const Attachment& a, PassAttachment& pa, int w, int h) {
+    Renderbuffer* rb = a.implicitMS.get();
+    int layers = std::max(1, a.views);
+    if (!rb->mtl || rb->width != w || rb->height != h || rb->mtl.pixelFormat != pa.tex.pixelFormat) {
+        MTLTextureDescriptor* td = texture2DDescriptor(pa.tex.pixelFormat, w, h);
+        td.textureType = layers > 1 ? MTLTextureType2DMultisampleArray : MTLTextureType2DMultisample;
+        td.arrayLength = layers;
+        td.sampleCount = rb->samples;
+        td.storageMode = MTLStorageModePrivate;
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        id<MTLTexture> ms = [ctx->dev->mtl newTextureWithDescriptor:td];
+        if (!ms) return ctx->setError(GL_OUT_OF_MEMORY), false;
+        ctx->dev->makeResident(ms);
+        if (rb->mtl) ctx->dev->releaseAfter(rb->mtl, rb->lastUse);
+        rb->mtl = ms;
+        rb->width = w;
+        rb->height = h;
+    }
+    rb->lastUse = ctx->serial();
+    pa.resolve = pa.tex;
+    pa.resolveLevel = pa.level;
+    pa.resolveSlice = pa.slice;
+    pa.tex = rb->mtl;
+    pa.level = pa.slice = 0;
+    return true;
+}
+
+// An encoder boundary resolves and discards the samples. Replicate the
+// current texture into all samples on a later load. A full clear skips it.
+static void loadImplicit(Context* ctx, const PassAttachment& a, BlitParams::What what) {
+    BlitParams b = {};
+    b.what = what;
+    b.src = a.resolve;
+    b.srcLevel = a.resolveLevel;
+    b.srcRect[2] = b.dstRect[2] = a.tex.width;
+    b.srcRect[3] = b.dstRect[3] = a.tex.height;
+    for (NSUInteger i = 0; i < a.tex.arrayLength; i++) {
+        b.srcSlice = a.resolveSlice + i;
+        blitToTexture(ctx, b, a.tex, 0, i);
+    }
+}
+
 bool Context::resolvePass(PassDesc& p) {
     p = PassDesc();
     Framebuffer* fb = drawFb.get();
@@ -834,6 +887,10 @@ bool Context::resolvePass(PassDesc& p) {
         p.color[i].level = a.type == GL_TEXTURE ? a.level : 0;
         if (t.textureType == MTLTextureType3D) p.color[i].depthPlane = a.layered ? 0 : a.layer;
         else p.color[i].slice = a.layered ? 0 : a.layer;
+        if (a.implicitMS) {
+            if (!implicitTarget(this, a, p.color[i], aw, ah)) return false;
+            samples = a.implicitMS->samples;
+        }
         if (a.layered) {
             layered = true;
             int l = t.textureType == MTLTextureType3D ? std::max(1, (int)(t.depth >> a.level)) : (int)t.arrayLength * (t.textureType == MTLTextureTypeCube || t.textureType == MTLTextureTypeCubeArray ? 6 : 1);
@@ -857,6 +914,10 @@ bool Context::resolvePass(PassDesc& p) {
         pa.tex = t;
         pa.level = a.type == GL_TEXTURE ? a.level : 0;
         pa.slice = a.layered ? 0 : a.layer;
+        if (a.implicitMS) {
+            if (!implicitTarget(this, a, pa, aw, ah)) return false;
+            samples = a.implicitMS->samples;
+        }
         if (k == 0 && hasD) p.depth = pa;
         if (k == 1 && hasS) p.stencil = pa;
         if (a.layered) {
@@ -893,6 +954,12 @@ void Context::beginPass() {
         return;
     }
     MTL4RenderPassDescriptor* rp = [MTL4RenderPassDescriptor new];
+    if (p.samples > 1) {
+        for (int i = 0; i < kMaxDrawBuffers; i++)
+            if (p.color[i].resolve && !(pendingClear.colorMask & (1u << i))) loadImplicit(this, p.color[i], BlitParams::Color);
+        if (p.depth.resolve && !pendingClear.depth) loadImplicit(this, p.depth, BlitParams::Depth);
+        if (p.stencil.resolve && !pendingClear.stencil) loadImplicit(this, p.stencil, BlitParams::Stencil);
+    }
     fillPassDescriptor(rp, p, pendingClear);
     if (visibilityBuffer) {
         rp.visibilityResultBuffer = visibilityBuffer;

@@ -117,11 +117,14 @@ struct UploadAlloc {
 };
 
 struct PassAttachment {
+    id<MTLTexture> resolve = nil;  // single-sample GL destination, when rendering into an implicit MS buffer
+    int resolveLevel = 0, resolveSlice = 0;
     id<MTLTexture> tex = nil;
     int level = 0, slice = 0, depthPlane = 0;
     bool noAlpha = false;  // default framebuffer without alpha bits: alpha stays 1 (never written, cleared to 1)
     bool operator==(const PassAttachment& o) const {
-        return tex == o.tex && level == o.level && slice == o.slice && depthPlane == o.depthPlane;
+        return resolve == o.resolve && resolveLevel == o.resolveLevel && resolveSlice == o.resolveSlice &&
+               tex == o.tex && level == o.level && slice == o.slice && depthPlane == o.depthPlane;
     }
 };
 

@@ -1538,3 +1538,115 @@ TEST(legacy_dsa_bindings) {
     glDeleteTextures(3, names);
     CHECK_GL();
 }
+
+TEST(multiview_msaa_resolve) {
+    if (!hasExtension("GL_OVR_multiview_multisampled_render_to_texture")) return;
+    GLuint f, color, depth;
+    glCreateFramebuffers(1, &f);
+    glBindFramebuffer(GL_FRAMEBUFFER, f);
+    glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &color);
+    glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &depth);
+    glTextureStorage3D(color, 2, GL_RGBA8, 32, 32, 4);
+    glTextureStorage3D(depth, 2, GL_DEPTH_COMPONENT32F, 32, 32, 2);
+    GLubyte blue[] = {0, 0, 255, 255};
+    glClearTexImage(color, 1, GL_RGBA, GL_UNSIGNED_BYTE, blue);
+    auto attach = [&](GLenum slot, GLuint texture, int samples, int base) {
+        glFramebufferTextureMultisampleMultiviewOVR(GL_FRAMEBUFFER, slot, texture, 1, samples, base, 2);
+    };
+    attach(GL_COLOR_ATTACHMENT0, color, 8, 1);
+    CHECK_EQ(glGetError(), GL_INVALID_VALUE);
+    attach(GL_COLOR_ATTACHMENT0, color, 4, 1);
+    attach(GL_DEPTH_ATTACHMENT, depth, 2, 0);
+    CHECK_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER), GL_FRAMEBUFFER_INCOMPLETE_MULTISAMPLE);
+    attach(GL_DEPTH_ATTACHMENT, depth, 4, 0);
+    CHECK_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
+    GLint v = 0;
+    glGetIntegerv(GL_SAMPLES, &v);
+    CHECK_EQ(v, 4);
+    glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_SAMPLES_EXT, &v);
+    CHECK_EQ(v, 4);
+    GLuint p = compileProgram(R"(#version 450 core
+        #extension GL_OVR_multiview2 : require
+        layout(num_views=2) in;
+        in vec2 pos;
+        flat out uint view;
+        void main() {
+            view = gl_ViewID_OVR;
+            gl_Position = vec4(pos, float(view) - 0.5, 1);
+        })", R"(#version 450 core
+        flat in uint view;
+        out vec4 c;
+        void main() {
+            float f = gl_SampleID < 2 ? 1.0 : 0.0;
+            c = view == 0u ? vec4(f,0,0,1) : vec4(0,f,0,1);
+        })");
+    glUseProgram(p);
+    glViewport(0, 0, 16, 16);
+    glEnable(GL_DEPTH_TEST);
+    glClearDepth(1);
+    glClear(GL_DEPTH_BUFFER_BIT);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, 8, 16);
+    drawQuad(p);
+    glFinish();
+    glScissor(8, 0, 8, 8);
+    drawQuad(p);
+    glDisable(GL_SCISSOR_TEST);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    for (int i = 0; i < 4; i++) {
+        for (int x : {4, 12}) {
+            GLubyte px[4] = {};
+            glGetTextureSubImage(color, 1, x, 4, i, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, sizeof px, px);
+            CHECK(abs(px[0] - (i == 1 ? 128 : 0)) <= 1);
+            CHECK(abs(px[1] - (i == 2 ? 128 : 0)) <= 1);
+            CHECK_EQ(px[2], i == 0 || i == 3 ? 255 : 0);
+        }
+        GLubyte px[4] = {};
+        glGetTextureSubImage(color, 1, 12, 12, i, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, sizeof px, px);
+        CHECK(!memcmp(px, blue, 4));
+    }
+    for (int i = 0; i < 2; ++i) {
+        float d = 0;
+        glGetTextureSubImage(depth, 1, 4, 4, i, 1, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, sizeof d, &d);
+        CHECK(fabs(d - (i ? 0.75 : 0.25)) < 0.001);
+    }
+    glUseProgram(0);
+    glDeleteProgram(p);
+    glDeleteFramebuffers(1, &f);
+    glDeleteTextures(1, &depth);
+    glDeleteTextures(1, &color);
+    CHECK_GL();
+}
+
+TEST(multisampled_render_to_texture_ext) {
+    if (!hasExtension("GL_EXT_multisampled_render_to_texture")) return;
+    GLuint t, f;
+    glCreateTextures(GL_TEXTURE_2D, 1, &t);
+    glTextureStorage2D(t, 1, GL_RGBA8, 16, 16);
+    glCreateFramebuffers(1, &f);
+    glBindFramebuffer(GL_FRAMEBUFFER, f);
+    glFramebufferTexture2DMultisampleEXT(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, t, 0, 2);
+    CHECK_EQ(glGetError(), GL_INVALID_ENUM);
+    glFramebufferTexture2DMultisampleEXT(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t, 0, 2);
+    CHECK_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
+    glViewport(0, 0, 16, 16);
+    glClearColor(0, 0, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    GLuint p = compileProgram("#version 450 core\nin vec2 pos; void main(){ gl_Position = vec4(pos, 0, 1); }",
+                              "#version 450 core\nout vec4 c; void main(){ c = vec4(1,0,0,1); }");
+    glUseProgram(p);
+    glEnable(GL_SAMPLE_MASK);
+    glSampleMaski(0, 1);
+    drawQuad(p);
+    CHECK_PIXEL(8, 8, 128, 0, 128, 255);
+    glFramebufferTexture2DMultisampleEXT(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t, 0, 0);
+    GLint samples = 1;
+    glGetIntegerv(GL_SAMPLES, &samples);
+    CHECK_EQ(samples, 0);
+    CHECK_PIXEL(8, 8, 128, 0, 128, 255);
+    glUseProgram(0);
+    glDeleteProgram(p);
+    glDeleteFramebuffers(1, &f);
+    glDeleteTextures(1, &t);
+    CHECK_GL();
+}

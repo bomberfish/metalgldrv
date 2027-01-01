@@ -45,7 +45,7 @@ static GLenum attachmentStatus(Context* ctx, const Attachment& a, bool isColor, 
         if (t->msArray) return GL_FRAMEBUFFER_UNSUPPORTED;  // emulated multisample storage
         *w = L.width;
         *h = t->target == GL_TEXTURE_1D || t->target == GL_TEXTURE_1D_ARRAY ? 1 : L.height;
-        *samples = t->samples;
+        *samples = a.implicitMS ? a.implicitMS->samples : t->samples;
         if (a.layered) {
             *layered = true;
             *layers = t->target == GL_TEXTURE_CUBE_MAP ? 6 : t->target == GL_TEXTURE_1D_ARRAY ? L.height : L.depth;
@@ -438,6 +438,10 @@ static void setAttachment(Context* ctx, Framebuffer* fb, GLenum attachment, cons
     if (fb == ctx->drawFb.get()) ctx->applyClearNow();
     fb->att[idx] = a;
     if (ds) fb->att[kAttStencil] = a;
+    else if (a.implicitMS && (idx == kAttDepth || idx == kAttStencil)) {
+        Attachment& other = fb->att[idx == kAttDepth ? kAttStencil : kAttDepth];
+        if (a == other) fb->att[idx].implicitMS = other.implicitMS;
+    }
     fb->version++;
     if (fb == ctx->drawFb.get()) ctx->passDirty = true;
 }
@@ -445,10 +449,14 @@ static void setAttachment(Context* ctx, Framebuffer* fb, GLenum attachment, cons
 enum class FbTexCall { Texture, TextureND, TextureLayer };
 
 static void framebufferTexture(Context* ctx, Framebuffer* fb, GLenum attachment, GLenum textarget, GLuint texture, GLint level, GLint layer,
-                               bool layered, FbTexCall call = FbTexCall::TextureND, int views = 0) {
+                               bool layered, FbTexCall call = FbTexCall::TextureND, int views = 0, int samples = 0) {
     Attachment a;
     if (texture) {
         a.views = views;
+        if (samples > 0) {
+            a.implicitMS = new Renderbuffer();
+            a.implicitMS->samples = samples <= 2 ? 2 : 4;
+        }
         Texture* t = ctx->share->textures.get(texture);
         // Missing textures: INVALID_VALUE for (Named)FramebufferTexture, INVALID_OPERATION
         // for the others (GL 4.6 9.2.8; Mesa does the same).
@@ -545,10 +553,35 @@ API void APIENTRY glFramebufferTexture3D(GLenum target, GLenum attachment, GLenu
     framebufferTexture(ctx, fb, attachment, texture ? textarget : 0, texture, level, zoffset, false);
 }
 
-static void multiviewAttachment(Context* ctx, Framebuffer* fb, GLenum attachment, GLuint texture, GLint level, GLint base, GLsizei count) {
+static void multiviewAttachment(Context* ctx, Framebuffer* fb, GLenum attachment, GLuint texture, GLint level, GLint base, GLsizei count, int samples = 0) {
     if (!ctx->dev->caps.multiview || !fb || fb->isDefault) return ctx->setError(GL_INVALID_OPERATION);
-    if (count < 1 || count > 2) return ctx->setError(GL_INVALID_VALUE);
-    framebufferTexture(ctx, fb, attachment, 0, texture, level, base, false, FbTexCall::TextureLayer, count);
+    if (count < 1 || count > 2 || samples < 0 || samples > 4) return ctx->setError(GL_INVALID_VALUE);
+    framebufferTexture(ctx, fb, attachment, 0, texture, level, base, false, FbTexCall::TextureLayer, count, samples);
+}
+
+API void APIENTRY glFramebufferTextureMultisampleMultiviewOVR(GLenum target, GLenum attachment, GLuint texture,
+                                                               GLint level, GLsizei samples, GLint base, GLsizei count) {
+    MGL_CTX();
+    Framebuffer* fb = fbTarget(ctx, target);
+    if (!fb && ctx->error) return;
+    multiviewAttachment(ctx, fb, attachment, texture, level, base, count, samples);
+}
+
+API void APIENTRY glFramebufferTexture2DMultisampleEXT(GLenum target, GLenum attachment, GLenum textarget, GLuint texture,
+                                                       GLint level, GLsizei samples) {
+    MGL_CTX();
+    Framebuffer* fb = fbTarget(ctx, target);
+    if (!fb && ctx->error) return;
+    if (attachment != GL_COLOR_ATTACHMENT0 || (textarget != GL_TEXTURE_2D &&
+        (textarget < GL_TEXTURE_CUBE_MAP_POSITIVE_X || textarget > GL_TEXTURE_CUBE_MAP_NEGATIVE_Z))) return ctx->setError(GL_INVALID_ENUM);
+    if (samples < 0 || samples > 4) return ctx->setError(GL_INVALID_VALUE);
+    framebufferTexture(ctx, fb, attachment, textarget, texture, level, 0, false, FbTexCall::TextureND, 0, samples);
+}
+
+API void APIENTRY glRenderbufferStorageMultisampleEXT(GLenum target, GLsizei samples, GLenum format, GLsizei w, GLsizei h) {
+    MGL_CTX();
+    if (samples > 4) return ctx->setError(GL_INVALID_VALUE);
+    glRenderbufferStorageMultisample(target, samples, format, w, h);
 }
 
 API void APIENTRY glFramebufferTextureMultiviewOVR(GLenum target, GLenum attachment, GLuint texture, GLint level, GLint base, GLsizei count) {
@@ -711,6 +744,7 @@ static void fbAttachmentParam(Context* ctx, Framebuffer* fb, GLenum attachment, 
         if (a.type != GL_TEXTURE) break;
         *params = a.tex->target == GL_TEXTURE_CUBE_MAP ? 0 : a.layer;  // the face is TEXTURE_CUBE_MAP_FACE
         return;
+    case GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_SAMPLES_EXT: *params = a.implicitMS ? a.implicitMS->samples : 0; return;
     case GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_NUM_VIEWS_OVR: *params = a.views; return;
     case GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_BASE_VIEW_INDEX_OVR: *params = a.views ? a.layer : 0; return;
     case GL_FRAMEBUFFER_ATTACHMENT_LAYERED: if (a.type != GL_TEXTURE) break; *params = a.layered; return;
@@ -770,6 +804,7 @@ static int fbSamples(Framebuffer* fb) {
     if (fb->isDefault) return fb->surface && fb->surface->samples > 1 ? fb->surface->samples : 0;
     for (auto& a : fb->att) {
         if (a.type == GL_RENDERBUFFER && a.rb) return a.rb->samples > 1 ? a.rb->samples : 0;
+        if (a.implicitMS) return a.implicitMS->samples;
         if (a.type == GL_TEXTURE && a.tex) return a.tex->samples > 1 ? a.tex->samples : 0;
     }
     return fb->defaultSamples;

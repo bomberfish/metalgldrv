@@ -63,11 +63,11 @@ struct BlitColorArgs {
     texture2d_array<float> src;
 };
 fragment float4 blit_fs_nearest(QuadOut in [[stage_in]], constant BlitColorArgs& a [[buffer(1)]], constant QuadArgs& q [[buffer(0)]]) {
-    constexpr sampler s(filter::nearest, address::clamp_to_edge);
+    constexpr sampler s(filter::nearest, mip_filter::nearest, address::clamp_to_edge);
     return a.src.sample(s, in.uv, q.slice, level(q.lod));
 }
 fragment float4 blit_fs_linear(QuadOut in [[stage_in]], constant BlitColorArgs& a [[buffer(1)]], constant QuadArgs& q [[buffer(0)]]) {
-    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    constexpr sampler s(filter::linear, mip_filter::nearest, address::clamp_to_edge);
     return a.src.sample(s, in.uv, q.slice, level(q.lod));
 }
 struct BlitIntArgs { texture2d_array<int> src; };

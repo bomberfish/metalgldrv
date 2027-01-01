@@ -75,6 +75,8 @@ struct DeviceExtension {
 };
 const DeviceExtension kDeviceExtensions[] = {
     {"GL_OVR_multiview", true, [](const DeviceCaps& c) { return c.multiview; }},
+    {"GL_EXT_multisampled_render_to_texture", false, [](const DeviceCaps&) { return true; }},
+    {"GL_OVR_multiview_multisampled_render_to_texture", false, [](const DeviceCaps& c) { return c.multiview; }},
     {"GL_OVR_multiview2", true, [](const DeviceCaps& c) { return c.multiview; }},
     {"GL_EXT_depth_bounds_test", false, [](const DeviceCaps& c) { return c.depthBounds(); }},
     {"GL_ARB_bindless_texture", true, [](const DeviceCaps&) { return envFlag("METALGLDRV_EXPERIMENTAL_BINDLESS"); }},

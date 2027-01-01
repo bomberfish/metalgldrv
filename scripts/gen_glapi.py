@@ -126,7 +126,9 @@ def main():
     for ext in root.find("extensions"):
         name = ext.get("name")
         supported = ext.get("supported", "")
-        if "gl" not in supported.split("|") and "glcore" not in supported.split("|"):
+        # These ES extensions are also exposed by our desktop GL context.
+        render_to_texture = name in ("GL_OVR_multiview_multisampled_render_to_texture", "GL_EXT_multisampled_render_to_texture")
+        if not render_to_texture and "gl" not in supported.split("|") and "glcore" not in supported.split("|"):
             continue
         if not name.startswith(EXT_PREFIXES):
             continue
