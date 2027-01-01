@@ -1421,11 +1421,11 @@ std::pair<std::string, std::string> Emitter::texRef(const Expr* e) {
         auto* root = e;
         while (root->kind == EK::Index || root->kind == EK::Field) root = root->args[0];
         const Variable* v = root->kind == EK::Var ? root->var : nullptr;
-        if (!v || v->block || (!v->param && v->q.storage != Storage::Uniform) ||
+        if (!v || v->block || (v->param && v->type.base == BT::Struct) || (!v->param && v->q.storage != Storage::Uniform) ||
             v->q.layout.samplerBinding > 0 || v->q.layout.imageBinding > 0) {
             std::string h = ex(e);
             std::string table = "A->s" + std::to_string(P->handleTable);
-            std::string ref = "mgl_handle<" + texType(e->type, v ? v->q.memory : 0) + ">(" + table + ", " + h + ")";
+            std::string ref = "mgl_handle<" + texType(e->type, e->imageMemory()) + ">(" + table + ", " + h + ")";
             texSlot_ = -1;
             texBias_ = ref + ".bias";
             texBorder_.clear();
@@ -2392,10 +2392,11 @@ std::string Emitter::imageFn(const Expr* e, const std::string& n) {
     // read_write textures need fence() so the invocation sees its own writes (GLSL guarantees this)
     const Expr* imgRoot = A[0];
     while (imgRoot->kind == EK::Index) imgRoot = imgRoot->args[0];
-    uint8_t imgMem = imgRoot->kind == EK::Var ? imgRoot->var->q.memory : 0;
+    uint8_t imgMem = A[0]->imageMemory();
     bool rw = !(imgMem & (MemReadOnly | MemWriteOnly));
     // a writeonly parameter may stand for a read_write image: mgl_fence() is nothing for textures that can't be read
-    std::string fence = imgRoot->kind == EK::Var && imgRoot->var->param ? "mgl_fence(" + tex + ", 0)" : tex + ".fence()";
+    // A handle table is const device memory. Pass its texture by value to fence a thread-local reference.
+    std::string fence = texSlot_ < 0 ? "mgl_fence(" + tex + ", 0)" : tex + ".fence()";
     if (imgRoot->kind == EK::Var && imgRoot->var->param) rw = true;
     if (n == "imageStore") {
         std::string w = tex + ".write(" + ex(A[ai]) + ", " + loc + ")";

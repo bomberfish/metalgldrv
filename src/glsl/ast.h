@@ -56,7 +56,7 @@ struct Type {
     bool isVoid() const { return base == BT::Void && dims.empty(); }
     bool isFloatLike() const { return base == BT::Float || base == BT::Double; }
     bool isIntLike() const { return base == BT::Int || base == BT::UInt || base == BT::Int64 || base == BT::UInt64; }
-    bool is64() const { return base == BT::Double || base == BT::Int64 || base == BT::UInt64; }  // 8-byte components
+    bool is64() const { return base == BT::Double || base == BT::Int64 || base == BT::UInt64 || isHandle(); }  // 8-byte components
     int components() const { return cols ? cols * vec : vec; }  // of a non-array numeric type
     Type elem() const { Type t = *this; if (!t.dims.empty()) t.dims.erase(t.dims.begin()); return t; }  // strip outer array
     Type arrayOf(int n) const { Type t = *this; t.dims.insert(t.dims.begin(), n); return t; }
@@ -242,6 +242,13 @@ struct Expr {
     std::shared_ptr<ConstVal> cv; // set when the expression is a compile-time constant
     Expr* aux = nullptr;          // SubroutineCall: array index of the subroutine uniform (or null)
     bool isLvalue() const;
+    // Subscripts keep the image declaration's memory qualifiers.
+    uint8_t imageMemory() const {
+        const Expr* e = this;
+        while (e->kind == EK::Index) e = e->args[0];
+        if (e->kind == EK::Field) return e->args[0]->type.sdef->members[e->field].q.memory;
+        return e->kind == EK::Var ? e->var->q.memory : 0;
+    }
 };
 
 // ---------------------------------------------------------------------------

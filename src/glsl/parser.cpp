@@ -2950,8 +2950,8 @@ Expr* Parser::mkCall(const std::string& name, std::vector<Expr*> args, int ln) {
         if (const Variable* iv = imageRoot(args[0])) {
             bool load = name == "imageLoad" || name.compare(0, 11, "imageAtomic") == 0;
             bool store = name == "imageStore" || name.compare(0, 11, "imageAtomic") == 0;
-            if (load && (iv->q.memory & MemWriteOnly)) fail("'" + name + "' : cannot read from writeonly image '" + iv->name + "'", ln);
-            if (store && (iv->q.memory & MemReadOnly)) fail("'" + name + "' : cannot write to readonly image '" + iv->name + "'", ln);
+            if (load && (args[0]->imageMemory() & MemWriteOnly)) fail("'" + name + "' : cannot read from writeonly image '" + iv->name + "'", ln);
+            if (store && (args[0]->imageMemory() & MemReadOnly)) fail("'" + name + "' : cannot write to readonly image '" + iv->name + "'", ln);
         }
     }
     for (size_t i = 0; i < args.size(); i++) {
