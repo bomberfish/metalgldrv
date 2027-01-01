@@ -9,6 +9,7 @@
 #include "gl/pipeline.h"
 #include "mtl/spi.h"
 #include "util/log.h"
+#include "util/live_settings.h"
 #include "util/stats.h"
 
 using namespace mgl;
@@ -3824,7 +3825,7 @@ static bool validateDraw(Context* ctx, GLenum& mode) {
     // tessellation is active runs as patches, as Apple's and NVIDIA's drivers do. GL says
     // INVALID_OPERATION; Iris + Sodium draw terrain this way with tessellation shader packs.
     // (Read only on this would-be-error path, so it costs nothing in conformant use.)
-    if (hasTess && mode != GL_PATCHES && envFlag("METALGLDRV_IMPLICIT_PATCHES", false)) {
+    if (hasTess && mode != GL_PATCHES && live::implicitPatches.enabled()) {
         int n = mode == GL_TRIANGLES ? 3 : mode == GL_LINES ? 2 : mode == GL_POINTS ? 1 : 0;
         if (n && n == ctx->patchVertices) {
             static bool logged = false;

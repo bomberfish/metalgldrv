@@ -1,8 +1,9 @@
 #pragma once
+#include <atomic>
 #include <cstdint>
 // Lightweight counters for diagnosing driver behavior in the field (METALGLDRV_STATS=1).
 namespace mgl {
-extern bool g_statsEnabled;
+extern std::atomic<bool> g_statsEnabled;
 // Counts an event attributed to the calling function (resolved with dladdr).
 void statCaller(const char* event, void* returnAddress);
 void statCount(const char* event);

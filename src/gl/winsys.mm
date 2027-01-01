@@ -10,6 +10,7 @@
 #include "gl/winsys.h"
 #include "gl/internal_shaders.h"
 #include "util/log.h"
+#include "util/live_settings.h"
 #include "util/stats.h"
 #include <chrono>
 #include <cmath>
@@ -376,13 +377,17 @@ void setSurfaceSwapInterval(Surface* s, int interval) {
     // and never shows that, so swap interval 0 presents with display sync too. The optional mailbox
     // lets rendering run ahead. METALGLDRV_SWAP_INTERVAL=<n> overrides the app's interval, and only an explicit 0 there
     // presents without display sync.
-    const char* e = getenv("METALGLDRV_SWAP_INTERVAL");
+    int mode = live::presentation.load(std::memory_order_relaxed);
+    const char* e = mode == live::Startup ? getenv("METALGLDRV_SWAP_INTERVAL") : nullptr;
     if (e && *e) interval = atoi(e);
-    bool displaySync = interval > 0 || !(e && *e);
+    if (mode == live::Immediate) interval = 0;
+    if (mode == live::VSync) interval = 1;
+    bool displaySync = mode != live::Immediate && (interval > 0 || !(e && *e));
     s->swapInterval = interval;
 #if !TARGET_OS_IPHONE
     if (s->layer) {
-        bool mailbox = interval == 0 && displaySync && envFlag("METALGLDRV_MAILBOX");
+        bool mailbox = interval == 0 && displaySync &&
+                       (mode == live::Mailbox || (mode == live::Startup && envFlag("METALGLDRV_MAILBOX")));
         // CGL reapplies the interval after every swap. Setting layer properties
         // again would wait on the worker inside nextDrawable.
         if (mailbox && s->mailbox) return;

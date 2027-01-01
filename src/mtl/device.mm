@@ -10,6 +10,7 @@
 #import <QuartzCore/CAMetalLayer.h>
 #include "mtl/spi.h"
 #include "util/log.h"
+#include "util/live_settings.h"
 #include "util/stats.h"
 #include <chrono>
 
@@ -295,7 +296,7 @@ void Device::submit(id<MTL4CommandBuffer> cb, id<MTL4CommandAllocator> alloc, ui
         [queue signalDrawable:drawable];
         // ProMotion keeps a CAMetalLayer at 60 Hz unless presents ask for a shorter
         // frame duration; request the screen's maximum rate (METALGLDRV_MAX_FPS caps it).
-        static const double minDuration = [] {
+        static const double startupDuration = [] {
             double fps = 0;
 #if TARGET_OS_IPHONE
             fps = (double)UIScreen.mainScreen.maximumFramesPerSecond;
@@ -304,6 +305,8 @@ void Device::submit(id<MTL4CommandBuffer> cb, id<MTL4CommandAllocator> alloc, ui
             if (fps > 0) MGL_INFO("presenting at up to %.0f fps", fps);
             return fps > 0 ? 1.0 / fps : 0.0;
         }();
+        int limit = live::maxFPS.load(std::memory_order_relaxed);
+        double minDuration = limit < 0 ? startupDuration : limit ? 1.0 / limit : 0;
         if (minDuration > 0)
             [drawable presentAfterMinimumDuration:minDuration];
         else

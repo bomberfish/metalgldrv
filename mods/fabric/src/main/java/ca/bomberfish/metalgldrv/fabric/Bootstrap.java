@@ -60,6 +60,7 @@ final class Bootstrap {
             Log.info(banner + ": not macOS (" + os + "), nothing to do");
             return;
         }
+        LiveSettings.captureOverrides();
         Properties cfg = loadConfig();
         String enabled = System.getProperty("metalgldrv.enabled");
         boolean fromJvm = enabled != null;
@@ -148,7 +149,7 @@ final class Bootstrap {
 
     private static final String DEFAULT_CONFIG = String.join("\n",
         "# metalgldrv: runs Minecraft's OpenGL on metalgldrv (OpenGL 4.6 on Metal 4).",
-        "# Read once per launch, before the game window opens.",
+        "# Loaded before the game window opens. Video Settings can also apply live changes.",
         "#",
         "# enabled=false turns the mod off (Minecraft then uses Apple's OpenGL).",
         "# The JVM argument -Dmetalgldrv.enabled=false|true overrides this.",

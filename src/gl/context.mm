@@ -9,6 +9,7 @@
 #include "gl/internal_shaders.h"
 #include "gl/pipeline.h"
 #include "util/log.h"
+#include "util/live_settings.h"
 #include "util/stats.h"
 
 void mglCompatDestroy(mgl::Context* ctx);  // compat.mm
@@ -1071,12 +1072,13 @@ void Surface::syncSizeFromLayer() {
     }
     // Drawable size: the render size, or the native size when upscaling with MetalFX.
     int ow = w, oh = h;
-    static const bool upscale = envFlag("METALGLDRV_USE_METALFX", false);
+    const bool upscale = live::metalFX.enabled();
     if (upscale && !fixed && b.width > 0) {
 #if TARGET_OS_IPHONE
         CGFloat native = UIScreen.mainScreen.scale;
 #else
-        CGFloat native = 2.0;
+        // A 1× external display should stay at its physical resolution.
+        CGFloat native = layer.superlayer ? layer.superlayer.contentsScale : layer.contentsScale;
 #endif
         ow = std::max(w, (int)lround(b.width * native));
         oh = std::max(h, (int)lround(b.height * native));

@@ -6,6 +6,7 @@
 #include "mtl/compress.h"
 #include "mtl/spi.h"
 #include "util/log.h"
+#include "util/live_settings.h"
 #include "util/stats.h"
 
 namespace mgl {
@@ -290,7 +291,7 @@ bool ensureTextureStorage(Context* ctx, Texture* t) {
     // that saves (SuperTuxKart -17%). METALGLDRV_GPU_OPTIMIZED_TEXTURES=1 keeps Metal's default for these too.
     // Formats the compression doesn't round-trip get none either for bit-exact textures (requireBitExact).
     bool f32 = fmt->mtl == MTLPixelFormatR32Float || fmt->mtl == MTLPixelFormatRG32Float || fmt->mtl == MTLPixelFormatRGBA32Float;
-    if ((f32 && !envFlagCached("METALGLDRV_GPU_OPTIMIZED_TEXTURES", false)) || (!losslessCompressionSafe(fmt->mtl) && t->bitExact))
+    if ((f32 && !live::optimizedTextures.enabled()) || (!losslessCompressionSafe(fmt->mtl) && t->bitExact))
         td.allowGPUOptimizedContents = NO;
     id<MTLTexture> nt = [ctx->dev->mtl newTextureWithDescriptor:td];
     if (atomicFloat) nt = [nt newTextureViewWithPixelFormat:MTLPixelFormatR32Float];

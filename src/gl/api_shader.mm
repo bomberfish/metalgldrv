@@ -9,6 +9,7 @@
 #include "gl/app_profile.h"
 #include "gl/pipeline.h"
 #include "util/log.h"
+#include "util/live_settings.h"
 #include "util/stats.h"
 
 using namespace mgl;
@@ -711,7 +712,7 @@ API void APIENTRY glLinkProgram(GLuint program) {
     // Compile the common variant now so the MSL compile cost lands at link time, not mid-frame.
     uint32_t sm = p->refl.stageMask;
     bool multiPass = sm & ((1u << (int)glsl::Stage::Geometry) | (1u << (int)glsl::Stage::TessEval));
-    if (!multiPass && !envFlag("METALGLDRV_LAZY_COMPILE")) {
+    if (!multiPass && !live::lazyCompile.enabled()) {
         glsl::VariantKey vk;
         vk.kind = (sm & (1u << (int)glsl::Stage::Compute)) ? glsl::PipelineKind::Compute
                 : (sm & (1u << (int)glsl::Stage::Mesh))    ? glsl::PipelineKind::Mesh

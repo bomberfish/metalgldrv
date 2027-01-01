@@ -36,6 +36,7 @@
 #include "macos/macho_rebind.h"
 #include "mgl_version.h"
 #include "util/log.h"
+#include "util/live_settings.h"
 #include "util/stats.h"
 
 using namespace mgl;
@@ -678,4 +679,29 @@ extern "C" __attribute__((visibility("default"))) jint JNI_OnLoad(JavaVM* vm, vo
     reportActivation(js, "jni");
     setLwjglLibname(js, kWho);
     return JNI_VERSION_1_8;
+}
+
+// Only expose settings with a safe update point. Context capabilities and
+// framebuffer scale remain fixed for the lifetime of the Minecraft window.
+extern "C" __attribute__((visibility("default"))) jint
+Java_ca_bomberfish_metalgldrv_fabric_LiveSettings_update(JNIEnv* env, jobject, jobject key, jint value) {
+    if (!g_replacement.load() || !key) return -1;
+    JavaSystem js(env);
+    std::string name = js.utf(key);
+    auto edit = [&](auto& slot, int maximum) -> jint {
+        if (value >= 0 && value <= maximum) slot.store(value, std::memory_order_relaxed);
+        return slot.load(std::memory_order_relaxed);
+    };
+    if (name == "PRESENTATION") return edit(live::presentation, live::VSync);
+    if (name == "MAX_FPS") return edit(live::maxFPS, 1000);
+    if (name == "LOG") return edit(g_logLevel, LOG_TRACE);
+    if (name == "STATS") return edit(g_statsEnabled, 1);
+    if (name == "LOG_UNSUPPORTED") return edit(g_logUnsupported, 1);
+    for (auto* f : {&live::metalFX, &live::implicitPatches, &live::lazyCompile, &live::optimizedTextures, &live::skipUnusedFS}) {
+        if (name == f->name + (sizeof("METALGLDRV_") - 1)) {
+            edit(f->value, 1);
+            return f->enabled();
+        }
+    }
+    return -1;
 }
