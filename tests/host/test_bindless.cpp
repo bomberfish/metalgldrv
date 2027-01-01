@@ -1,6 +1,5 @@
 // Bindless resource combinations beyond Piglit's arb_bindless_texture fixtures.
 #include "harness.h"
-#include <array>
 
 namespace {
 bool extension(const char* name) {
@@ -156,4 +155,114 @@ TEST(bindless_sparse_alias) {
     if (!sparseSupported()) return;
     sparsePages(GL_RG8UI, "rg8ui");
     sparsePages(GL_RGBA16UI, "rgba16ui");
+}
+
+namespace {
+// Compare native MSAA and page-backed MSAA from the same GLSL. Write
+// per-sample identifiers, then update a single layer through a second handle.
+void msLayers(int count, bool sparse) {
+    GLint max = 0;
+    glGetIntegerv(GL_MAX_IMAGE_SAMPLES, &max);
+    if (max < count) {
+        CHECK(strictLevelFromEnv() < 1);
+        printf("  (requires multisample images in strict mode, skipped)\n");
+        return;
+    }
+    GLenum target = GL_TEXTURE_2D_MULTISAMPLE_ARRAY;
+    GLuint t;
+    glCreateTextures(target, 1, &t);
+    if (sparse) glTextureParameteri(t, GL_TEXTURE_SPARSE_ARB, 1);
+    int w = 8, h = 4;
+    if (sparse) {
+        Pages page(target, GL_R32UI);
+        w = page.w*2;
+        h = page.h*2;
+    }
+    glTextureStorage3DMultisample(t, count, GL_R32UI, w, h, 2, GL_TRUE);
+    if (sparse) {
+        Pages page(target, GL_R32UI);
+        page.map(t, 0, 0, true);
+        page.map(t, 0, 1, true);
+    }
+    GLint samples = 0;
+    glGetTextureLevelParameteriv(t, 0, GL_TEXTURE_SAMPLES, &samples);
+    CHECK(samples >= count && samples <= max && samples <= 4);
+    if (samples < count || samples > 4) return;
+    GLuint64 image = glGetImageHandleARB(t, 0, GL_TRUE, 0, GL_R32UI);
+    GLuint64 layer = glGetImageHandleARB(t, 0, GL_FALSE, 1, GL_R32UI);
+    GLuint64 sampler = glGetTextureHandleARB(t);
+    CHECK(image && layer && sampler);
+    glMakeImageHandleResidentARB(image, GL_READ_WRITE);
+    CHECK_GL();
+    GLuint writer = compute(R"(
+        layout(local_size_x=1) in;
+        layout(bindless_image, r32ui) uniform uimage2DMSArray dst;
+        void main() {
+            ivec3 p = ivec3(gl_GlobalInvocationID);
+            for(int i=0; i<imageSamples(dst); i++)
+                imageStore(dst, p, i, uvec4(1+p.x+8*p.y+100*p.z+1000*i));
+        })");
+    if (!writer) return;
+    setHandle(writer, "dst", image);
+    glDispatchCompute(8, 4, 2);
+    glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+    glMakeImageHandleNonResidentARB(image);
+    glMakeImageHandleResidentARB(layer, GL_READ_WRITE);
+    GLuint add = compute(R"(
+        layout(local_size_x=1) in;
+        layout(bindless_image, r32ui) uniform uimage2DMS dst;
+        void main() {
+            ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+            for(int i=0; i<imageSamples(dst); i++) imageAtomicAdd(dst, p, i, 7u);
+        })");
+    if (!add) return;
+    setHandle(add, "dst", layer);
+    glDispatchCompute(8, 4, 1);
+    glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
+    glMakeImageHandleNonResidentARB(layer);
+    glMakeTextureHandleResidentARB(sampler);
+    GLuint reader = compute(R"(
+        layout(local_size_x=1) in;
+        layout(bindless_sampler) uniform usampler2DMSArray src;
+        layout(std430, binding=0) buffer Output { ivec4 shape; uint values[]; };
+        void main(){
+            ivec3 p = ivec3(gl_GlobalInvocationID);
+            if (all(equal(p, ivec3(0)))) shape = ivec4(textureSize(src), textureSamples(src));
+            for(int i=0; i<textureSamples(src) && i<4; ++i)
+                values[(p.x+8*p.y+32*p.z)*4+i] = texelFetch(src, p, i).r;
+        })");
+    if (!reader) return;
+    setHandle(reader, "src", sampler);
+    GLuint data[4+64*4]{};
+    GLuint b = outputBuffer(sizeof data);
+    glDispatchCompute(8, 4, 2);
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+    glGetNamedBufferSubData(b, 0, sizeof data, data);
+    CHECK_GL();
+    CHECK_EQ(data[0], w);
+    CHECK_EQ(data[1], h);
+    CHECK_EQ(data[2], 2);
+    CHECK_EQ(data[3], samples);
+    int errors = 0;
+    for (int pos = 0; pos < 64; ++pos) for (int i = 0; i < samples; ++i) {
+        GLuint want = 1 + pos%32 + (pos/32)*107 + 1000*i;
+        GLuint got = data[4+pos*4+i];
+        if (got != want && !errors++) printf("  %dx MSAA, sparse=%d pos=%d sample=%d got=%u expected=%u\n", samples, sparse, pos, i, got, want);
+    }
+    CHECK_EQ(errors, 0);
+    glUseProgram(0);
+    for (GLuint p : {writer, add, reader}) glDeleteProgram(p);
+    glDeleteBuffers(1, &b);
+    glDeleteTextures(1, &t);
+}
+} // namespace
+
+TEST(bindless_ms_layers) {
+    if (!extension("GL_ARB_bindless_texture")) return;
+    for (int n : {2, 4}) msLayers(n, false);
+}
+
+TEST(bindless_sparse_ms_layers) {
+    if (!sparseSupported()) return;
+    for (int n : {2, 4}) msLayers(n, true);
 }
