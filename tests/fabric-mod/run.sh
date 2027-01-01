@@ -309,3 +309,14 @@ if [[ "$FAILS" == 0 ]]; then echo "PASS ($N scenarios)"; else echo "FAIL ($FAILS
 # Round-trip every UI choice and check the driver state in the same process.
 HOME="$HOME_DIR" "$JDK/bin/java" -Duser.home="$HOME_DIR" -Dmetalgldrv.LAZY_COMPILE=1 -cp "$CP" \
     ca.bomberfish.metalgldrv.fabric.VideoSettingsTest "$WORK/video"
+
+# Optional real client integration. Keep the stand-in loader off this classpath.
+if [[ -n "${MGL_MINECRAFT_CP:-}" ]]; then
+    mkdir -p "$WORK/client"
+    CLIENT_CP="$WORK/client:$JAR:$MGL_MINECRAFT_CP"
+    "$JDK/bin/javac" -proc:none -d "$WORK/client" -cp "$CLIENT_CP" "$HERE/VideoApiTest.java" "$HERE/LiveWindowTest.java"
+    CLIENT_JAVA=("$JDK/bin/java" -Duser.home="$HOME_DIR" --enable-native-access=ALL-UNNAMED -cp "$CLIENT_CP")
+    HOME="$HOME_DIR" "${CLIENT_JAVA[@]}" ca.bomberfish.metalgldrv.fabric.VideoApiTest "$WORK/client.properties"
+    HOME="$HOME_DIR" MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 "${CLIENT_JAVA[@]}" -XstartOnFirstThread \
+        ca.bomberfish.metalgldrv.fabric.LiveWindowTest "$WORK/window"
+fi
