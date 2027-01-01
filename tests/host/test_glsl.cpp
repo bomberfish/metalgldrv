@@ -359,6 +359,65 @@ TEST(glsl_shader_source_identity) {
     CHECK_GL();
 }
 
+// Recreating the same stages can reuse their link and library, but each program gets
+// its own uniform state, and changing the link inputs must change the executable.
+TEST(glsl_reloaded_program_state) {
+    const char* vs = R"(#version 430
+        in vec4 color;
+        out vec4 v;
+        void main() {
+            v = color;
+            gl_Position = vec4(gl_VertexID == 1 ? 3 : -1, gl_VertexID == 2 ? 3 : -1, 0, 1);
+        })";
+    const char* fs = R"(#version 430
+        in vec4 v;
+        out vec4 c;
+        uniform float scale = 1.0;
+        void main() { c = vec4(v.rgb * scale, 1); })";
+    auto make = [&] {
+        GLuint p = glCreateProgram();
+        for (GLuint s : {shader(GL_VERTEX_SHADER, vs), shader(GL_FRAGMENT_SHADER, fs)}) {
+            glAttachShader(p, s);
+            glDeleteShader(s);
+        }
+        glBindAttribLocation(p, 2, "color");
+        glLinkProgram(p);
+        return p;
+    };
+    GLuint vao;
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glVertexAttrib4f(2, 1, 0, 0, 1);
+    glVertexAttrib4f(3, 0, 1, 0, 1);
+    GLuint a = make();
+    glUseProgram(a);
+    glUniform1f(glGetUniformLocation(a, "scale"), 0.5f);
+    GLuint b = make();
+    glUseProgram(b);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    CHECK_PIXEL(10, 10, 255, 0, 0, 255);
+    glUseProgram(a);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    CHECK_PIXEL(10, 10, 128, 0, 0, 255);
+    glLinkProgram(a);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    CHECK_PIXEL(10, 10, 255, 0, 0, 255);
+    glBindAttribLocation(a, 3, "color");
+    glLinkProgram(a);
+    CHECK_EQ(glGetAttribLocation(a, "color"), 3);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    CHECK_PIXEL(10, 10, 0, 255, 0, 255);
+    glBindFragDataLocation(a, 1, "c");
+    glLinkProgram(a);
+    CHECK_EQ(glGetFragDataLocation(a, "c"), 1);
+    CHECK_EQ(glGetFragDataLocation(b, "c"), 0);
+    glUseProgram(0);
+    glDeleteProgram(a);
+    glDeleteProgram(b);
+    glDeleteVertexArrays(1, &vao);
+    CHECK_GL();
+}
+
 // Name and resource queries answer for the last link and the current bindings; so do the subroutines of the current program.
 TEST(program_queries_follow_relinks) {
     auto source = [](const char* uniform, const char* functions) {

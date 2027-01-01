@@ -226,6 +226,7 @@ struct InterfaceVar {
 };
 
 struct LinkInput {
+    bool operator==(const LinkInput&) const = default;
     std::vector<std::shared_ptr<const Shader>> shaders;
     std::map<std::string, int> attribBindings;    // glBindAttribLocation
     std::map<std::string, int> fragDataBindings;  // glBindFragDataLocation(Indexed)
@@ -365,6 +366,7 @@ LinkResult link(const LinkInput& input);
 // Metal vertex formats are expressed as GL terms; the generator chooses
 // stage_in when possible and manual fetch otherwise.
 struct VertexFetch {
+    bool operator==(const VertexFetch&) const = default;
     bool enabled = false;      // false -> attribute comes from MGLSys current attrib value
     uint32_t glType = 0;       // GL_FLOAT, GL_UNSIGNED_BYTE, GL_INT_2_10_10_10_REV ...
     uint8_t size = 4;          // 1..4 or GL_BGRA (stored as 5)
@@ -385,6 +387,7 @@ enum class PipelineKind : uint8_t {
 };
 
 struct VariantKey {
+    bool operator==(const VariantKey&) const = default;
     PipelineKind kind = PipelineKind::Classic;
     VertexFetch attribs[32];   // indexed by location; only used for manual fetch
     uint8_t primitive = 0;     // input GL primitive mode for GS/tess paths

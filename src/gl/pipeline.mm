@@ -28,6 +28,36 @@ uint64_t hashBytes(const void* data, size_t n, uint64_t h) {
     return h;
 }
 
+// The input owns its immutable compiled stages, so pointer equality cannot alias
+// a new shader. LinkInput equality also checks all bindings, feedback and flags.
+// Return a copy of the reflection: GL program state is initialized anew on every link.
+glsl::LinkResult PipelineCache::linkProgram(const glsl::LinkInput& input) {
+    for (auto i = links_.begin(); i != links_.end(); ++i) {
+        if (i->input != input) continue;
+        MGL_STAT("program-link-reuse");
+        links_.splice(links_.begin(), links_, i);
+        return i->result;
+    }
+    glsl::LinkResult result = glsl::link(input);
+    if (!result.program) return result;
+    // Charge the stages even if they're also in the source cache: a link can
+    // outlive those entries. Cap the number of opaque Metal objects separately.
+    constexpr size_t budget = 24u << 20;
+    size_t bytes = sizeof(CachedLink) + result.reflection.defaultUniformInit.size();
+    for (auto& shader : input.shaders) bytes += glsl::shaderArenaBytes(*shader);
+    for (auto* bindings : {&input.attribBindings, &input.fragDataBindings, &input.fragDataIndices})
+        for (auto& [name, index] : *bindings) bytes += sizeof(*bindings->begin()) + name.size();
+    for (auto& name : input.xfbVaryings) bytes += sizeof(name) + name.size();
+    if (bytes > budget) return result;
+    while (links_.size() >= 128 || linkBytes_ + bytes > budget) {
+        linkBytes_ -= links_.back().bytes;
+        links_.pop_back();
+    }
+    links_.push_front({input, result, bytes, {}});
+    linkBytes_ += bytes;
+    return result;
+}
+
 ProgramVariant* PipelineCache::variant(ProgramObj* prog, const glsl::VariantKey& key) {
     uint64_t h = hashBytes(&key.kind, sizeof key.kind);
     h = hashBytes(&key.primitive, sizeof key.primitive, h);
@@ -66,26 +96,46 @@ ProgramVariant* PipelineCache::variant(ProgramObj* prog, const glsl::VariantKey&
     auto it = prog->variants.find(h);
     if (it != prog->variants.end()) return it->second.get();
     auto v = std::make_shared<ProgramVariant>();
-    MGL_STAT("variant-compile");
     auto t0 = std::chrono::steady_clock::now();
     double genMs = 0;
     static std::atomic<uint64_t> nextUid{1};
     v->uid = nextUid++;
     v->manualFetch = key.manualFetch;
     v->fsOutputOnly = prog->refl.fsOutputOnly;
+    // Composite programs also depend on their other stages. Debug options are
+    // read on every compilation, and dumps must include each program's own name.
+    CachedLink* link = nullptr;
+    if (!prog->composite && !getenv("METALGLDRV_MSL_OVERRIDE") && !getenv("METALGLDRV_MSL_OPTS") && !getenv("METALGLDRV_DUMP_MSL")) {
+        for (auto& cached : links_) {
+            if (cached.result.program != prog->program) continue;
+            link = &cached;
+            for (auto& library : cached.libraries) {
+                if (library.key != key) continue;
+                MGL_STAT("variant-reuse");
+                v->entries = library.entries;
+                v->lib = library.lib;
+                v->ok = true;
+                prog->variants[h] = v;
+                return v.get();
+            }
+            break;
+        }
+    }
+    MGL_STAT("variant-compile");
+    glsl::MSLOutput msl;
     if (!prog->program) {
         v->error = "program not linked";
     } else {
         if (prog->composite) {
             const glsl::LinkedProgram* st[(int)glsl::Stage::Count];
             for (int i = 0; i < (int)glsl::Stage::Count; i++) st[i] = prog->stageLinked[i].get();
-            v->msl = glsl::generateMSL(st, key);
+            msl = glsl::generateMSL(st, key);
         } else {
-            v->msl = glsl::generateMSL(*prog->program, key);
+            msl = glsl::generateMSL(*prog->program, key);
         }
         genMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        if (!v->msl.error.empty()) {
-            v->error = v->msl.error;
+        if (!msl.error.empty()) {
+            v->error = msl.error;
         } else {
             // Debugging aid: METALGLDRV_MSL_OVERRIDE=<file> applies literal edits to the generated MSL
             // (read at every compile so tests can switch it between programs). The file holds blocks
@@ -96,20 +146,20 @@ ProgramVariant* PipelineCache::variant(ProgramObj* prog, const glsl::VariantKey&
                     NSArray* parts = [blk componentsSeparatedByString:@"\n----\n"];
                     if (parts.count != 2) continue;
                     std::string from = [parts[0] UTF8String], to = [parts[1] UTF8String];
-                    size_t at = v->msl.source.find(from);
+                    size_t at = msl.source.find(from);
                     if (at == std::string::npos) {
                         MGL_WARN("MSL override: pattern not found: %s", from.c_str());
                         continue;
                     }
-                    for (; at != std::string::npos; at = v->msl.source.find(from, at + to.size()))
-                        v->msl.source.replace(at, from.size(), to);
+                    for (; at != std::string::npos; at = msl.source.find(from, at + to.size()))
+                        msl.source.replace(at, from.size(), to);
                 }
             }
-            v->lib = ctx_->dev->compileLibrary(v->msl.source, &v->error);
+            v->lib = ctx_->dev->compileLibrary(msl.source, &v->error);
             if (!v->lib) {
                 if (g_logLevel >= LOG_DEBUG || envFlag("METALGLDRV_DUMP_FAILED_MSL", true))
                     MGL_ERR("MSL compile failed for program %u:\n%s\n---- source ----\n%s", prog->name, v->error.c_str(),
-                            v->msl.source.c_str());
+                            msl.source.c_str());
             } else {
                 v->ok = true;
                 // METALGLDRV_DUMP_MSL=1 dumps every variant; any other value dumps variants whose MSL contains it.
@@ -117,8 +167,13 @@ ProgramVariant* PipelineCache::variant(ProgramObj* prog, const glsl::VariantKey&
                 // METALGLDRV_DUMP_MSL=1 (all), <substring>, or #<n> (program n)
                 if (dumpMsl && *dumpMsl && strcmp(dumpMsl, "0") &&
                     (!strcmp(dumpMsl, "1") || (dumpMsl[0] == '#' ? strtoul(dumpMsl + 1, nullptr, 10) == prog->name
-                                                                  : v->msl.source.find(dumpMsl) != std::string::npos)))
-                    MGL_INFO("program %u MSL:\n%s", prog->name, v->msl.source.c_str());
+                                                                  : msl.source.find(dumpMsl) != std::string::npos)))
+                    MGL_INFO("program %u MSL:\n%s", prog->name, msl.source.c_str());
+                // Only the entry point descriptions and library are needed after
+                // compiling. The mutable PSO caches stay private to each variant.
+                v->entries = std::move(msl.entryPoints);
+                if (link && link->libraries.size() < 2 && msl.source.size() <= (256u << 10))
+                    link->libraries.push_back({key, v->entries, v->lib});
             }
         }
     }

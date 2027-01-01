@@ -649,7 +649,7 @@ API void APIENTRY glLinkProgram(GLuint program) {
         MGL_DBG("program %u link failed: %s", program, p->infoLog.c_str());
         return;
     }
-    glsl::LinkResult r = glsl::link(in);
+    glsl::LinkResult r = ctx->pipelines_->linkProgram(in);
     p->infoLog = r.infoLog;
     if (!r.program) {
         p->linked = false;

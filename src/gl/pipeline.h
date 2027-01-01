@@ -17,19 +17,19 @@ enum : uint32_t { kBufCurrentAttribs = 30 };
 
 struct ProgramVariant {
     uint64_t uid = 0;  // unique for the process lifetime (pipeline cache key; pointers get reused)
-    glsl::MSLOutput msl;
+    std::vector<glsl::EntryPoint> entries;
     id<MTLLibrary> lib = nil;
     bool ok = false;
     bool manualFetch = false;  // classic VS pulls vertices from MGLDrawInfo (no vertex descriptor)
     bool fsOutputOnly = false;  // the program's Reflection::fsOutputOnly
     std::string error;
     const glsl::EntryPoint* entry(glsl::EntryPoint::Kind k) const {
-        for (auto& e : msl.entryPoints)
+        for (auto& e : entries)
             if (e.kind == k) return &e;
         return nullptr;
     }
     const glsl::EntryPoint* entry(const std::string& name) const {
-        for (auto& e : msl.entryPoints)
+        for (auto& e : entries)
             if (e.name == name) return &e;
         return nullptr;
     }
@@ -93,6 +93,7 @@ class PipelineCache {
 public:
     explicit PipelineCache(Context* ctx) : ctx_(ctx) {}
     glsl::CompileResult compileShader(glsl::Stage stage, const std::vector<std::string>& sources);
+    glsl::LinkResult linkProgram(const glsl::LinkInput& input);
     ProgramVariant* variant(ProgramObj* prog, const glsl::VariantKey& key);
     id<MTLRenderPipelineState> renderPipeline(const RenderPipelineKey& key);
     id<MTLComputePipelineState> computePipeline(ProgramVariant* v);
@@ -111,6 +112,21 @@ private:
     };
     std::list<CachedShader> shaders_;
     size_t shaderBytes_ = 0;
+    // A pack reload recreates GL objects. Keep the immutable results of recent
+    // links, including up to two libraries (typically link-time and manual fetch).
+    struct CachedLibrary {
+        glsl::VariantKey key;
+        std::vector<glsl::EntryPoint> entries;
+        id<MTLLibrary> lib;
+    };
+    struct CachedLink {
+        glsl::LinkInput input;
+        glsl::LinkResult result;
+        size_t bytes;
+        std::vector<CachedLibrary> libraries;
+    };
+    std::list<CachedLink> links_;
+    size_t linkBytes_ = 0;
     std::unordered_map<std::string, id<MTLDepthStencilState>> ds_;
     // The last renderPipeline lookup (consecutive draws mostly repeat it; hashing the key's bytes as a string
     // costs more than comparing them)
