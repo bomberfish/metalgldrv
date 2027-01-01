@@ -54,7 +54,7 @@ tasks.withType(JavaCompile).configureEach {
     options.encoding = 'UTF-8'
 }
 
-// Compile-time stubs of Mod Menu's API (src/stubs): the real classes come from Mod Menu at run time, and
+// Compile-time stubs of Mod Menu and Sodium APIs (src/stubs): the real classes come from those mods at run time, and
 // its actual jar would drag Minecraft classes into the compile. Not packaged.
 sourceSets {
     stubs
