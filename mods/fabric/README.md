@@ -141,6 +141,15 @@ load and power use. Neither mode changes the display refresh rate. **Immediate**
 disables display sync and can tear. **Force VSync** keeps synchronization on
 regardless of Minecraft's VSync setting.
 
+To compare render and display rates, turn on **Diagnostics → Performance
+statistics** and look for `window over` in Prism's console. The driver reports
+window swaps and Metal-confirmed presentations per second. In Mailbox mode,
+multiple swaps may replace a pending frame before the next drawable is available.
+The skipped count covers only frames submitted to Metal that it did not display.
+A positive swap interval indicates the game or driver requested VSync. The
+rates cover all windows in the process. Allow a full five-second interval after
+switching modes, then disable the counters when finished.
+
 ### Minecraft 26.4+ graphics API: `prefer_opengl`
 
 From Minecraft 26.4 on, Mojang's RenderPearl renderer bundles MoltenVK on macOS and makes

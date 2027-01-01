@@ -4,6 +4,11 @@
 // Lightweight counters for diagnosing driver behavior in the field (METALGLDRV_STATS=1).
 namespace mgl {
 extern std::atomic<bool> g_statsEnabled;
+void setStatsEnabled(bool enabled);
+// A window swap, a drawable submission and an actual presentation are different
+// events in mailbox mode. Metal reports a zero presentation time for skipped frames.
+void statWindowSwap(bool mailbox, bool vsync);
+void statPresentation(bool shown);
 // Counts an event attributed to the calling function (resolved with dladdr).
 void statCaller(const char* event, void* returnAddress);
 void statCount(const char* event);

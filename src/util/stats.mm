@@ -23,6 +23,33 @@ std::atomic<bool> g_statsEnabled = envFlag("METALGLDRV_STATS", false);
 static std::mutex g_m;
 static std::map<std::string, uint64_t> g_counts;
 static auto g_last = std::chrono::steady_clock::now();
+namespace {
+struct WindowStats {
+    uint64_t swaps = 0, mailbox = 0, vsync = 0, shown = 0, skipped = 0;
+};
+WindowStats windowStats;
+}
+
+void setStatsEnabled(bool enabled) {
+    std::lock_guard<std::mutex> lock(g_m);
+    if (g_statsEnabled.exchange(enabled) == enabled) return;
+    windowStats = {};
+    g_counts.clear();
+    g_last = std::chrono::steady_clock::now();
+}
+
+void statWindowSwap(bool mailbox, bool vsync) {
+    std::lock_guard<std::mutex> lock(g_m);
+    windowStats.swaps++;
+    windowStats.mailbox += mailbox;
+    windowStats.vsync += vsync;
+}
+
+void statPresentation(bool shown) {
+    std::lock_guard<std::mutex> lock(g_m);
+    if (shown) windowStats.shown++;
+    else windowStats.skipped++;
+}
 
 void statCount(const char* event) {
     std::lock_guard<std::mutex> g(g_m);
@@ -109,11 +136,16 @@ static std::string profileReport() {
 void statMaybeReport() {
     if (!g_statsEnabled) return;
     std::vector<std::pair<std::string, uint64_t>> v;
+    WindowStats frames;
+    double seconds;
     {
         std::lock_guard<std::mutex> g(g_m);
         auto now = std::chrono::steady_clock::now();
         if (now - g_last < std::chrono::seconds(5)) return;
+        seconds = std::chrono::duration<double>(now - g_last).count();
         g_last = now;
+        frames = windowStats;
+        windowStats = {};
         v.assign(g_counts.begin(), g_counts.end());
         g_counts.clear();
     }
@@ -136,7 +168,7 @@ void statMaybeReport() {
         char gpu[96];
         double tess[2];
         d->takeTessGpuSeconds(tess);
-        snprintf(gpu, sizeof gpu, ", GPU busy %.0f ms (%.0f%%) + tessellation %.0f ms (TCS %.0f)", busy * 1000, busy / 5 * 100,
+        snprintf(gpu, sizeof gpu, ", GPU busy %.0f ms (%.0f%%) + tessellation %.0f ms (TCS %.0f)", busy * 1000, busy / seconds * 100,
                  (tess[0] + tess[1]) * 1000, tess[0] * 1000);
         out += gpu;
         // command buffers: everything up to the watermark is complete (and its resources reusable)
@@ -145,6 +177,13 @@ void statMaybeReport() {
         snprintf(gpu, sizeof gpu, ", serials: complete <= %llu (+%llu above), oldest pending %llu, next %llu", (unsigned long long)c[0],
                  (unsigned long long)c[1], (unsigned long long)c[2], (unsigned long long)c[3]);
         out += gpu;
+    }
+    if (frames.swaps) {
+        char rates[224];
+        snprintf(rates, sizeof rates, "\n  window over %.2f s: %.1f swaps/s, %.1f displayed/s, %llu skipped by Metal, "
+                 "%llu mailbox swaps, %llu swaps with positive interval", seconds, frames.swaps / seconds,
+                 frames.shown / seconds, frames.skipped, frames.mailbox, frames.vsync);
+        out += rates;
     }
     if (g_profilePasses) out += profileReport();
     for (size_t i = 0; i < v.size() && i < 25; i++) out += "\n  " + std::to_string(v[i].second) + "  " + v[i].first;
@@ -265,7 +304,7 @@ void hitchFrameEnd() {
 
 void statsRefreshFromEnv() {
     envChanged();
-    g_statsEnabled = envFlag("METALGLDRV_STATS", false);
+    setStatsEnabled(envFlag("METALGLDRV_STATS", false));
     g_traceCalls = envFlag("METALGLDRV_TRACE_CALLS", false);
     g_countCalls = g_traceCalls;
     g_hitchMs = envInt("METALGLDRV_HITCH_MS", 0);

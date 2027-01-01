@@ -700,7 +700,10 @@ Java_ca_bomberfish_metalgldrv_fabric_LiveSettings_update(JNIEnv* env, jobject, j
         if (value >= 0 && value <= 5000) setHitchThreshold(value);
         return g_hitchMs.load(std::memory_order_relaxed);
     }
-    if (name == "STATS") return edit(g_statsEnabled, 1);
+    if (name == "STATS") {
+        if (value == 0 || value == 1) setStatsEnabled(value);
+        return g_statsEnabled.load();
+    }
     if (name == "LOG_UNSUPPORTED") return edit(g_logUnsupported, 1);
     for (auto* f : live::flags) {
         if (name == f->name + (sizeof("METALGLDRV_") - 1)) {

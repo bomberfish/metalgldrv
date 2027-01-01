@@ -294,6 +294,13 @@ void Device::submit(id<MTL4CommandBuffer> cb, id<MTL4CommandAllocator> alloc, ui
     [queue commit:cbs count:1 options:opts];
     if (drawable) {
         [queue signalDrawable:drawable];
+#if !TARGET_OS_IPHONE
+        if (g_statsEnabled) {
+            [drawable addPresentedHandler:^(id<MTLDrawable> frame) {
+                statPresentation(frame.presentedTime > 0);
+            }];
+        }
+#endif
         // ProMotion keeps a CAMetalLayer at 60 Hz unless presents ask for a shorter
         // frame duration; request the screen's maximum rate (METALGLDRV_MAX_FPS caps it).
         static const double startupDuration = [] {

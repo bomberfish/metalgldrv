@@ -144,7 +144,7 @@ final class VideoOptions {
         new Group("Diagnostics", List.of(
             choices("LOG", "Log detail", "Errors|Warnings|Info|Debug|Trace", "0|1|2|3|4", 2, Timing.LIVE, "Higher levels write more information and can slow rendering."),
             toggle("LOG_UNSUPPORTED", "Log unsupported calls", false, Timing.LIVE, "Report unsupported OpenGL calls and shader features."),
-            toggle("STATS", "Performance statistics", false, Timing.LIVE, "Report memory, GPU time and driver counters every five seconds."),
+            toggle("STATS", "Performance statistics", false, Timing.LIVE, "Log rendered and displayed frame rates, GPU time, memory and driver counters every five seconds."),
             choices("HITCH_MS", "Slow frame threshold", "Off|8 ms|16 ms|33 ms|50 ms|100 ms|150 ms|250 ms|500 ms", "0|8|16|33|50|100|150|250|500",
                     0, Timing.LIVE, "Record the calls and shader compiles that took time during a slow frame."),
             choices("LOG_FILE", "Driver log file", "Off|Documents", "-|documents", 0, Timing.RESTART,

@@ -141,7 +141,7 @@ Every `METALGLDRV_*` variable is listed in [docs/ARCHITECTURE.md](docs/ARCHITECT
 
 * `METALGLDRV_LOG_FILE=<path>`: driver log. `METALGLDRV_LOG_UNSUPPORTED=1` warns once about
   unsupported calls and GL errors, and dumps failing shaders to `METALGLDRV_DUMP_DIR`.
-* `METALGLDRV_STATS=1`: memory, GPU busy time and event counters every 5 seconds.
+* `METALGLDRV_STATS=1`: memory, GPU busy time, macOS window swaps and display rates, and event counters every 5 seconds.
   `METALGLDRV_PROFILE_PASSES=1` adds GPU time per render pass. `METALGLDRV_PROFILE_TOP=N` lists the N busiest passes (default 25).
 * `METALGLDRV_HITCH_MS=<n>`: for frames slower than n ms, logs where the time went (GL calls per
   thread, shader compiles, residency).

@@ -345,6 +345,7 @@ void presentWindowSurface(Context* ctx, Surface* surf) {
         hitchFrameEnd();
         ctx->applyClearNow();
 #if !TARGET_OS_IPHONE
+        if (g_statsEnabled) statWindowSwap(bool(surf->mailbox), surf->swapInterval > 0);
         if (!surf->mailbox || !publishFrame(ctx, surf))
 #endif
         {
