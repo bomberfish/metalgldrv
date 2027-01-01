@@ -1,6 +1,7 @@
 // CPU-only checks for driver internals. Does not link Metal or create a GL context.
 #include "gl/variant_cache.h"
 #include "mtl/serials.h"
+#include "util/gpu_timing.h"
 #include <cstdio>
 #include <cstdlib>
 
@@ -59,7 +60,19 @@ static void completionOrder() {
     CHECK(!serials.isComplete(serials.next()));
 }
 
+static void busyTime() {
+    mgl::GpuTiming timing;
+    timing.record(12, 13);
+    timing.record(4, 7);
+    timing.record(2, 6);
+    timing.record(3, 4);
+    timing.record(0, 10);  // unavailable start timestamp
+    timing.record(10, 9);
+    CHECK(timing.busySeconds() == 6);
+}
+
 int main() {
+    busyTime();
     completionOrder();
     variants();
     std::puts("CPU driver checks passed");

@@ -8,7 +8,11 @@ void setStatsEnabled(bool enabled);
 // A window swap, a drawable submission and an actual presentation are different
 // events in mailbox mode. Metal reports a zero presentation time for skipped frames.
 void statWindowSwap(bool mailbox, bool vsync);
-void statPresentation(bool shown);
+// A completion from an earlier period of live statistics must not be
+// charged to the next period. Zero disables recording.
+uint64_t statsSession();
+void statPresentation(uint64_t session, bool shown);
+void statGpuInterval(uint64_t session, double start, double end, int tessStage = -1);
 // Counts an event attributed to the calling function (resolved with dladdr).
 void statCaller(const char* event, void* returnAddress);
 void statCount(const char* event);
@@ -28,6 +32,7 @@ void hitchCompile(const char* what, double ms);
 // METALGLDRV_PROFILE_PASSES=1 (debugging; changes performance): every render pass is committed in its own
 // command buffer, tagged with a label, and the stats report lists GPU time per label.
 extern bool g_profilePasses;
+inline bool profilePassesEnabled() { return g_profilePasses && g_statsEnabled.load(std::memory_order_relaxed); }
 void profileTag(uint64_t serial, const char* label);
 void profileComplete(uint64_t serial, double gpuSeconds);
 void profileAdd(const char* label, double gpuSeconds);  // time not tied to a serial (tessellation pre-passes)

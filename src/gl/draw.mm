@@ -4285,7 +4285,7 @@ static void executeDrawImpl(Context* ctx, const DrawParams& d, const DrawParams*
             c->passDraws_++;
             if (!c->passFirstProgram_) c->passFirstProgram_ = program;
         }
-    } passDrawCount{g_profilePasses ? ctx : nullptr, ctx->program ? ctx->program->name : prog->name};
+    } passDrawCount{profilePassesEnabled() ? ctx : nullptr, ctx->program ? ctx->program->name : prog->name};
     mgl::debugCaptureBeforeDraw(ctx, prog);
     if (d.indirect && indirectNeedsCpu(ctx, d, prog)) {
         DrawParams direct;
@@ -4631,7 +4631,7 @@ static void executeDrawImpl(Context* ctx, const DrawParams& d, const DrawParams*
                 }
                 if (drawID) [table setAddress:buildSys(ctx, prog, sub.drawID, sub.baseVertex, 0, 0) atIndex:glsl::kBufSys];
                 MGL_STAT("draw");
-                if (g_profilePasses) ctx->passDraws_++;
+                if (profilePassesEnabled()) ctx->passDraws_++;
             }
             [e drawIndexedPrimitives:ii.prim indexCount:ii.count indexType:ii.type indexBuffer:ii.addr indexBufferLength:ii.length
                        instanceCount:1 baseVertex:sub.baseVertex baseInstance:0];
@@ -5183,7 +5183,7 @@ static void dispatch(Context* ctx, GLuint gx, GLuint gy, GLuint gz, Buffer* indi
         vis |= MTL4VisibilityOptionResourceAlias;
     [e barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch | MTLStageBlit visibilityOptions:vis];
     flushImageWritebacks(ctx);
-    if (g_profilePasses) {  // one dispatch per command buffer
+    if (profilePassesEnabled()) {  // one dispatch per command buffer
         char label[96];
         snprintf(label, sizeof label, "compute program %u, %ux%ux%u groups of %ux%ux%u%s", prog->name, gx, gy, gz, prog->refl.localSize[0],
                  prog->refl.localSize[1], prog->refl.localSize[2], indirect ? " (indirect)" : "");

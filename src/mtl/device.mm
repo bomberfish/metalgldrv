@@ -144,21 +144,6 @@ double Device::takeMaxGpuSeconds() {
     return m;
 }
 
-double Device::takeGpuBusySeconds() {
-    std::lock_guard<std::mutex> g(mutex_);
-    double b = gpuBusySeconds_;
-    gpuBusySeconds_ = 0;
-    return b;
-}
-
-void Device::takeTessGpuSeconds(double out[2]) {
-    std::lock_guard<std::mutex> g(mutex_);
-    for (int i = 0; i < 2; i++) {
-        out[i] = tessGpuSeconds_[i];
-        tessGpuSeconds_[i] = 0;
-    }
-}
-
 bool Device::gpuTimes(uint64_t serial, double* start, double* end) {
     std::lock_guard<std::mutex> g(mutex_);
     auto it = gpuTimes_.find(serial);
@@ -182,7 +167,7 @@ bool Device::isComplete(uint64_t serial) {
     return isCompleteLocked(serial);
 }
 
-void Device::markComplete(uint64_t serial, NSError* error, double gpuStart, double gpuEnd, bool countBusy) {
+void Device::markComplete(uint64_t serial, NSError* error, double gpuStart, double gpuEnd, bool trackDuration) {
     if (error) MGL_ERR("GPU command buffer %llu failed: %s", (unsigned long long)serial, error.description.UTF8String);
     {
         std::lock_guard<std::mutex> g(mutex_);
@@ -190,17 +175,18 @@ void Device::markComplete(uint64_t serial, NSError* error, double gpuStart, doub
             gpuTimes_[serial] = {gpuStart, gpuEnd};
             while (gpuTimes_.size() > 4096) gpuTimes_.erase(gpuTimes_.begin());
         }
-        if (gpuEnd > 0 && countBusy) {
+        if (gpuStart > 0 && gpuEnd > gpuStart && trackDuration) {
             // Command buffers near the GPU watchdog (a few seconds) get killed ("CDM Kill timeout"): report
             // long ones (at most every 10 s), which is where to look when that happens.
             double dt = gpuEnd - gpuStart;
             maxGpuSeconds_ = std::max(maxGpuSeconds_, dt);
             // Exclusive time: the part of this command buffer's interval after the previous ones ended (a
             // command buffer starting early mostly waits at its leading barrier).
-            double exclusive = gpuEnd > gpuBusyUntil_ ? gpuEnd - std::max(gpuStart, gpuBusyUntil_) : 0;
-            if (g_profilePasses) profileComplete(serial, exclusive);
-            gpuBusySeconds_ += exclusive;
-            gpuBusyUntil_ = std::max(gpuBusyUntil_, gpuEnd);
+            if (profilePassesEnabled()) {
+                double exclusive = gpuEnd > gpuBusyUntil_ ? gpuEnd - std::max(gpuStart, gpuBusyUntil_) : 0;
+                profileComplete(serial, exclusive);
+                gpuBusyUntil_ = std::max(gpuBusyUntil_, gpuEnd);
+            }
             if (dt > 0.5 && gpuEnd - lastLongWarning_ > 10) {
                 lastLongWarning_ = gpuEnd;
                 MGL_WARN("command buffer %llu ran %.0f ms on the GPU", (unsigned long long)serial, dt * 1000);
@@ -269,7 +255,9 @@ void Device::submit(id<MTL4CommandBuffer> cb, id<MTL4CommandAllocator> alloc, ui
                     id<CAMetalDrawable> drawable, NSSet* pipelineStates) {
     waitForeground();
     MTL4CommitOptions* opts = [MTL4CommitOptions new];
+    const uint64_t session = statsSession();
     [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+        if (session) statGpuInterval(session, fb.GPUStartTime, fb.GPUEndTime);
         this->markComplete(serial, fb.error, fb.GPUStartTime, fb.GPUEndTime);
     }];
     std::lock_guard<std::mutex> g(mutex_);
@@ -282,9 +270,9 @@ void Device::submit(id<MTL4CommandBuffer> cb, id<MTL4CommandAllocator> alloc, ui
     if (drawable) {
         [queue signalDrawable:drawable];
 #if !TARGET_OS_IPHONE
-        if (g_statsEnabled) {
+        if (session) {
             [drawable addPresentedHandler:^(id<MTLDrawable> frame) {
-                statPresentation(frame.presentedTime > 0);
+                statPresentation(session, frame.presentedTime > 0);
             }];
         }
 #endif
@@ -334,15 +322,12 @@ void Device::commitClassic(id<MTLCommandBuffer> cb, bool render, uint64_t serial
         if (serial) markComplete(serial, nil, 0, 0);
         return;
     }
+    const uint64_t session = statsSession();
     [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
-        if (c.GPUEndTime > 0) {
-            std::lock_guard<std::mutex> g(mutex_);
-            tessGpuSeconds_[render] += c.GPUEndTime - c.GPUStartTime;
-        }
+        if (session) statGpuInterval(session, c.GPUStartTime, c.GPUEndTime, render);
         if (g_profilePasses && !render && c.GPUEndTime > 0) profileAdd("tessellation pre-pass (VS + TCS)", c.GPUEndTime - c.GPUStartTime);
         // METALGLDRV_PROFILE_PASSES: segments' render passes get their GPU time like Metal 4 passes
-        // Timer queries need every command buffer's times; the busy total counts these only when profiling
-        // passes (the stats line reports tessellation separately).
+        // Timer queries need every command buffer's times. The stats line reports tessellation separately.
         if (serial) this->markComplete(serial, c.error, c.GPUStartTime, c.GPUEndTime, g_profilePasses);
         else if (c.error) MGL_ERR("GPU command buffer (tessellation) failed: %s", c.error.description.UTF8String);
     }];

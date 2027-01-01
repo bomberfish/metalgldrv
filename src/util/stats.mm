@@ -1,4 +1,5 @@
 #include "util/stats.h"
+#include "util/gpu_timing.h"
 #include <dlfcn.h>
 #include <algorithm>
 #include <chrono>
@@ -28,14 +29,33 @@ struct WindowStats {
     uint64_t swaps = 0, mailbox = 0, vsync = 0, shown = 0, skipped = 0;
 };
 WindowStats windowStats;
+GpuTiming gpuTiming;
+std::atomic<uint64_t> sessionId{1};
 }
+
+static void clearProfile();
 
 void setStatsEnabled(bool enabled) {
     std::lock_guard<std::mutex> lock(g_m);
     if (g_statsEnabled.exchange(enabled) == enabled) return;
+    sessionId.fetch_add(1, std::memory_order_relaxed);
     windowStats = {};
+    gpuTiming = {};
+    clearProfile();
     g_counts.clear();
     g_last = std::chrono::steady_clock::now();
+}
+
+uint64_t statsSession() {
+    return g_statsEnabled.load(std::memory_order_relaxed) ? sessionId.load(std::memory_order_relaxed) : 0;
+}
+
+void statGpuInterval(uint64_t session, double start, double end, int tessStage) {
+    if (!session || start <= 0 || end <= start) return;
+    std::lock_guard<std::mutex> lock(g_m);
+    if (session != statsSession()) return;
+    if (tessStage < 0) gpuTiming.record(start, end);
+    else gpuTiming.tess[tessStage] += end - start;
 }
 
 void statWindowSwap(bool mailbox, bool vsync) {
@@ -45,8 +65,9 @@ void statWindowSwap(bool mailbox, bool vsync) {
     windowStats.vsync += vsync;
 }
 
-void statPresentation(bool shown) {
+void statPresentation(uint64_t session, bool shown) {
     std::lock_guard<std::mutex> lock(g_m);
+    if (session != statsSession()) return;
     if (shown) windowStats.shown++;
     else windowStats.skipped++;
 }
@@ -87,7 +108,14 @@ std::unordered_map<uint64_t, std::string> g_profTags;          // serial -> labe
 std::map<std::string, std::pair<double, uint64_t>> g_profTimes;  // label -> GPU seconds, count
 }  // namespace
 
+static void clearProfile() {
+    std::lock_guard<std::mutex> g(g_profMutex);
+    g_profTags.clear();
+    g_profTimes.clear();
+}
+
 void profileTag(uint64_t serial, const char* label) {
+    if (!g_statsEnabled) return;
     std::lock_guard<std::mutex> g(g_profMutex);
     std::string& t = g_profTags[serial];
     if (t.empty()) t = label;
@@ -95,6 +123,7 @@ void profileTag(uint64_t serial, const char* label) {
 }
 
 void profileComplete(uint64_t serial, double gpuSeconds) {
+    if (!g_statsEnabled) return;
     std::lock_guard<std::mutex> g(g_profMutex);
     auto it = g_profTags.find(serial);
     std::string label = it == g_profTags.end() ? "(untagged)" : it->second;
@@ -105,6 +134,7 @@ void profileComplete(uint64_t serial, double gpuSeconds) {
 }
 
 void profileAdd(const char* label, double gpuSeconds) {
+    if (!g_statsEnabled) return;
     std::lock_guard<std::mutex> g(g_profMutex);
     auto& e = g_profTimes[label];
     e.first += gpuSeconds;
@@ -137,6 +167,7 @@ void statMaybeReport() {
     if (!g_statsEnabled) return;
     std::vector<std::pair<std::string, uint64_t>> v;
     WindowStats frames;
+    GpuTiming timing;
     double seconds;
     {
         std::lock_guard<std::mutex> g(g_m);
@@ -144,6 +175,7 @@ void statMaybeReport() {
         if (now - g_last < std::chrono::seconds(5)) return;
         seconds = std::chrono::duration<double>(now - g_last).count();
         g_last = now;
+        std::swap(timing, gpuTiming);
         frames = windowStats;
         windowStats = {};
         v.assign(g_counts.begin(), g_counts.end());
@@ -164,10 +196,9 @@ void statMaybeReport() {
              (unsigned long long)(avail >> 20), (unsigned long long)(d ? [d->mtl currentAllocatedSize] >> 20 : 0));
     std::string out = std::string("stats (5s): ") + mem;
     if (d) {
-        double busy = d->takeGpuBusySeconds();
+        double busy = timing.busySeconds();
         char gpu[96];
-        double tess[2];
-        d->takeTessGpuSeconds(tess);
+        const auto& tess = timing.tess;
         snprintf(gpu, sizeof gpu, ", GPU busy %.0f ms (%.0f%%) + tessellation %.0f ms (TCS %.0f)", busy * 1000, busy / seconds * 100,
                  (tess[0] + tess[1]) * 1000, tess[0] * 1000);
         out += gpu;

@@ -111,10 +111,6 @@ public:
     bool gpuTimes(uint64_t serial, double* start, double* end);
     // The longest GPU time of a command buffer completed since the last call (seconds; mglTestMaxGpuSeconds).
     double takeMaxGpuSeconds();
-    // Seconds the GPU was busy with this device's command buffers since the last call (overlaps counted once).
-    double takeGpuBusySeconds();
-    // GPU time of classic (tessellation) command buffers: [0] VS + TCS kernels, [1] render passes
-    void takeTessGpuSeconds(double out[2]);
     // A reserved serial whose command buffer was never submitted.
     void abandonSerial(uint64_t serial) { markComplete(serial, nil); }
 
@@ -205,12 +201,12 @@ private:
     Device() = default;
     bool init();
 
-    void markComplete(uint64_t serial, NSError* error, double gpuStart = 0, double gpuEnd = 0, bool countBusy = true);
+    void markComplete(uint64_t serial, NSError* error, double gpuStart = 0, double gpuEnd = 0, bool trackDuration = true);
     id<MTLCommandQueue> classicQueue_ = nil;
     bool classicQueueTried_ = false;
     std::map<uint64_t, std::pair<double, double>> gpuTimes_;
     double maxGpuSeconds_ = 0, lastLongWarning_ = 0;
-    double gpuBusySeconds_ = 0, gpuBusyUntil_ = 0, tessGpuSeconds_[2] = {};
+    double gpuBusyUntil_ = 0;  // per-pass profiling only
 
     std::mutex mutex_;
     static constexpr int kRecycleClasses = 15;           // 256 B << 0 .. 14

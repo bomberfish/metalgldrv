@@ -374,7 +374,7 @@ id<MTL4ComputeCommandEncoder> Context::computeEncoder() {
     if (pendingClear.any()) applyClearNow();
     if (renderEnc) endPass();
     if (!computeEnc) {
-        if (g_profilePasses) {
+        if (profilePassesEnabled()) {
             char label[64];
             snprintf(label, sizeof label, "blit/compute from %s", *t_apiName ? t_apiName : "?");
             profileTag(serial(), label);
@@ -756,7 +756,7 @@ void Context::endTessSegment() {
     unwaited(tessSeg.pass.depth.tex);
     unwaited(tessSeg.pass.stencil.tex);
     for (const PassAttachment& a : tessSeg.pass.color) unwaited(a.tex);
-    if (g_profilePasses) {
+    if (profilePassesEnabled()) {
         char label[96];
         snprintf(label, sizeof label, "tess segment fb %u %dx%d%s", tessSeg.fb ? tessSeg.fb->name : 0, tessSeg.pass.width, tessSeg.pass.height,
                  tessSeg.pass.depth.tex ? " +depth" : "");
@@ -991,7 +991,7 @@ void Context::beginPass() {
                      visibilityOptions:MTL4VisibilityOptionDevice];
     [renderEnc setArgumentTable:renderArgTable
                        atStages:MTLRenderStageVertex | MTLRenderStageFragment | MTLRenderStageObject | MTLRenderStageMesh];
-    if (g_profilePasses) {
+    if (profilePassesEnabled()) {
         snprintf(passLabel_, sizeof passLabel_, "fb %s%u %dx%d%s%s from %s", drawFb && drawFb->isDefault ? "window " : "", drawFb ? drawFb->name : 0,
                  p.width, p.height, p.depth.tex ? " +depth" : "", p.layers > 1 ? " layered" : "", *t_apiName ? t_apiName : "?");
     }
@@ -1006,7 +1006,7 @@ void Context::beginPass() {
 
 void Context::endPass() {
     if (renderEnc) MGL_STAT_CALLER("endPass");
-    bool profile = g_profilePasses && renderEnc;
+    bool profile = profilePassesEnabled() && renderEnc;
     if (renderEnc) {
         [renderEnc endEncoding];
         renderEnc = nil;
