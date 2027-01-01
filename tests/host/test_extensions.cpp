@@ -1719,3 +1719,58 @@ TEST(legacy_dsa_matrix_and_client_state) {
     glDeleteProgramsARB(1, &program);
     CHECK_GL();
 }
+
+// A nested handle uses the same byte layout as a struct value. Check the
+// per-draw unit fallback as well as explicit handles on a cached table.
+TEST(bindless_nested_sampler_units) {
+    if (!hasExtension("GL_ARB_bindless_texture")) return;
+    GLuint p = compileProgram("#version 450 core\nin vec2 pos; void main(){gl_Position=vec4(pos,0,1);}", R"(#version 450 core
+        #extension GL_ARB_bindless_texture : require
+        layout(bindless_sampler) uniform;
+        struct Material { vec4 tint; sampler2D layers[2]; };
+        struct Batch { Material materials[2]; };
+        uniform Batch batches[2];
+        uniform int batch, layer;
+        out vec4 color;
+        void main(){
+            Material m = batches[batch].materials[1];
+            color = texture(m.layers[layer], vec2(0.5)) * m.tint;
+        })");
+    glUseProgram(p);
+    GLuint tex[2];
+    GLuint64 h[2];
+    glCreateTextures(GL_TEXTURE_2D, 2, tex);
+    for (int i = 0; i < 2; i++) {
+        glTextureStorage2D(tex[i], 1, GL_RGBA8, 1, 1);
+        GLuint rgba = i ? 0xff00ff00 : 0xff0000ff;
+        glTextureSubImage2D(tex[i], 0, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &rgba);
+        h[i] = glGetTextureHandleARB(tex[i]);
+        glMakeTextureHandleResidentARB(h[i]);
+    }
+    for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++) {
+        std::string name = "batches[" + std::to_string(i) + "].materials[" + std::to_string(j) + "]";
+        GLint start = glGetUniformLocation(p, (name + ".layers[0]").c_str());
+        CHECK(start >= 0);
+        glUniformHandleui64vARB(start, 2, h);
+    }
+    glUniform4f(glGetUniformLocation(p, "batches[1].materials[1].tint"), 0.5f, 1, 1, 1);
+    glUniform1i(glGetUniformLocation(p, "batch"), 1);
+    GLint layer = glGetUniformLocation(p, "layer");
+    GLint second = glGetUniformLocation(p, "batches[1].materials[1].layers[1]");
+    glBindTextureUnit(4, tex[0]);
+    for (int i = 0; i < 4; i++) {
+        glUniform1i(layer, i != 0);
+        if (i == 2) glUniform1i(second, 4);
+        if (i == 3) glUniformHandleui64ARB(second, h[1]);
+        glViewport(8*i, 0, 8, 8);
+        drawQuad(p);
+    }
+    CHECK_PIXEL(4, 4, 128, 0, 0, 255);
+    CHECK_PIXEL(12, 4, 0, 255, 0, 255);
+    CHECK_PIXEL(20, 4, 128, 0, 0, 255);
+    CHECK_PIXEL(28, 4, 0, 255, 0, 255);
+    glDeleteTextures(2, tex);
+    glUseProgram(0);
+    glDeleteProgram(p);
+    CHECK_GL();
+}
