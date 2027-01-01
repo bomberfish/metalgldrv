@@ -62,6 +62,7 @@ struct Display {
     // Existing handles. What is current on a thread lives on until it no longer is (EGLThreadState holds references).
     std::map<void*, Ref<EGLSurfaceImpl>> surfaces;
     std::map<void*, Ref<EGLContextImpl>> contexts;
+    std::map<void*, Ref<SyncObj>> syncs;
 };
 
 Display g_display;
@@ -144,10 +145,12 @@ void* addHandle(std::map<void*, Ref<T>>& map, const Ref<T>& p) {
 // Ends the life of a handle; false: there is no such object.
 template <typename T>
 bool removeHandle(std::map<void*, Ref<T>>& map, void* handle) {
-    std::lock_guard<std::mutex> g(g_display.mutex);
-    auto it = map.find(handle);
-    if (it == map.end()) return false;
-    @autoreleasepool {  // releasing Metal objects autoreleases (mtl/device.h)
+    @autoreleasepool {
+        Ref<T> removed;
+        std::lock_guard<std::mutex> g(g_display.mutex);
+        auto it = map.find(handle);
+        if (it == map.end()) return false;
+        removed.swap(it->second);  // release after unlocking
         map.erase(it);
     }
     return true;
@@ -232,8 +235,18 @@ EGLAPI_EXPORT EGLBoolean EGLAPIENTRY eglInitialize(EGLDisplay dpy, EGLint* major
 
 EGLAPI_EXPORT EGLBoolean EGLAPIENTRY eglTerminate(EGLDisplay dpy) {
     if (dpy != kDisplay) return fail(EGL_BAD_DISPLAY, EGL_FALSE);
-    // Resources stay alive while current; we keep things simple and leave them.
-    g_display.initialized = false;
+    // Current objects live through their thread's references. A subsequent
+    // eglInitialize must not make old names valid again.
+    @autoreleasepool {
+        decltype(g_display.contexts) contexts;
+        decltype(g_display.surfaces) surfaces;
+        decltype(g_display.syncs) syncs;
+        std::lock_guard<std::mutex> g(g_display.mutex);
+        g_display.initialized = false;
+        contexts.swap(g_display.contexts);
+        surfaces.swap(g_display.surfaces);
+        syncs.swap(g_display.syncs);
+    }
     return EGL_TRUE;
 }
 
@@ -609,47 +622,58 @@ EGLAPI_EXPORT EGLSurface EGLAPIENTRY eglCreatePbufferFromClientBuffer(EGLDisplay
 }
 
 // --- sync (EGL 1.5 / KHR_fence_sync) ---
-struct EGLSyncImpl {
-    Ref<SyncObj> sync;
-};
+static Ref<SyncObj> syncFromHandle(EGLSync sync) {
+    std::lock_guard<std::mutex> g(g_display.mutex);
+    auto it = g_display.syncs.find(sync);
+    return it == g_display.syncs.end() ? Ref<SyncObj>() : it->second;
+}
 
 EGLAPI_EXPORT EGLSync EGLAPIENTRY eglCreateSync(EGLDisplay dpy, EGLenum type, const EGLAttrib* attrib_list) {
     if (!validDisplay(dpy)) return EGL_NO_SYNC;
-    if (type != EGL_SYNC_FENCE) return fail(EGL_BAD_ATTRIBUTE, EGL_NO_SYNC);
+    if (type != EGL_SYNC_FENCE || (attrib_list && *attrib_list != EGL_NONE)) return fail(EGL_BAD_ATTRIBUTE, EGL_NO_SYNC);
     Context* ctx = currentContext();
     if (!ctx) return fail(EGL_BAD_MATCH, EGL_NO_SYNC);
-    auto* s = new EGLSyncImpl();
-    s->sync = new SyncObj();
-    s->sync->serial = ctx->serial();
+    Ref<SyncObj> s = new SyncObj();
     ctx->flush();
-    return (EGLSync)s;
+    s->serial = ctx->lastSubmittedSerial();
+    return (EGLSync)addHandle(g_display.syncs, s);
 }
 
 EGLAPI_EXPORT EGLBoolean EGLAPIENTRY eglDestroySync(EGLDisplay dpy, EGLSync sync) {
-    delete (EGLSyncImpl*)sync;
-    return EGL_TRUE;
+    if (!validDisplay(dpy)) return EGL_FALSE;
+    return removeHandle(g_display.syncs, sync) ? EGL_TRUE : fail(EGL_BAD_PARAMETER, EGL_FALSE);
 }
 
 EGLAPI_EXPORT EGLint EGLAPIENTRY eglClientWaitSync(EGLDisplay dpy, EGLSync sync, EGLint flags, EGLTime timeout) {
-    auto* s = (EGLSyncImpl*)sync;
-    if (!s) return fail(EGL_BAD_PARAMETER, EGL_FALSE);
-    if (s->sync->signaled()) return EGL_CONDITION_SATISFIED;
+    if (!validDisplay(dpy)) return EGL_FALSE;
+    auto s = syncFromHandle(sync);  // keep a reference if another thread deletes the fence
+    if (!s || (flags & ~EGL_SYNC_FLUSH_COMMANDS_BIT)) return fail(EGL_BAD_PARAMETER, EGL_FALSE);
+    if (s->signaled()) return EGL_CONDITION_SATISFIED;
+    if ((flags & EGL_SYNC_FLUSH_COMMANDS_BIT) && currentContext()) currentContext()->flush();
     if (timeout == 0) return EGL_TIMEOUT_EXPIRED;
-    return Device::get()->waitFor(s->sync->serial, timeout) ? EGL_CONDITION_SATISFIED : EGL_TIMEOUT_EXPIRED;
+    return Device::get()->waitFor(s->serial, timeout) ? EGL_CONDITION_SATISFIED : EGL_TIMEOUT_EXPIRED;
 }
 
 EGLAPI_EXPORT EGLBoolean EGLAPIENTRY eglGetSyncAttrib(EGLDisplay dpy, EGLSync sync, EGLint attribute, EGLAttrib* value) {
-    auto* s = (EGLSyncImpl*)sync;
-    if (!s) return fail(EGL_BAD_PARAMETER, EGL_FALSE);
+    if (!validDisplay(dpy)) return EGL_FALSE;
+    auto s = syncFromHandle(sync);
+    if (!s || !value) return fail(EGL_BAD_PARAMETER, EGL_FALSE);
     switch (attribute) {
     case EGL_SYNC_TYPE: *value = EGL_SYNC_FENCE; return EGL_TRUE;
-    case EGL_SYNC_STATUS: *value = s->sync->signaled() ? EGL_SIGNALED : EGL_UNSIGNALED; return EGL_TRUE;
+    case EGL_SYNC_STATUS: *value = s->signaled() ? EGL_SIGNALED : EGL_UNSIGNALED; return EGL_TRUE;
     case EGL_SYNC_CONDITION: *value = EGL_SYNC_PRIOR_COMMANDS_COMPLETE; return EGL_TRUE;
     default: return fail(EGL_BAD_ATTRIBUTE, EGL_FALSE);
     }
 }
 
-EGLAPI_EXPORT EGLBoolean EGLAPIENTRY eglWaitSync(EGLDisplay dpy, EGLSync sync, EGLint flags) { return EGL_TRUE; }
+EGLAPI_EXPORT EGLBoolean EGLAPIENTRY eglWaitSync(EGLDisplay dpy, EGLSync sync, EGLint flags) {
+    if (!validDisplay(dpy)) return EGL_FALSE;
+    if (flags || !syncFromHandle(sync)) return fail(EGL_BAD_PARAMETER, EGL_FALSE);
+    if (!currentContext()) return fail(EGL_BAD_MATCH, EGL_FALSE);
+    // eglCreateSync already submitted the producer. Subsequent Metal 4
+    // submissions on the shared queue are ordered by their leading barrier.
+    return EGL_TRUE;
+}
 
 EGLAPI_EXPORT EGLImage EGLAPIENTRY eglCreateImage(EGLDisplay dpy, EGLContext ctx, EGLenum target, EGLClientBuffer buffer, const EGLAttrib* attrib_list) {
     return fail(EGL_BAD_PARAMETER, EGL_NO_IMAGE);
@@ -658,7 +682,8 @@ EGLAPI_EXPORT EGLBoolean EGLAPIENTRY eglDestroyImage(EGLDisplay dpy, EGLImage im
 
 // KHR aliases
 EGLAPI_EXPORT EGLSyncKHR EGLAPIENTRY eglCreateSyncKHR(EGLDisplay dpy, EGLenum type, const EGLint* attrib_list) {
-    return (EGLSyncKHR)eglCreateSync(dpy, type, nullptr);
+    EGLAttrib first = attrib_list ? *attrib_list : EGL_NONE;
+    return (EGLSyncKHR)eglCreateSync(dpy, type, &first);
 }
 EGLAPI_EXPORT EGLBoolean EGLAPIENTRY eglDestroySyncKHR(EGLDisplay dpy, EGLSyncKHR sync) { return eglDestroySync(dpy, (EGLSync)sync); }
 EGLAPI_EXPORT EGLint EGLAPIENTRY eglClientWaitSyncKHR(EGLDisplay dpy, EGLSyncKHR sync, EGLint flags, EGLTimeKHR timeout) {
@@ -666,6 +691,7 @@ EGLAPI_EXPORT EGLint EGLAPIENTRY eglClientWaitSyncKHR(EGLDisplay dpy, EGLSyncKHR
 }
 EGLAPI_EXPORT EGLBoolean EGLAPIENTRY eglGetSyncAttribKHR(EGLDisplay dpy, EGLSyncKHR sync, EGLint attribute, EGLint* value) {
     EGLAttrib v;
+    if (!value) return fail(EGL_BAD_PARAMETER, EGL_FALSE);
     if (!eglGetSyncAttrib(dpy, (EGLSync)sync, attribute, &v)) return EGL_FALSE;
     *value = (EGLint)v;
     return EGL_TRUE;

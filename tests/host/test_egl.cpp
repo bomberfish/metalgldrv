@@ -269,3 +269,24 @@ TEST(egl_surface_exclusive_across_threads) {
     CHECK(eglDestroySurface(display(), spare));
     CHECK(eglDestroyContext(display(), peer));
 }
+
+TEST(egl_fence_handles_and_errors) {
+    const EGLAttrib invalid[] = {EGL_SYNC_STATUS, EGL_SIGNALED, EGL_NONE};
+    CHECK(eglCreateSync(display(), EGL_SYNC_FENCE, invalid) == EGL_NO_SYNC);
+    CHECK_EQ(eglGetError(), EGL_BAD_ATTRIBUTE);
+    EGLSync fence = eglCreateSync(display(), EGL_SYNC_FENCE, nullptr);
+    CHECK(fence != EGL_NO_SYNC);
+    EGLAttrib type = 0;
+    CHECK(eglGetSyncAttrib(display(), fence, EGL_SYNC_TYPE, &type));
+    CHECK_EQ(type, EGL_SYNC_FENCE);
+    CHECK_EQ(eglClientWaitSync(display(), fence, 2, 0), EGL_FALSE);
+    CHECK_EQ(eglGetError(), EGL_BAD_PARAMETER);
+    CHECK(!eglWaitSync(display(), fence, 1));
+    CHECK_EQ(eglGetError(), EGL_BAD_PARAMETER);
+    CHECK(eglWaitSync(display(), fence, 0));
+    CHECK(eglDestroySync(display(), fence));
+    CHECK(!eglGetSyncAttrib(display(), fence, EGL_SYNC_TYPE, &type));
+    CHECK_EQ(eglGetError(), EGL_BAD_PARAMETER);
+    CHECK(!eglDestroySync(display(), fence));
+    CHECK_EQ(eglGetError(), EGL_BAD_PARAMETER);
+}
