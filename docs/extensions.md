@@ -41,8 +41,11 @@ list. The standalone `glslc` can also validate shaders that request these extens
   the cached copy. Full-range or disabled bounds need no copy.
 * Bindless uses a GPU descriptor table indexed by handle. Immutable texture-only
   tables can be reused within a command buffer. Image access, texture-unit
-  fallbacks, views and buffer textures require fresh descriptors. Nested opaque
-  aggregates, stage interfaces and mixed storage types have limited test coverage.
+  fallbacks, views and buffer textures require fresh descriptors. Tests cover
+  dynamically indexed arrays of structs, flat vertex-to-fragment handles and
+  residency across shared contexts. Float atomic exchange uses an integer view
+  of writable R32F storage. Coverage for sparse, multisample and externally
+  backed images remains limited. Keep bindless opt-in for application testing.
 * The legacy DSA switch controls advertising. Entry points are available for
   applications that load them directly. Vendor dependencies such as NV integer
   program parameters, coverage sampling and texture renderbuffers are outside
@@ -60,6 +63,28 @@ METALGLDRV_EXPERIMENTAL_DEPTH_BOUNDS=1 METALGLDRV_EXPERIMENTAL_EXT_DSA=1 \
 MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 build/tests/mgltest \
     bindless interlock depth_bounds minmax multiview multisampled_render legacy_dsa
 ```
+
+### Bindless regression suite on macOS
+
+With `MGL_BUILD_TESTS=ON`, run all five local bindless tests and the
+[Piglit ARB_bindless_texture suite](https://gitlab.freedesktop.org/mesa/piglit/-/tree/ef051996bc4d272a5d276fedd5b0689d20012af9/tests/spec/arb_bindless_texture)
+against the driver in the build directory.
+
+```sh
+MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 cmake --build build --target check-bindless
+```
+
+The target enables bindless in its test processes. The first build downloads the
+pinned Piglit subtree and verifies its SHA-256 digest. Normal builds stay offline.
+After the first build, run individual cases by substring, for example
+`build/tests/piglit/mglpiglit fs-struct-non-const-index api/handles`.
+
+The local EGL adapter runs 64 compiler fixtures, six linker fixtures, 28 execution
+fixtures and nine C programs. It checks requested link failures separately from
+compile failures, links fragment-only tests as separable programs, and reads back
+the requested pixels after draws and compute dispatches. The adapter implements
+the commands used by this pinned subtree. These checks cover driver correctness
+and do not measure game frame rates.
 
 ## Apple (`GL_APPLE_*`)
 

@@ -14,5 +14,8 @@ target_include_directories(mglpiglit PRIVATE . ../host ${CMAKE_SOURCE_DIR}/inclu
 target_link_libraries(mglpiglit PRIVATE metalgldrv)
 target_compile_definitions(mglpiglit PRIVATE PIGLIT_ROOT="${root}")
 set_target_properties(mglpiglit PROPERTIES BUILD_RPATH "${CMAKE_BINARY_DIR}")
-add_custom_target(check-bindless COMMAND mglpiglit
-  DEPENDS mglpiglit USES_TERMINAL VERBATIM)
+add_custom_target(check-bindless
+  COMMAND ${CMAKE_COMMAND} -E env METALGLDRV_EXPERIMENTAL_BINDLESS=1 MGLTEST_CORE=1
+          $<TARGET_FILE:mgltest> bindless
+  COMMAND mglpiglit
+  DEPENDS mgltest mglpiglit USES_TERMINAL VERBATIM)

@@ -25,6 +25,7 @@ struct Runner {
     std::map<int, Texture> textures;
     std::map<int, GLuint64> handles;
     std::map<int, GLuint> blocks;
+    int last1D = -1;
     int probes = 0;
 
     void texture(std::istream& in) {
@@ -33,6 +34,7 @@ struct Runner {
         bool one = unit == "1D", checker = kind == "checkerboard";
         if (one) in >> unit;
         int index = std::stoi(unit);
+        if (one) last1D = index;
         Texture& t = textures[index];
         Color c[] = {{1,0,0,1}, {0,1,0,1}, {0,0,1,1}, {1,1,1,1}};
         if (checker) {
@@ -163,8 +165,9 @@ struct Runner {
             glTexParameterfv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, zero);
         } else if (line.starts_with("resident texture ")) {
             in >> kind >> name;
-            // The 1D fixture creates its texture on unit 1 and refers to handle 1.
-            i = name == "1D" ? 1 : std::stoi(name);
+            // ubo-binding-samplers-conflict uses "resident texture 1D 0"
+            // for the current 1D binding. Keep its handle under its texture index.
+            i = name == "1D" ? last1D : std::stoi(name);
             handles[i] = glGetTextureHandleARB(textures.at(i).id);
             glMakeTextureHandleResidentARB(handles[i]);
         } else if (line.starts_with("resident image texture ") || line.starts_with("image texture ")) {

@@ -71,8 +71,7 @@ static void fixture() {
             else if (line == "[vertex shader passthrough]") {
                 stage = GL_VERTEX_SHADER;
                 shader = "#version 330\nin vec4 piglit_vertex; void main() { gl_Position = piglit_vertex; }\n";
-            }
-            else if (line == "[test]") break;
+            } else if (line == "[test]") break;
             else if (line != "[require]") throw std::runtime_error("unknown section " + line);
         } else if (stage) shader += line + "\n";
     }
@@ -96,7 +95,12 @@ static void run() {
 int main(int argc, char** argv) {
     setenv("METALGLDRV_EXPERIMENTAL_BINDLESS", "1", 1);
     setenv("MGLTEST_CORE", "1", 1);
+    if (!fs::is_directory(PIGLIT_ROOT)) {
+        fprintf(stderr, "Missing Piglit fixtures. Rebuild the check-bindless target.\n");
+        return 2;
+    }
     fs::current_path(PIGLIT_ROOT);
+    setvbuf(stdout, nullptr, _IOLBF, 0);
     if (testRegistry().size() != 9) {
         fprintf(stderr, "Missing Piglit API tests\n");
         return 2;

@@ -310,6 +310,7 @@ emulation on the integer ALUs. Planned: move heavy ops into an
 
 ## Testing
 * `./build/tests/mgltest [filter]` – host GL tests (macOS, Metal 4).
+* `cmake --build build --target check-bindless` – host and [Piglit bindless tests](extensions.md#bindless-regression-suite-on-macos).
 * `scripts/ios-run.sh [filter]` – same suite on the connected iPad (builds,
   signs with the wildcard dev profile, installs, streams console output).
 * `./build/tests/fp64test` – fp64 bit-exactness.
