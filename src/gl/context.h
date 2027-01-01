@@ -388,8 +388,16 @@ public:
     // Submits the command buffer. present: drawable to present after it. keepUploads: the upload memory used so far
     // stays with the next command buffer (retired with its serial; openTessSegment).
     void flush(id<CAMetalDrawable> present = nil, bool keepUploads = false);
-    // The command buffer flush() submitted last (its serial).
-    uint64_t lastSubmittedSerial() const { return serial_; }
+    // The most recently submitted Metal 4 command buffer or classic segment.
+    uint64_t lastSubmittedSerial() const { return lastWorkSerial_; }
+    // Metal 4 does not retain pipeline states. Record each on bind, after any
+    // encoder changes or intermediate flushes. Classic command buffers retain
+    // their own references.
+    void keepPipeline(__unsafe_unretained id state) {
+        if (tessSeg.open || !state) return;
+        if (!pipelineStates_) pipelineStates_ = [NSMutableSet new];
+        [pipelineStates_ addObject:state];
+    }
     // Serials of the last frames presented to window surfaces (presentWindowSurface keeps the CPU at most
     // kMaxFramesInFlight frames ahead of the GPU).
     std::deque<uint64_t> frameSerials;
@@ -588,8 +596,9 @@ private:
     id<MTL4CommandBuffer> cb_ = nil;
     id<MTL4CommandAllocator> alloc_ = nil;
     uint64_t serial_ = 0;
+    NSMutableSet* pipelineStates_ = nil;
     uint64_t lastWorkSerial_ = 0;
-    bool cbUsed_ = false;  // something was recorded in cb_ (commandBuffer()), not just its serial taken  // the Metal 4 command buffer or segment submitted last (completes after the others)
+    bool cbUsed_ = false;  // something was recorded in cb_ (commandBuffer()), not just its serial taken
 };
 
 // Thread-current context.

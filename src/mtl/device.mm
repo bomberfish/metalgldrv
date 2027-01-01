@@ -137,11 +137,6 @@ uint64_t Device::reserveSerial() {
     return serials_.reserve();
 }
 
-uint64_t Device::lastReservedSerial() {
-    std::lock_guard<std::mutex> g(mutex_);
-    return serials_.next() - 1;
-}
-
 double Device::takeMaxGpuSeconds() {
     std::lock_guard<std::mutex> g(mutex_);
     double m = maxGpuSeconds_;
@@ -237,11 +232,6 @@ bool Device::waitFor(uint64_t serial, uint64_t timeoutNs) {
     return true;
 }
 
-void Device::waitIdle() {
-    std::unique_lock<std::mutex> lk(mutex_);
-    cv_.wait_for(lk, std::chrono::seconds(10), [&] { return submitted_.empty(); });
-}
-
 id<MTL4CommandAllocator> Device::acquireAllocator() {
     std::lock_guard<std::mutex> g(mutex_);
     while (!inflightAllocators_.empty() && isCompleteLocked(inflightAllocators_.front().serial)) {
@@ -276,7 +266,7 @@ void Device::waitForeground() {
 }
 
 void Device::submit(id<MTL4CommandBuffer> cb, id<MTL4CommandAllocator> alloc, uint64_t serial,
-                    id<CAMetalDrawable> drawable) {
+                    id<CAMetalDrawable> drawable, NSSet* pipelineStates) {
     waitForeground();
     MTL4CommitOptions* opts = [MTL4CommitOptions new];
     [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
@@ -285,6 +275,7 @@ void Device::submit(id<MTL4CommandBuffer> cb, id<MTL4CommandAllocator> alloc, ui
     std::lock_guard<std::mutex> g(mutex_);
     commitResidencyLocked();
     submitted_.insert(serial);
+    if (pipelineStates) deferred_.push_back({serial, pipelineStates, false});
     if (drawable) [queue waitForDrawable:drawable];
     id<MTL4CommandBuffer> cbs[1] = {cb};
     [queue commit:cbs count:1 options:opts];

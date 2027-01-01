@@ -44,7 +44,6 @@ struct ProgramVariant {
     // VariantKey::tessMetal: the mgl_tcs kernel for classic encoders (executeTessMetal)
     id<MTLComputePipelineState> classicTcs = nil;
     bool classicTcsTried = false;
-    ~ProgramVariant();
 };
 
 #pragma pack(push, 1)

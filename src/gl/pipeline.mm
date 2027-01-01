@@ -9,17 +9,6 @@
 
 namespace mgl {
 
-ProgramVariant::~ProgramVariant() {
-    // Metal 4 command buffers don't retain pipeline states: keep the pipelines of a variant
-    // dropped (program deleted or relinked) right after a draw or dispatch alive until that
-    // work has run.
-    Device* d = Device::get();
-    uint64_t s = d->lastReservedSerial();
-    d->retainUntil(compute, s);
-    for (auto& [n, p] : computeByName) d->retainUntil(p, s);
-    for (auto& [k, p] : renderPipelines) d->retainUntil(p, s);
-}
-
 uint64_t hashBytes(const void* data, size_t n, uint64_t h) {
     const uint8_t* p = (const uint8_t*)data;
     for (size_t i = 0; i < n; i++) {

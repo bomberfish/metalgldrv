@@ -186,3 +186,39 @@ TEST(bindless_shared_context_lifetime) {
     CHECK(eglDestroyContext(display(), peer));
     CHECK_GL();
 }
+
+// A newer serial finishing on a second context does not retire pipelines
+// referenced by the first context's still-open Metal command buffer.
+TEST(egl_delete_program_before_older_submission) {
+    GLuint vao;
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    const char* vs = "#version 330\nvoid main() { gl_Position = vec4(gl_VertexID == 1 ? 3 : -1, gl_VertexID == 2 ? 3 : -1, 0, 1); }";
+    GLuint red = compileProgram(vs, "#version 330\nout vec4 c; void main() { c = vec4(1,0,0,1); }");
+    GLuint green = compileProgram(vs, "#version 330\nout vec4 c; void main() { c = vec4(0,1,0,1); }");
+    glUseProgram(red);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    std::thread([] {
+        eglBindAPI(EGL_OPENGL_API);
+        EGLContext peer = makeContext();
+        EGLSurface surface = makePbuffer();
+        CHECK(eglMakeCurrent(display(), surface, surface, peer));
+        glClear(GL_COLOR_BUFFER_BIT);
+        glFinish();
+        eglMakeCurrent(display(), EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        eglDestroySurface(display(), surface);
+        eglDestroyContext(display(), peer);
+    }).join();
+    glUseProgram(green);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(32, 0, 32, 64);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glDeleteProgram(red);
+    glUseProgram(0);
+    glDeleteProgram(green);
+    glDeleteVertexArrays(1, &vao);
+    glFlush();
+    glFinish();
+    CHECK_PIXEL(16, 32, 255, 0, 0, 255);
+    CHECK_PIXEL(48, 32, 0, 255, 0, 255);
+}

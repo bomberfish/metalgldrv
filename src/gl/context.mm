@@ -414,10 +414,12 @@ id<MTLBuffer> Context::newUpload(size_t want) {
     }
     if (pending > kUploadInFlight && oldest != uploadRetired_.end()) {
         MGL_STAT("upload-wait");
-        dev->waitFor(oldest->first);
-        id<MTLBuffer> b = oldest->second;
-        uploadRetired_.erase(oldest);
-        return b;
+        if (dev->waitFor(oldest->first)) {
+            id<MTLBuffer> b = oldest->second;
+            uploadRetired_.erase(oldest);
+            return b;
+        }
+        // A timeout does not release GPU ownership. Leave this buffer retired.
     }
     MGL_STAT("upload-new");
     return dev->newBuffer(want);
@@ -488,7 +490,8 @@ void Context::flush(id<CAMetalDrawable> present, bool keepUploads) {
     endEncoder();
     [cb_ endCommandBuffer];
     queueAfterTessSegments();
-    dev->submit(cb_, alloc_, serial_, present);
+    dev->submit(cb_, alloc_, serial_, present, pipelineStates_);
+    pipelineStates_ = nil;
     lastWorkSerial_ = serial_;
     if (cbUsed_) tessMtlWork = true;
     cbUsed_ = false;
@@ -782,10 +785,10 @@ void Context::queueAfterTessSegments() {
 
 void Context::finish() {
     MGL_STAT_CALLER("finish");
-    uint64_t s = tessSeg.open ? tessSeg.serial : cb_ ? serial_ : 0;
+    // flush can submit pending clears or a classic segment. Earlier submissions
+    // in this context are ordered before its last one, unlike other contexts.
     flush();
-    if (s) dev->waitFor(s);
-    else dev->waitIdle();
+    dev->waitFor(lastWorkSerial_);
 }
 
 void Context::waitForResource(uint64_t lastUse, uint64_t timeoutNs) {

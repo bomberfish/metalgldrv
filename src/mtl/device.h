@@ -102,14 +102,11 @@ public:
     // in. Completion is reported per serial by commit feedback handlers, so
     // contexts may submit out of order.
     uint64_t reserveSerial();
-    // The most recently reserved serial: work recorded so far completes with it at the latest.
-    uint64_t lastReservedSerial();
     // (watermark, completed serials above it, oldest submitted serial still pending, next serial): for stats
     void completionState(uint64_t out[4]);
     bool isComplete(uint64_t serial);
     // Waits until the GPU has finished `serial`, at most timeoutNs; whether it has.
     bool waitFor(uint64_t serial, uint64_t timeoutNs = UINT64_MAX);
-    void waitIdle();
     // GPU execution interval (host time, seconds) of a completed serial; false if unknown.
     bool gpuTimes(uint64_t serial, double* start, double* end);
     // The longest GPU time of a command buffer completed since the last call (seconds; mglTestMaxGpuSeconds).
@@ -124,7 +121,7 @@ public:
     // Commits a finished command buffer recorded under `serial`.
     // `drawable` (optional) is presented after the command buffer.
     void submit(id<MTL4CommandBuffer> cb, id<MTL4CommandAllocator> alloc, uint64_t serial,
-                id<CAMetalDrawable> drawable = nil);
+                id<CAMetalDrawable> drawable = nil, NSSet* pipelineStates = nil);
 
     id<MTL4CommandAllocator> acquireAllocator();
     id<MTL4CommandBuffer> newCommandBuffer();

@@ -216,6 +216,7 @@ static void applyDynamicState(Context* ctx, E e, GLenum mode, bool viewportArray
     }
     id<MTLDepthStencilState> ds = ctx->pipelines_->depthStencil(dk);
     if (es.depthStencil != ds) {
+        ctx->keepPipeline(ds);
         [e setDepthStencilState:ds];
         es.depthStencil = ds;
     }
@@ -1553,7 +1554,7 @@ static DrawCaches& drawCaches(Context* ctx) {
 
 void mgl::releaseDrawCaches(Context* ctx) {
     if (!ctx->drawCaches) return;
-    uint64_t s = ctx->dev->lastReservedSerial();
+    uint64_t s = ctx->lastSubmittedSerial();
     if (ctx->drawCaches->storedDepth) ctx->dev->releaseAfter(ctx->drawCaches->storedDepth, s);
     if (ctx->drawCaches->pdcCoverage) ctx->dev->releaseAfter(ctx->drawCaches->pdcCoverage, s);
     for (auto& [k, e] : ctx->drawCaches->rotated) ctx->dev->releaseAfter(e.buffer, s);
@@ -2066,6 +2067,7 @@ static void executePdc(Context* ctx, ProgramObj* prog, ProgramVariant* var, Prog
     auto prepass = [&](long k, int inst) {
         id<MTL4RenderCommandEncoder> pe = pdcBeginPrepass(ctx, mainPass, cov);
         if (!pe) return false;
+        ctx->keepPipeline(prePso);
         [pe setRenderPipelineState:prePso];
         ctx->enc.pipeline = prePso;
         applyDynamicState(ctx, pe, d.mode, refl.writesViewportIndex, true);
@@ -2078,6 +2080,7 @@ static void executePdc(Context* ctx, ProgramObj* prog, ProgramVariant* var, Prog
     auto draw = [&](long k, int inst) {
         id<MTL4RenderCommandEncoder> me = ctx->renderEncoder();
         if (!me || !(ctx->curPass == mainPass)) return false;
+        ctx->keepPipeline(pso);
         [me setRenderPipelineState:pso];
         ctx->enc.pipeline = pso;
         applyDynamicState(ctx, me, d.mode, refl.writesViewportIndex);
@@ -2493,6 +2496,7 @@ bool mpDispatch(MPState& s, const char* name, MTLSize grid, bool threadgroups) {
     if (!cps) return false;
     if (grid.width == 0 || grid.height == 0 || grid.depth == 0) return true;
     id<MTL4ComputeCommandEncoder> ce = ctx->computeEncoder();
+    ctx->keepPipeline(cps);
     [ce setComputePipelineState:cps];
     [ctx->computeArgTable setAddress:s.argAddr atIndex:glsl::kBufArgs];
     [ctx->computeArgTable setAddress:s.sysAddr atIndex:glsl::kBufSys];
@@ -2821,6 +2825,7 @@ static bool executeMultiPass(Context* ctx, ProgramObj* prog, const DrawParams& d
         __unsafe_unretained id<MTLRenderPipelineState> pso = ctx->pipelines_->renderPipeline(key);  // owned by the variant
         if (!pso) return true;
         if (ctx->enc.pipeline != pso) {
+            ctx->keepPipeline(pso);
             [e setRenderPipelineState:pso];
             ctx->enc.pipeline = pso;
         }
@@ -2921,6 +2926,7 @@ static bool executeMultiPass(Context* ctx, ProgramObj* prog, const DrawParams& d
         __unsafe_unretained id<MTLRenderPipelineState> pso = ctx->pipelines_->renderPipeline(key);  // owned by the variant
         if (!pso) return true;
         if (ctx->enc.pipeline != pso) {
+            ctx->keepPipeline(pso);
             [e setRenderPipelineState:pso];
             ctx->enc.pipeline = pso;
         }
@@ -3051,6 +3057,7 @@ static bool executeMultiPass(Context* ctx, ProgramObj* prog, const DrawParams& d
         if (!cov || !prePso) { retire(); return true; }
         id<MTL4RenderCommandEncoder> pe = pdcBeginPrepass(ctx, mainPass, cov);
         if (!pe) { retire(); return true; }
+        ctx->keepPipeline(prePso);
         [pe setRenderPipelineState:prePso];
         ctx->enc.pipeline = prePso;
         applyDynamicState(ctx, pe, rasterMode, refl.writesViewportIndex, true);
@@ -3069,6 +3076,7 @@ static bool executeMultiPass(Context* ctx, ProgramObj* prog, const DrawParams& d
     }
     auto bind = [&](id<MTL4RenderCommandEncoder> enc) {
         if (ctx->enc.pipeline != pso) {
+            ctx->keepPipeline(pso);
             [enc setRenderPipelineState:pso];
             ctx->enc.pipeline = pso;
         }
@@ -3346,6 +3354,7 @@ static bool executeTessMetal(Context* ctx, ProgramObj* prog, const DrawParams& d
         if (ctx->drawFb) ctx->drawFb->tessHint = true;
         if (prevWrites) ctx->tessPrepWaitForPrevious();
         id<MTLComputeCommandEncoder> ce = seg.compute;
+        ctx->keepPipeline(tcs);
         [ce setComputePipelineState:tcs];
         [ce setBuffer:argBuf offset:argOff atIndex:glsl::kBufArgs];
         [ce setBuffer:sysBuf offset:sysOff atIndex:glsl::kBufSys];
@@ -3355,6 +3364,7 @@ static bool executeTessMetal(Context* ctx, ProgramObj* prog, const DrawParams& d
            threadsPerThreadgroup:MTLSizeMake((NSUInteger)k->threadsPerThreadgroup[0], 1, 1)];
         id<MTLRenderCommandEncoder> re = seg.render;
         if (ctx->enc.pipeline != pso) {
+            ctx->keepPipeline(pso);
             [re setRenderPipelineState:pso];
             ctx->enc.pipeline = pso;
         }
@@ -3453,6 +3463,7 @@ static bool segmentDraw(Context* ctx, ProgramObj* prog, ProgramVariant* var, Pro
     if (fragmentWritesMemory(mixedFs && fsProg ? fsProg : prog)) ctx->tessUnwaitedMemory = true;
     __unsafe_unretained id<MTLRenderCommandEncoder> e = seg.render;  // owned by the segment
     if (ctx->enc.pipeline != pso) {
+        ctx->keepPipeline(pso);
         [e setRenderPipelineState:pso];
         ctx->enc.pipeline = pso;
     }
@@ -4576,6 +4587,7 @@ static void executeDrawImpl(Context* ctx, const DrawParams& d, const DrawParams*
     __unsafe_unretained id<MTLRenderPipelineState> pso = ctx->pipelines_->renderPipeline(key);  // owned by the variant
     if (!pso) return;
     if (ctx->enc.pipeline != pso) {
+        ctx->keepPipeline(pso);
         [e setRenderPipelineState:pso];
         ctx->enc.pipeline = pso;
     }
@@ -5035,6 +5047,7 @@ static void executeMeshDraw(Context* ctx, ProgramObj* prog, ProgramObj* fsProg, 
     __unsafe_unretained id<MTLRenderPipelineState> pso = ctx->pipelines_->renderPipeline(key);  // owned by the variant
     if (!pso) return;
     if (ctx->enc.pipeline != pso) {
+        ctx->keepPipeline(pso);
         [e setRenderPipelineState:pso];
         ctx->enc.pipeline = pso;
     }
@@ -5151,6 +5164,7 @@ static void dispatch(Context* ctx, GLuint gx, GLuint gy, GLuint gz, Buffer* indi
     // Arguments first: binding them may encode copies (image shadows) into the compute encoder.
     uint64_t argAddr = buildArguments(ctx, prog, true);
     id<MTL4ComputeCommandEncoder> e = ctx->computeEncoder();
+    ctx->keepPipeline(pso);
     [e setComputePipelineState:pso];
     [ctx->computeArgTable setAddress:argAddr ? argAddr : ctx->upload(16).gpu atIndex:glsl::kBufArgs];
     [ctx->computeArgTable setAddress:buildSys(ctx, prog, 0, 0, 0, 0) atIndex:glsl::kBufSys];
