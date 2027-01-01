@@ -9,6 +9,7 @@
 #include "gl/app_profile.h"
 #include "gl/pipeline.h"
 #include "util/log.h"
+#include "util/stats.h"
 
 using namespace mgl;
 #define API extern "C" __attribute__((visibility("default")))
@@ -186,6 +187,32 @@ static glsl::CompileOptions compileOptions(Context* ctx) {
     return opts;
 }
 
+// Compile options (device, strictness and application profile) are fixed for a context.
+// Compare the original string vector, including its boundaries: GLSL exposes them via
+// __FILE__. Only immutable successful results survive deletion of the GL objects.
+glsl::CompileResult PipelineCache::compileShader(glsl::Stage stage, const std::vector<std::string>& sources) {
+    for (auto i = shaders_.begin(); i != shaders_.end(); ++i) {
+        if (i->stage != stage || i->sources != sources) continue;
+        MGL_STAT("shader-reuse");
+        shaders_.splice(shaders_.begin(), shaders_, i);
+        return i->result;
+    }
+    MGL_STAT("shader-compile");
+    glsl::CompileResult result = glsl::compile(stage, sources, compileOptions(ctx_));
+    if (!result.shader) return result;
+    constexpr size_t budget = 24u << 20;
+    size_t bytes = glsl::shaderArenaBytes(*result.shader) + sources.size() * sizeof(std::string) + result.infoLog.size();
+    for (auto& s : sources) bytes += s.size();
+    if (bytes > budget) return result;
+    while (shaders_.size() >= 256 || shaderBytes_ + bytes > budget) {
+        shaderBytes_ -= shaders_.back().bytes;
+        shaders_.pop_back();
+    }
+    shaders_.push_front({stage, sources, result, bytes});
+    shaderBytes_ += bytes;
+    return result;
+}
+
 // --- ARB/EXT_geometry_shader4: GLSL 1.20-style geometry shaders ---
 // They take their input / output primitives and vertex count from program parameters, read gl_PositionIn[]
 // and gl_VerticesIn, and declare `varying in` / `varying out`. They are compiled as GLSL 1.50 compatibility
@@ -245,14 +272,16 @@ API void APIENTRY glCompileShader(GLuint shader) {
     if (s->spirvBinary) return ctx->setError(GL_INVALID_OPERATION, "CompileShader on a SPIR-V shader");
     bool ok;
     glsl::Stage st = stageForType(s->type, &ok);
-    glsl::CompileOptions opts = compileOptions(ctx);
     const AppProfile& app = appProfile();
-    std::string joined;
-    for (auto& x : s->sources) joined += x;
-    s->gs4Legacy = s->type == GL_GEOMETRY_SHADER && isGS4Legacy(joined);
-    // legacy geometry shaders: checked here with default parameters, compiled for real when linked
-    glsl::CompileResult r = s->gs4Legacy ? glsl::compile(st, {gs4Source(joined, GL_TRIANGLES, GL_TRIANGLE_STRIP, 1)}, opts)
-                                         : glsl::compile(st, s->sources, opts);
+    glsl::CompileResult r;
+    if (s->type == GL_GEOMETRY_SHADER) {
+        std::string joined;
+        for (auto& x : s->sources) joined += x;
+        s->gs4Legacy = isGS4Legacy(joined);
+        // Legacy geometry shaders are checked here with default parameters, compiled for real when linked.
+        if (s->gs4Legacy) r = ctx->pipelines_->compileShader(st, {gs4Source(joined, GL_TRIANGLES, GL_TRIANGLE_STRIP, 1)});
+    }
+    if (!s->gs4Legacy) r = ctx->pipelines_->compileShader(st, s->sources);
     s->shader = r.shader;
     s->compiled = r.shader != nullptr;
     s->infoLog = r.infoLog;

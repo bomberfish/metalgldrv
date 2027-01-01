@@ -5,6 +5,11 @@
 
 namespace glsl {
 
+size_t shaderArenaBytes(const Shader& s) {
+    return sizeof(Shader) + s.exprs.size() * sizeof(Expr) + s.stmts.size() * sizeof(Stmt) + s.vars.size() * sizeof(Variable) +
+           s.funcs.size() * sizeof(Function) + s.sdefs.size() * sizeof(StructDef);
+}
+
 CompileResult compile(Stage stage, const std::vector<std::string>& sources, const CompileOptions& opts) {
     CompileResult r;
     PPResult pp = preprocess(sources, stage, opts);

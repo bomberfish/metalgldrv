@@ -92,6 +92,8 @@ constexpr uint32_t kAdvancedBlendEquations[15] = {
 enum : uint8_t { kAdvancedBlendEquationMask = 0x1f, kAdvancedBlendNoDstAlpha = 0x20, kAdvancedBlendClamp = 0x40 };
 
 CompileResult compile(Stage stage, const std::vector<std::string>& sources, const CompileOptions& opts = {});
+// Approximate AST storage for cache budgets, including nodes created by macro expansion.
+size_t shaderArenaBytes(const Shader& shader);
 
 // ---------------------------------------------------------------------------
 // SPIR-V shader modules (ARB_gl_spirv). glShaderBinary stores a parsed module;

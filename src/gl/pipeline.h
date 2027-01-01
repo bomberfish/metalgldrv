@@ -1,6 +1,7 @@
 // Shader variant + Metal pipeline state caching.
 #pragma once
 #import <Metal/Metal.h>
+#include <list>
 #include <string>
 #include <unordered_map>
 #include "gl/objects.h"
@@ -91,6 +92,7 @@ struct DepthStencilKey {
 class PipelineCache {
 public:
     explicit PipelineCache(Context* ctx) : ctx_(ctx) {}
+    glsl::CompileResult compileShader(glsl::Stage stage, const std::vector<std::string>& sources);
     ProgramVariant* variant(ProgramObj* prog, const glsl::VariantKey& key);
     id<MTLRenderPipelineState> renderPipeline(const RenderPipelineKey& key);
     id<MTLComputePipelineState> computePipeline(ProgramVariant* v);
@@ -101,6 +103,14 @@ public:
 
 private:
     Context* ctx_;
+    struct CachedShader {
+        glsl::Stage stage;
+        std::vector<std::string> sources;
+        glsl::CompileResult result;
+        size_t bytes;
+    };
+    std::list<CachedShader> shaders_;
+    size_t shaderBytes_ = 0;
     std::unordered_map<std::string, id<MTLDepthStencilState>> ds_;
     // The last renderPipeline lookup (consecutive draws mostly repeat it; hashing the key's bytes as a string
     // costs more than comparing them)

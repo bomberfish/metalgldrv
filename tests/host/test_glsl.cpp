@@ -338,6 +338,27 @@ TEST(glsl_preprocessor_expressions) {
     CHECK(r[0] == 1 && r[1] == 2 && r[2] == 15);
 }
 
+TEST(glsl_shader_source_identity) {
+    // Same bytes, two different __FILE__ values. Change the partition and then
+    // recreate the original shader after deleting the first GL object.
+    const char* parts[] = {"#version 460\n", "#if __FILE__ != 1\n#error wrong file\n#endif\nvoid main() {}"};
+    std::string single = std::string(parts[0]) + parts[1];
+    for (int i = 0; i < 2; i++) {
+        GLuint s = glCreateShader(GL_VERTEX_SHADER);
+        glShaderSource(s, 2, parts, nullptr);
+        glCompileShader(s);
+        GLint ok = 0;
+        glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+        CHECK(ok);
+        glDeleteShader(s);
+        CHECK(!compiles(GL_VERTEX_SHADER, single.c_str()));
+    }
+    // Compiling identical source for another stage has to validate its built-ins.
+    CHECK(compiles(GL_VERTEX_SHADER, kFullscreen));
+    CHECK(!compiles(GL_FRAGMENT_SHADER, kFullscreen));
+    CHECK_GL();
+}
+
 // Name and resource queries answer for the last link and the current bindings; so do the subroutines of the current program.
 TEST(program_queries_follow_relinks) {
     auto source = [](const char* uniform, const char* functions) {
