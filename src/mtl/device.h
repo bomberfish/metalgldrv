@@ -161,6 +161,7 @@ public:
     // a queue barrier that covers MTLStageResourceState.
     static constexpr MTLSparsePageSize kSparsePageSize = MTLSparsePageSize16;
     size_t sparseTileBytes = 0;  // bytes per tile (0: sparse resources unsupported)
+    std::atomic<uint64_t> handleViewEpoch{0};  // invalidates cached bindless tables across shared contexts
     std::atomic<int> sparseTextures{0};  // live sparse textures (draws only look for sparse images while > 0)
     bool allocSparseTiles(uint32_t count, SparseTiles& out);
     // The tiles may be reused once `serial` (the last work that could reference them) completed.

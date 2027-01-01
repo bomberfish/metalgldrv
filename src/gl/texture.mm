@@ -41,6 +41,7 @@ Texture::~Texture() {
 
 void Texture::dropViews() {
     Device* d = Device::get();
+    if (hasHandle) d->handleViewEpoch.fetch_add(1, std::memory_order_relaxed);
     uint64_t s = std::max(lastUse, lastGpuWrite);
     for (auto& [k, v] : views) d->retainUntil(v, s);
     @autoreleasepool {  // views whose last use completed are deallocated here (mtl/device.h)

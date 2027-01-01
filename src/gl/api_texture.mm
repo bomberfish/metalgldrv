@@ -88,7 +88,7 @@ static void forgetHandles(Context* ctx, Texture* tex, Sampler* sampler) {
     auto& handles = ctx->share->handles;
     for (auto it = handles.begin(); it != handles.end();) {
         if ((tex && it->second->tex == tex) || (sampler && it->second->sampler == sampler)) {
-            ctx->residentHandles.erase(it->first);
+            if (ctx->residentHandles.erase(it->first)) ctx->handleTableCache.gpu = 0;
             if (it->second.use_count() == 1) ctx->share->freeHandleSlots.push_back((uint32_t)it->first);
             else ctx->share->retiringHandleSlots.emplace_back((uint32_t)it->first, it->second);
             it = handles.erase(it);
@@ -2550,6 +2550,7 @@ static GLboolean residency(Context* ctx, GLuint64 id, bool image, Residency op, 
         ctx->setError(GL_INVALID_OPERATION);
         return GL_FALSE;
     }
+    if (op != Residency::Query) ctx->handleTableCache.gpu = 0;
     if (op == Residency::MakeResident) live.emplace(id, Context::Resident{h, access});
     if (op == Residency::Evict) live.erase(current);
     return resident;

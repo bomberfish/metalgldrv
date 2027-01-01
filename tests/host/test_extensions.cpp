@@ -1138,8 +1138,22 @@ TEST(bindless_shader) {
     GLuint64 actual = 0;
     glGetUniformui64vARB(p, loc, &actual);
     CHECK_EQ(actual, h[0]);
+    glViewport(0, 0, 8, 8);
+    drawQuad(p);
+    // Change just the uniform in the same pass, then invalidate the table
+    // by evicting and re-adding a handle. Earlier draws keep their uploads.
+    glUniformHandleui64ARB(loc, h[1]);
+    glViewport(8, 0, 8, 8);
+    drawQuad(p);
+    glMakeTextureHandleNonResidentARB(h[0]);
+    glMakeTextureHandleResidentARB(h[0]);
+    glUniformHandleui64ARB(loc, h[0]);
+    glViewport(16, 0, 8, 8);
     drawQuad(p);
     CHECK_PIXEL(4, 4, 255, 255, 255, 255);
+    CHECK_PIXEL(12, 4, 0, 255, 255, 255);
+    CHECK_PIXEL(20, 4, 255, 255, 255, 255);
+    glViewport(0, 0, 8, 8);
     glUniform1i(loc, 2);
     glBindTextureUnit(2, t[1]);
     drawQuad(p);

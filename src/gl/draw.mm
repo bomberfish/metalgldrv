@@ -587,13 +587,27 @@ struct HandleDescriptor {
 static_assert(sizeof(HandleDescriptor) == 32);
 
 static uint64_t handleTable(Context* ctx, ProgramObj* prog, uint64_t* slots, bool inert) {
+    // The texture table belongs to the context, independent of which
+    // program or handle uniforms a draw selects. Uniform1i fallbacks use
+    // per-draw descriptors appended after the resident table.
+    size_t fallback = 0;
+    for (const auto& u : prog->refl.uniforms) {
+        if (u.handleSlot < 0) continue;
+        for (int j = 0; j < u.arraySize; j++) {
+            int i = u.handleSlot + j;
+            if (prog->samplerUnits[i] < 0) slots[i] = prog->uniformHandles[i];
+            else ++fallback;
+        }
+    }
+    auto& cache = ctx->handleTableCache;
+    const uint64_t serial = ctx->serial();
+    const uint64_t epoch = ctx->dev->handleViewEpoch.load(std::memory_order_relaxed);
+    if (!fallback && cache.gpu && cache.serial == serial && cache.viewEpoch == epoch && cache.seamless == ctx->textureCubeSeamless)
+        return cache.gpu;
+    bool cacheable = !fallback;
     size_t n = 1;
     for (const auto& [token, entry] : ctx->residentHandles) n = std::max(n, size_t(uint32_t(token)) + 1);
-    // Uniform1i is still allowed for bindless uniforms. Its descriptor uses
-    // the existing texture-unit slots. Reserve those entries after the handles.
-    size_t end = n;
-    for (const auto& u : prog->refl.uniforms)
-        if (u.handleSlot >= 0) end += u.arraySize;
+    size_t end = n + fallback;
     auto alloc = ctx->upload(end * sizeof(HandleDescriptor), 16);
     auto* table = (HandleDescriptor*)alloc.cpu;
     memset(table, 0, end * sizeof(HandleDescriptor));
@@ -602,6 +616,9 @@ static uint64_t handleTable(Context* ctx, ProgramObj* prog, uint64_t* slots, boo
         HandleDescriptor& dst = table[uint32_t(token)];
         auto& h = *entry.handle;
         Texture* t = h.tex.get();
+        // Images have per-draw write tracking. Buffers, sparse aliases and
+        // views may need refreshed storage even when their handles stay put.
+        if (h.format || t->buffer || t->sparse || t->viewParent || t->iosurface || !t->immutable) cacheable = false;
         if (h.format) {
             GLenum target = t->target;
             if (!h.layered && target != GL_TEXTURE_BUFFER && target != GL_TEXTURE_2D_MULTISAMPLE) target = GL_TEXTURE_2D;
@@ -617,7 +634,10 @@ static uint64_t handleTable(Context* ctx, ProgramObj* prog, uint64_t* slots, boo
             __unsafe_unretained id<MTLTexture> v = nil;
             bool complete;
             textureSamplingViewInto(ctx, t, state, t->target, false, &complete, &v);
-            if (!v) continue;
+            if (!v) {
+                cacheable = false;
+                continue;
+            }
             t->lastUse = ctx->serial();
             if (t->buffer) t->buffer->lastUse = t->lastUse;
             MTLResourceID rid = t->resourceIDFor(v);
@@ -633,14 +653,13 @@ static uint64_t handleTable(Context* ctx, ProgramObj* prog, uint64_t* slots, boo
                 dst.bias |= uint64_t(reductionFlags(state, !(state.seamless && ctx->textureCubeSeamless))) << 32;
         }
     }
+    if (cacheable) cache = {alloc.gpu, serial, epoch, ctx->textureCubeSeamless};
+    if (!fallback) return alloc.gpu;
     for (const auto& u : prog->refl.uniforms) {
         if (u.handleSlot < 0) continue;
         for (int j = 0; j < u.arraySize; j++) {
             int i = u.handleSlot + j;
-            if (prog->samplerUnits[i] < 0) {
-                slots[i] = prog->uniformHandles[i];
-                continue;
-            }
+            if (prog->samplerUnits[i] < 0) continue;
             int src = u.slot + j;
             auto& dst = table[n];
             slots[i] = n++;

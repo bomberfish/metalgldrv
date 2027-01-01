@@ -223,6 +223,10 @@ public:
     // Keep resident objects alive across deletion in another context.
     struct Resident { std::shared_ptr<TextureHandle> handle; GLenum access; };
     std::unordered_map<GLuint64, Resident> residentHandles;
+    struct HandleTableCache {
+        uint64_t gpu = 0, serial = 0, viewEpoch = 0;
+        bool seamless = false;
+    } handleTableCache;
 
     Ref<ProgramObj> program;
     Ref<ProgramPipelineObj> pipeline;
