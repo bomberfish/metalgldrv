@@ -35,7 +35,7 @@ echo "java: $("$JDK/bin/java" -version 2>&1 | head -1) ($(file -b "$JDK/bin/java
 mkdir -p "$WORK/classes"
 API_SOURCES=()
 while IFS= read -r f; do API_SOURCES+=("$f"); done < <(find "$HERE/api" -name '*.java')
-"$JDK/bin/javac" --release 17 -d "$WORK/classes" -cp "$JAR" "${API_SOURCES[@]}" "$HERE/Harness.java"
+"$JDK/bin/javac" --release 17 -d "$WORK/classes" -cp "$JAR" "${API_SOURCES[@]}" "$HERE/Harness.java" "$HERE/VideoSettingsTest.java"
 clang -arch arm64 -arch x86_64 -shared -o "$WORK/libenvprobe.dylib" -I"$JDK/include" -I"$JDK/include/darwin" "$HERE/envprobe.c"
 CP="$WORK/classes:$JAR"
 # Stand-ins for LWJGL 2 (org.lwjgl.Sys) and LWJGL 3 (org.lwjgl.system.Library in a jar
@@ -300,3 +300,7 @@ done_case
 
 echo
 if [[ "$FAILS" == 0 ]]; then echo "PASS ($N scenarios)"; else echo "FAIL ($FAILS of $N scenarios)"; exit 1; fi
+
+# Round-trip every UI choice and check the driver state in the same process.
+HOME="$HOME_DIR" "$JDK/bin/java" -Duser.home="$HOME_DIR" -Dmetalgldrv.LAZY_COMPILE=1 -cp "$CP" \
+    ca.bomberfish.metalgldrv.fabric.VideoSettingsTest "$WORK/video"
