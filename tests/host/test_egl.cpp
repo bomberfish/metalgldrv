@@ -222,3 +222,50 @@ TEST(egl_delete_program_before_older_submission) {
     CHECK_PIXEL(16, 32, 255, 0, 0, 255);
     CHECK_PIXEL(48, 32, 0, 255, 0, 255);
 }
+
+TEST(egl_switch_preserves_deferred_clear) {
+    auto ctx = eglGetCurrentContext();
+    auto original = eglGetCurrentSurface(EGL_DRAW);
+    auto second = makePbuffer();
+    glClearColor(1, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    CHECK(eglMakeCurrent(display(), second, second, ctx));
+    glClearColor(0, 1, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    CHECK(eglMakeCurrent(display(), original, original, ctx));
+    CHECK_PIXEL(0, 0, 255, 0, 0, 255);
+    CHECK(eglMakeCurrent(display(), original, second, ctx));
+    CHECK_PIXEL(0, 0, 0, 255, 0, 255);
+    CHECK(eglMakeCurrent(display(), original, original, ctx));
+    CHECK(eglDestroySurface(display(), second));
+}
+
+TEST(egl_surface_exclusive_across_threads) {
+    auto ctx = eglGetCurrentContext();
+    auto original = eglGetCurrentSurface(EGL_DRAW);
+    auto second = makePbuffer();
+    CHECK(eglMakeCurrent(display(), original, second, ctx));
+    auto peer = makeContext();
+    auto spare = makePbuffer();
+    std::thread([&] {
+        eglBindAPI(EGL_OPENGL_API);
+        CHECK(eglMakeCurrent(display(), spare, spare, peer));
+        CHECK(!eglMakeCurrent(display(), second, spare, peer));
+        CHECK_EQ(eglGetError(), EGL_BAD_ACCESS);
+        CHECK(!eglMakeCurrent(display(), spare, original, peer));
+        CHECK_EQ(eglGetError(), EGL_BAD_ACCESS);
+        CHECK_EQ(eglGetCurrentSurface(EGL_DRAW), spare);
+        CHECK_EQ(eglGetCurrentSurface(EGL_READ), spare);
+        glClearColor(0, 0, 1, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        // Exiting the thread releases the surface and submits its pending clear.
+    }).join();
+    CHECK(!eglMakeCurrent(display(), spare, EGL_NO_SURFACE, ctx));
+    CHECK_EQ(eglGetError(), EGL_BAD_MATCH);
+    CHECK(eglMakeCurrent(display(), spare, spare, ctx));
+    CHECK_PIXEL(0, 0, 0, 0, 255, 255);
+    CHECK(eglMakeCurrent(display(), original, original, ctx));
+    CHECK(eglDestroySurface(display(), second));
+    CHECK(eglDestroySurface(display(), spare));
+    CHECK(eglDestroyContext(display(), peer));
+}

@@ -292,7 +292,12 @@ void Context::unbindDeletedRenderbuffer(Renderbuffer* rb) {
 void Context::bindSurfaces(Surface* draw, Surface* read) {
     bool drawWasDefault = !drawFb || drawFb->isDefault;
     bool readWasDefault = !readFb || readFb->isDefault;
-    if (drawSurface.get() != draw) endEncoder();
+    if (drawSurface.get() != draw) {
+        // Deferred load actions target the old drawable, including on CGL
+        // drawable changes that do not switch the current context.
+        if (drawWasDefault) applyClearNow();
+        endEncoder();
+    }
     drawSurface = draw;
     readSurface = read;
     if (drawWasDefault) drawFb = draw ? draw->fb : nullptr;

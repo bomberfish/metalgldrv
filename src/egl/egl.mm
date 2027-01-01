@@ -11,7 +11,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
-#include <thread>
+#include <atomic>
 #include "gl/context.h"
 #include "gl/procs.h"
 #include "gl/winsys.h"
@@ -38,7 +38,9 @@ const Config kConfigs[] = {
 };
 const int kNumConfigs = sizeof(kConfigs) / sizeof(kConfigs[0]);
 
+struct EGLThreadState;
 struct EGLSurfaceImpl : RefCounted {
+    EGLThreadState* owner = nullptr;  // Display::mutex, includes read-only bindings
     Ref<Surface> surf;
     const Config* config;
     bool pbuffer;
@@ -51,12 +53,11 @@ struct EGLContextImpl : RefCounted {
     EGLint clientVersion;
     EGLenum api;
     EGLint major, minor, profileMask;
-    bool boundAnywhere = false;  // Display::mutex guards these two
-    std::thread::id boundThread;
+    EGLThreadState* owner = nullptr;  // Display::mutex
 };
 
 struct Display {
-    bool initialized = false;
+    std::atomic<bool> initialized{false};
     std::mutex mutex;
     // Existing handles. What is current on a thread lives on until it no longer is (EGLThreadState holds references).
     std::map<void*, Ref<EGLSurfaceImpl>> surfaces;
@@ -71,18 +72,28 @@ struct EGLThreadState {
     EGLenum api = EGL_OPENGL_ES_API;
     Ref<EGLContextImpl> ctx;
     Ref<EGLSurfaceImpl> draw, read;
+    void releaseExcept(EGLContextImpl* next, EGLSurfaceImpl* d, EGLSurfaceImpl* r);
     ~EGLThreadState();
 };
 thread_local EGLThreadState t_egl;
 
-// A thread that ends with a context current releases it: other threads can use it then.
+// Keep the old bindings reserved until their commands are submitted. Never
+// hold the display lock while flushing or releasing the last GL references.
+void EGLThreadState::releaseExcept(EGLContextImpl* next, EGLSurfaceImpl* d, EGLSurfaceImpl* r) {
+    if (!ctx || (ctx == next && draw == d && read == r)) return;
+    ctx->ctx->flush();
+    if (ctx != next) ctx->ctx->bindSurfaces(nullptr, nullptr);
+    std::lock_guard<std::mutex> g(g_display.mutex);
+    if (ctx != next) ctx->owner = nullptr;
+    for (auto* s : {draw.get(), read.get()})
+        if (s && s != d && s != r) s->owner = nullptr;
+}
+
 EGLThreadState::~EGLThreadState() {
     if (!ctx) return;
-    {
-        std::lock_guard<std::mutex> g(g_display.mutex);
-        ctx->boundAnywhere = false;
-    }
     @autoreleasepool {
+        releaseExcept(nullptr, nullptr, nullptr);
+        setCurrentContext(nullptr);
         draw = read = nullptr;
         ctx = nullptr;
     }
@@ -504,6 +515,7 @@ EGLAPI_EXPORT EGLBoolean EGLAPIENTRY eglDestroyContext(EGLDisplay dpy, EGLContex
 
 EGLAPI_EXPORT EGLBoolean EGLAPIENTRY eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface read, EGLContext ctx) {
     if (dpy != kDisplay) return fail(EGL_BAD_DISPLAY, EGL_FALSE);
+    if ((draw == EGL_NO_SURFACE) != (read == EGL_NO_SURFACE)) return fail(EGL_BAD_MATCH, EGL_FALSE);
     if (ctx == EGL_NO_CONTEXT && (draw != EGL_NO_SURFACE || read != EGL_NO_SURFACE)) return fail(EGL_BAD_MATCH, EGL_FALSE);
     Ref<EGLContextImpl> c, old = t_egl.ctx;
     Ref<EGLSurfaceImpl> d, r;
@@ -512,16 +524,14 @@ EGLAPI_EXPORT EGLBoolean EGLAPIENTRY eglMakeCurrent(EGLDisplay dpy, EGLSurface d
     if (read != EGL_NO_SURFACE && !(r = surfaceFromHandle(read))) return fail(EGL_BAD_SURFACE, EGL_FALSE);
     if (c) {
         std::lock_guard<std::mutex> g(g_display.mutex);
-        if (c->boundAnywhere && c->boundThread != std::this_thread::get_id()) return fail(EGL_BAD_ACCESS, EGL_FALSE);
-        c->boundAnywhere = true;
-        c->boundThread = std::this_thread::get_id();
+        // Check the whole request before changing any ownership.
+        if ((c->owner && c->owner != &t_egl) || (d && d->owner && d->owner != &t_egl) ||
+            (r && r->owner && r->owner != &t_egl)) return fail(EGL_BAD_ACCESS, EGL_FALSE);
+        c->owner = &t_egl;
+        if (d) d->owner = &t_egl;
+        if (r) r->owner = &t_egl;
     }
-    if (old && old != c) {
-        old->ctx->flush();
-        old->ctx->bindSurfaces(nullptr, nullptr);
-        std::lock_guard<std::mutex> g(g_display.mutex);
-        old->boundAnywhere = false;
-    }
+    t_egl.releaseExcept(c.get(), d.get(), r.get());
     if (c) {
         if (d && !d->pbuffer) d->surf->syncSizeFromLayer();
         if (r && !r->pbuffer && r != d) r->surf->syncSizeFromLayer();
