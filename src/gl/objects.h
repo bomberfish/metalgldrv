@@ -104,6 +104,13 @@ public:
     // texture buffer views referencing this buffer get invalidated on rename
     uint32_t generation = 0;
     uint64_t contentVersion = 0;  // bumped on every CPU/GPU write path (derived-data caches)
+    // Multiple GPU writes can share a serial. A distinct version is needed
+    // for derived data such as expanded RGB32 texels and rotated indices.
+    void markGpuWrite(uint64_t serial) {
+        lastUse = lastGpuWrite = serial;
+        ++contentVersion;
+    }
+    bool mappedForWrite() const { return mapped && (mapAccess & GL_MAP_WRITE_BIT); }
     // Flat-shading provoking-vertex emulation. Pages of whole primitives are rotated
     // on demand at their original offsets (draw.mm, rotatedIndexBuffer).
     id<MTLBuffer> rotated = nil;

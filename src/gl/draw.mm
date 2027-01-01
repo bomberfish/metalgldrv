@@ -513,7 +513,10 @@ static id<MTLTexture> shaderImageView(Context* ctx, const ImageUnit& iu, GLenum 
         if (t->target == GL_TEXTURE_BUFFER) {
             view = t->mtl;
             // image stores go to the buffer's memory: CPU access must wait for them
-            if (t->buffer) t->buffer->lastUse = t->buffer->lastGpuWrite = serial;
+            if (t->buffer) {
+                if (iu.access == GL_READ_ONLY) t->buffer->lastUse = serial;
+                else t->buffer->markGpuWrite(serial);
+            }
         } else if (t->mtl.sampleCount > 1) {
             if (pf != t->mtl.pixelFormat && !(t->mtl.usage & MTLTextureUsagePixelFormatView)) pf = t->mtl.pixelFormat;
             if (ctx->strict()) view = msImageShadow(ctx, t, iu, pf, f);
@@ -806,8 +809,7 @@ static uint64_t buildArguments(Context* ctx, ProgramObj* prog, bool forCompute, 
                 v = inertBufferCopy(ctx, b.buffer.get(), b.offset, b.size ? b.size : b.buffer->size - b.offset);
             } else if (b.buffer && b.buffer->mtl) {
                 v = b.buffer->gpuAddress() + b.offset;
-                b.buffer->lastUse = serial;
-                b.buffer->lastGpuWrite = serial;
+                b.buffer->markGpuWrite(serial);
                 MGL_DBG("prog %u ssbo slot %d -> binding %d buffer %u (+%lld, %lld bytes) first word %08x", prog->name, s.index, binding,
                         b.buffer->name, (long long)b.offset, (long long)b.buffer->size,
                         b.buffer->cpu ? *(const uint32_t*)(b.buffer->cpu + b.offset) : 0xdeadbeefu);
@@ -826,7 +828,7 @@ static uint64_t buildArguments(Context* ctx, ProgramObj* prog, bool forCompute, 
                 v = inertBufferCopy(ctx, b.buffer.get(), b.offset, b.buffer->size - b.offset);
             } else if (b.buffer && b.buffer->mtl) {
                 v = b.buffer->gpuAddress() + b.offset;
-                b.buffer->lastUse = b.buffer->lastGpuWrite = serial;
+                b.buffer->markGpuWrite(serial);
             } else {
                 UploadAlloc z = ctx->upload(64, 16);
                 memset(z.cpu, 0, 64);
@@ -2436,7 +2438,7 @@ void mpUpload(MPState& s) {
             info->xfbBuffer[i] = bb.buffer->gpuAddress() + bb.offset;
             GLsizeiptr range = bb.size ? bb.size : bb.buffer->size - bb.offset;
             info->xfbCapacity[i] = (uint32_t)std::max<GLsizeiptr>(0, range);
-            bb.buffer->lastUse = bb.buffer->lastGpuWrite = serial;
+            bb.buffer->markGpuWrite(serial);
         }
         info->xfbVertexBase = s.xfbStreamBase[0];
     }
@@ -3567,7 +3569,7 @@ static bool rotatedIndexBuffer(Context* ctx, const DrawParams& d, IndexInfo& out
     out.count = (uint32_t)(d.count / vpp * vpp);
     out.generated = true;
     out.length = out.count * isz;
-    if (ib->mapped && (ib->mapAccess & GL_MAP_WRITE_BIT)) {
+    if (ib->mappedForWrite()) {
         rotateMapped(ctx, ib, span, out, off, isz, vpp, batch, batchCount);
         return true;
     }
@@ -3619,8 +3621,7 @@ static bool prepareRotatedIndices(Context* ctx, const DrawParams& d, IndexInfo& 
         }
     }
     // Cache key: only buffer-backed indices whose content can't change behind our back.
-    bool cacheable = ib && !(ib->mapped && (ib->mapAccess & GL_MAP_PERSISTENT_BIT) && (ib->mapAccess & GL_MAP_WRITE_BIT));
-    // GPU writes (shaders, copies into GPU-only buffers) change lastGpuWrite, not contentVersion.
+    bool cacheable = ib && !ib->mappedForWrite();
     const uint64_t fields[] = {ib ? ib->uid : 0, ib ? ib->contentVersion : 0, ib ? ib->lastGpuWrite : 0, (uint64_t)d.indices,
                                (uint64_t)d.count << 32 | (uint32_t)d.first, (uint64_t)d.indexType << 32 | d.mode,
                                ctx->primitiveRestartFixed ? 1ull << 32 : ctx->primitiveRestart ? 2ull << 32 | ctx->primitiveRestartIndex : 0};

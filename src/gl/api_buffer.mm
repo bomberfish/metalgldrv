@@ -126,7 +126,10 @@ const uint8_t* bufferBytes(Context* ctx, Buffer* b, size_t offset, size_t size) 
 }
 
 uint8_t* PackStaging::begin(Context* c, Buffer* b, size_t off, size_t size) {
-    if (b->cpu) return b->cpu + off;
+    if (b->cpu) {
+        ++b->contentVersion;  // direct pixel pack bypasses writeBuffer
+        return b->cpu + off;
+    }
     ctx = c;
     buffer = b;
     offset = off;

@@ -187,7 +187,7 @@ static void adoptLooseImages(Context* ctx, Texture* t) {
 }
 
 bool ensureTextureStorage(Context* ctx, Texture* t) {
-    if (t->target == GL_TEXTURE_BUFFER) return t->mtl != nil || ensureBufferTexture(ctx, t);
+    if (t->target == GL_TEXTURE_BUFFER) return ensureBufferTexture(ctx, t);
     if (t->viewParent) {
         // A view follows its root's storage, which may have been reallocated (format view /
         // shader write usage): recreate the Metal view when its parent changed.
@@ -388,7 +388,7 @@ bool ensureBufferTexture(Context* ctx, Texture* t) {
     // (texels past it read as zero, as uncommitted memory does).
     bool copied = rgb32 || b->sparse;
     if (t->mtl && t->bufferGeneration == b->generation &&
-        (!copied || (t->expandedVersion == b->contentVersion && t->expandedGpuWrite == b->lastGpuWrite)))
+        (!copied || (!b->mappedForWrite() && t->expandedVersion == b->contentVersion && t->expandedGpuWrite == b->lastGpuWrite)))
         return true;
     GLsizeiptr size = t->bufferSize < 0 ? b->size - t->bufferOffset : t->bufferSize;
     size = std::min<GLsizeiptr>(size, b->size - t->bufferOffset);
@@ -633,7 +633,6 @@ static void textureSamplingViewUncached(Context* ctx, Texture* t, const SamplerS
     if (!textureComplete(t, ss, &first, &last)) return;
     if (!ensureTextureStorage(ctx, t)) return;
     if (t->target == GL_TEXTURE_BUFFER) {
-        if (!ensureBufferTexture(ctx, t)) return;  // follows buffer reallocation / RGB32 refresh
         *complete = true;
         *out = t->mtl;
         return;

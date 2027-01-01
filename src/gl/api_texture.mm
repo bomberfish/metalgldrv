@@ -1490,7 +1490,6 @@ static void getCompressedImage(Context* ctx, Texture* t, GLenum target, GLint le
         if ((size_t)pixels + need > (size_t)pbo->size) return ctx->setError(GL_INVALID_OPERATION, "pack buffer too small");
         if (pbo->lastUse && !ctx->dev->isComplete(pbo->lastUse)) ctx->waitForResource(pbo->lastUse);
         dst = staging.begin(ctx, pbo, (size_t)pixels, need);
-        pbo->contentVersion++;
     } else {
         if (bufSize >= 0 && need > (size_t)bufSize) return ctx->setError(GL_INVALID_OPERATION, "bufSize too small");
         if (!pixels) return ctx->setError(GL_INVALID_OPERATION);

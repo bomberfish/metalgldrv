@@ -1200,8 +1200,7 @@ bool readFramebufferPixels(Context* ctx, Framebuffer* fb, int x, int y, int w, i
                        visibilityOptions:MTL4VisibilityOptionDevice];
             if (swapRB || opaque)
                 packRgba8(ctx, pbo->gpuAddress() + off, (uint32_t)(x1 - x0), (uint32_t)(y1 - y0), (uint32_t)cl.rowStride, swapRB, opaque);
-            pbo->lastUse = pbo->lastGpuWrite = ctx->serial();
-            pbo->contentVersion++;
+            pbo->markGpuWrite(ctx->serial());
             MGL_STAT("readpixels-pbo-gpu-rgba8");
             return true;
         }
@@ -1234,8 +1233,7 @@ bool readFramebufferPixels(Context* ctx, Framebuffer* fb, int x, int y, int w, i
                     destinationBytesPerRow:cl.rowStride destinationBytesPerImage:cl.rowStride * (y1 - y0)];
             [e barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageBlit | MTLStageDispatch
                        visibilityOptions:MTL4VisibilityOptionDevice];
-            pbo->lastUse = pbo->lastGpuWrite = ctx->serial();
-            pbo->contentVersion++;
+            pbo->markGpuWrite(ctx->serial());
             MGL_STAT("readpixels-pbo-gpu");
             return true;
         }

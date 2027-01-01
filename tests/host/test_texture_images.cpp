@@ -601,3 +601,47 @@ TEST(fence_deleted_while_waited_for) {
     CHECK(result == GL_CONDITION_SATISFIED || result == GL_ALREADY_SIGNALED);
     eglDestroyContext(dpy, other);
 }
+
+// RGB32 buffer textures are expanded to four channels for Metal. Reuse the
+// same view across changes that do not replace the underlying GL buffer.
+TEST(texture_buffer_rgb32_updates) {
+    GLuint vao, t, b, src;
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glCreateBuffers(1, &b);
+    const float red[3] = {1, 0, 0}, green[3] = {0, 1, 0};
+    const auto flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+    glNamedBufferStorage(b, sizeof red, red, flags);
+    glGenTextures(1, &t);
+    glBindTexture(GL_TEXTURE_BUFFER, t);
+    glTexBuffer(GL_TEXTURE_BUFFER, GL_RGB32F, b);
+    GLuint p = compileProgram("#version 330\nvoid main() { gl_Position = vec4(gl_VertexID == 1 ? 3 : -1, gl_VertexID == 2 ? 3 : -1, 0, 1); }",
+                              "#version 330\nuniform samplerBuffer s; out vec4 c; void main() { c = texelFetch(s, 0); }");
+    glUseProgram(p);
+    auto* ptr = glMapNamedBufferRange(b, 0, sizeof red, flags);
+    CHECK(ptr);
+    if (!ptr) return;
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    CHECK_PIXEL(0, 0, 255, 0, 0, 255);
+    memcpy(ptr, green, sizeof green);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    CHECK_PIXEL(0, 0, 0, 255, 0, 255);
+    glUnmapNamedBuffer(b);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    CHECK_PIXEL(0, 0, 0, 255, 0, 255);
+
+    glCreateTextures(GL_TEXTURE_2D, 1, &src);
+    glTextureStorage2D(src, 1, GL_RGBA32F, 1, 1);
+    glTextureSubImage2D(src, 0, 0, 0, 1, 1, GL_RGB, GL_FLOAT, red);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, b);
+    glGetTextureImage(src, 0, GL_RGB, GL_FLOAT, sizeof red, nullptr);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    CHECK_PIXEL(0, 0, 255, 0, 0, 255);
+    glDeleteTextures(1, &t);
+    glDeleteTextures(1, &src);
+    glDeleteBuffers(1, &b);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(p);
+    CHECK_GL();
+}
