@@ -266,6 +266,15 @@ bool ensureTextureStorage(Context* ctx, Texture* t) {
             t->msArray = true;
         }
     }
+    // Metal only permits atomic exchange on integer textures. Back a writable
+    // bindless R32F image with the same bits in R32Uint storage and keep the
+    // float view for ordinary sampling, rendering, image loads and stores.
+    bool atomicFloat = fmt->mtl == MTLPixelFormatR32Float && t->needsShaderWrite && !sparse &&
+                       !t->samples && envFlagCached("METALGLDRV_EXPERIMENTAL_BINDLESS", false);
+    if (atomicFloat) {
+        td.pixelFormat = MTLPixelFormatR32Uint;
+        usage |= MTLTextureUsageShaderAtomic | MTLTextureUsagePixelFormatView;
+    }
     td.usage = usage;
     // 32-bit float formats get no "GPU-optimized" layout (lossless compression): engines keep G-buffer data in them
     // (depth, packed normals) and fetch it at scattered places, where the compressed layout costs several times the
@@ -277,6 +286,7 @@ bool ensureTextureStorage(Context* ctx, Texture* t) {
     if ((f32 && !envFlagCached("METALGLDRV_GPU_OPTIMIZED_TEXTURES", false)) || (!losslessCompressionSafe(fmt->mtl) && t->bitExact))
         td.allowGPUOptimizedContents = NO;
     id<MTLTexture> nt = [ctx->dev->mtl newTextureWithDescriptor:td];
+    if (atomicFloat) nt = [nt newTextureViewWithPixelFormat:MTLPixelFormatR32Float];
     if (nt && g_statsEnabled) statAddCaller("newTexture KB", __builtin_return_address(0), nt.allocatedSize >> 10);
     if (!nt) {
         ctx->setError(GL_OUT_OF_MEMORY, "texture allocation failed (%dx%dx%d, %d layers, %d levels, fmt %d)", w, h, d, layers, levels, (int)fmt->mtl);

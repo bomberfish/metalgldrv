@@ -437,7 +437,7 @@ private:
     std::string atomicPtr(const Expr* e, std::string& pre);
     bool addressable(const Expr* e);
     bool isBufferRooted(const Expr* e);
-    std::pair<std::string, std::string> texRef(const Expr* e);
+    std::pair<std::string, std::string> texRef(const Expr* e, bool atomicFloat = false);
     std::string opaqueIndex(const Expr* e, const Expr*& base);
     bool bufAccessOnce(const Expr* l, Acc& a, std::string& pre);
     bool sharedSwizzle(const Expr* l);
@@ -1416,7 +1416,7 @@ std::string Emitter::withOuts(const std::string& callee, const Expr* e, const st
     return "(" + pre + r + " = " + call + ", " + post + ", " + r + ")";
 }
 
-std::pair<std::string, std::string> Emitter::texRef(const Expr* e) {
+std::pair<std::string, std::string> Emitter::texRef(const Expr* e, bool atomicFloat) {
     if (P->handleTable >= 0 && e->type.isHandle() && !e->type.isArray()) {
         auto* root = e;
         while (root->kind == EK::Index || root->kind == EK::Field) root = root->args[0];
@@ -1425,6 +1425,12 @@ std::pair<std::string, std::string> Emitter::texRef(const Expr* e) {
             (e->type.base == BT::Sampler ? v->q.layout.samplerBinding : v->q.layout.imageBinding) > 0) {
             std::string h = ex(e);
             std::string table = "A->s" + std::to_string(P->handleTable);
+            if (atomicFloat) {
+                Type bits = e->type;
+                bits.sampled = BT::UInt;
+                texSlot_ = -1;
+                return {"mgl_atomic_image<" + texType(bits, 0) + ">(" + table + ", " + h + ")", ""};
+            }
             std::string ref = "mgl_handle<" + texType(e->type, e->imageMemory()) + ">(" + table + ", " + h + ")";
             texSlot_ = -1;
             texBias_ = ref + ".bias";
@@ -1433,6 +1439,7 @@ std::pair<std::string, std::string> Emitter::texRef(const Expr* e) {
             return {ref + ".tex", ref + ".smp"};
         }
     }
+    if (atomicFloat) fail("float image atomic exchange requires a bindless image");
     // opaque members of uniform structs: resolve the constant access path to its binding
     if (e->kind == EK::Field || (e->kind == EK::Index && e->args[0]->kind == EK::Field)) {
         const Expr* leaf = e->kind == EK::Field ? e : e->args[0];
@@ -2321,7 +2328,8 @@ std::string Emitter::sparseFn(const Expr* e, const std::string& n) {
 std::string Emitter::imageFn(const Expr* e, const std::string& n) {
     const auto& A = e->args;
     const Type T = A[0]->type.stripArrays();
-    std::string tex = texRef(A[0]).first;
+    bool atomicFloat = T.sampled == BT::Float && n == "imageAtomicExchange";
+    std::string tex = texRef(A[0], atomicFloat).first;
     // image bound to a sparse texture (VariantKey::sparseImageSlots): uncommitted texels read
     // zero and ignore stores/atomics
     const bool sparseImg = texSlot_ >= 0 && texSlot_ < 64 && ((K.sparseImageSlots >> texSlot_) & 1);
@@ -2405,7 +2413,7 @@ std::string Emitter::imageFn(const Expr* e, const std::string& n) {
     }
     std::string S = scalarName(T.sampled);
     std::string V = vecName(T.sampled, 4);
-    if (T.sampled == BT::Float) fail("float image atomics are not supported by Metal");
+    if (T.sampled == BT::Float && !atomicFloat) fail("unsupported float image atomic");
     auto fenced = [&](std::string v) {
         v = fsrAtomic(v, S);
         if (!resident.empty()) v = "(" + resident + " ? " + v + " : " + S + "(0))";
@@ -2413,6 +2421,8 @@ std::string Emitter::imageFn(const Expr* e, const std::string& n) {
         std::string t = newTempS(S);
         return finish("(" + t + " = " + v + ", " + fence + ", " + t + ")");
     };
+    if (atomicFloat)
+        return fenced("as_type<float>(" + tex + ".atomic_exchange(" + loc + ", uint4(as_type<uint>(" + ex(A[ai]) + "))).x)");
     if (n == "imageAtomicCompSwap") {
         if (layer.empty()) return fenced("mgl_img_cas(" + tex + ", " + coord + ", " + S + "(" + ex(A[ai]) + "), " + S + "(" + ex(A[ai + 1]) + "))");
         return fenced("mgl_img_cas_a(" + tex + ", " + coord + ", " + layer + ", " + S + "(" + ex(A[ai]) + "), " + S + "(" + ex(A[ai + 1]) + "))");
@@ -2832,6 +2842,10 @@ void Emitter::emitArgs(std::string& o) {
     if (P->handleTable >= 0) {
         decl[P->handleTable] = "device const ulong* s" + std::to_string(P->handleTable) + ";";
         o += R"(
+template<typename T> inline T mgl_atomic_image(device const ulong* table, ulong h) {
+    uint index = uint(h) < uint(table[3]) ? uint(h) : 0u;
+    return *(device const T*)(table + 4ul * index + 1);
+}
 template<typename T> struct MGLHandle { T tex; sampler smp; float2 bias; uint2 samples; };
 template<typename T> inline device const MGLHandle<T>& mgl_handle(device const ulong* table, ulong h) {
     return ((device const MGLHandle<T>*)table)[uint(h) < uint(table[3]) ? uint(h) : 0u];

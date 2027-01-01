@@ -586,6 +586,17 @@ struct HandleDescriptor {
 };
 static_assert(sizeof(HandleDescriptor) == 32);
 
+// Image descriptors reuse the sampler word for an atomic R32Uint alias.
+static uint64_t atomicImageAlias(Context* ctx, id<MTLTexture> view) {
+    if (view.pixelFormat != MTLPixelFormatR32Float || !(view.usage & MTLTextureUsagePixelFormatView)) return 0;
+    id<MTLTexture> alias = [view newTextureViewWithPixelFormat:MTLPixelFormatR32Uint];
+    ctx->dev->retainUntil(alias, ctx->serial());
+    MTLResourceID rid = alias.gpuResourceID;
+    uint64_t bits;
+    memcpy(&bits, &rid, sizeof bits);
+    return bits;
+}
+
 static uint64_t handleTable(Context* ctx, ProgramObj* prog, uint64_t* slots, uint8_t* defaults, bool inert) {
     // The texture table belongs to the context, independent of which
     // program or handle uniforms a draw selects. Uniform1i fallbacks use
@@ -633,6 +644,7 @@ static uint64_t handleTable(Context* ctx, ProgramObj* prog, uint64_t* slots, uin
             if (v) {
                 MTLResourceID rid = v.gpuResourceID;
                 memcpy(&dst.texture, &rid, 8);
+                if (h.format == GL_R32F) dst.sampler = atomicImageAlias(ctx, v);
                 dst.samples = t->samples;
             }
         } else {
@@ -674,6 +686,11 @@ static uint64_t handleTable(Context* ctx, ProgramObj* prog, uint64_t* slots, uin
                 dst.sampler = slots[src + u.handleGroupSize];
                 dst.bias = slots[src + 2 * u.handleGroupSize];
             } else if (u.handleSlot - u.slot == 2 * u.handleGroupSize) dst.samples = slots[src + u.handleGroupSize];
+            else if (dst.texture) {
+                const ImageUnit& iu = ctx->imageUnits[std::clamp(prog->samplerUnits[src], 0, kMaxImageUnits - 1)];
+                if (iu.format == GL_R32F)
+                    dst.sampler = atomicImageAlias(ctx, shaderImageView(ctx, iu, prog->refl.slots[src].textureTarget, inert));
+            }
         }
     }
     return alloc.gpu;
