@@ -56,9 +56,10 @@ The output is `libmetalgldrv.dylib`, which exports EGL 1.5, every GL entry point
 
 Build the mod with `mods/fabric/build.sh` and put `dist/metalgldrv-fabric-<version>.jar` in the
 instance's `mods/` folder. No JVM flags or launcher settings are needed. It covers Minecraft 1.20.2
-through 26.3. With Mod Menu and Cloth Config installed (Fabulously Optimized has both), Mods ->
-metalgldrv -> Configure sets the accuracy/speed profile, render resolution, MetalFX upscaling and the
-OS shader packs see. Otherwise edit the instance's `config/metalgldrv.properties`. See
+through 26.4.1. Open **Video Settings** for the driver options. With Sodium's config API,
+select **metalgldrv → Display → Presentation** to switch between FIFO and Mailbox while
+playing. Turn off Minecraft VSync for Mailbox. Mod Menu and Cloth Config also expose these
+controls under **Mods → metalgldrv → Configure**. See
 [mods/fabric/README.md](mods/fabric/README.md) and [docs/minecraft-macos.md](docs/minecraft-macos.md),
 which also describes manual setups without the mod.
 

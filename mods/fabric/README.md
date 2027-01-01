@@ -16,8 +16,9 @@ loads it with `System.load`. The driver's `JNI_OnLoad` then:
   `docs/minecraft-macos.md`, route B; the JVMTI agent does the same;
 * sets `org.lwjgl.opengl.libname` to the dylib's path.
 
-The mod uses no Minecraft classes, only Fabric Loader's API (fabricloader >= 0.14). The
-jar is Java 17 bytecode.
+The mod uses Java 17 bytecode. Startup uses Fabric Loader's API. The video controls
+use Minecraft's own option widgets or Sodium's public config API when available.
+Sodium, Mod Menu and Cloth Config are optional.
 
 ## Requirements and supported versions
 
@@ -108,18 +109,37 @@ prefer_opengl=true  # 26.4+: try OpenGL (metalgldrv) before Vulkan for Default G
 * **`library=`** loads a local driver build, e.g. `build/libmetalgldrv.dylib`, which
   is handy while working on the driver.
 
-### Frame rates above the display refresh rate
+### Video settings
 
-By default the driver synchronizes presentation to the display even when Minecraft
-VSync is off. To allow higher frame rates, turn off VSync, raise Minecraft's FPS
-limit and enable **Allow FPS above display refresh rate** under Mods → metalgldrv →
-Configure → General. You can also set `METALGLDRV_MAILBOX=1` in the properties
-file. Remove any `METALGLDRV_SWAP_INTERVAL` override and restart Minecraft.
+Open **Options → Video Settings**. With Sodium's config API, select **metalgldrv**
+and choose a page. In vanilla, scroll to the metalgldrv headings. **Mods →
+metalgldrv → Configure** opens the same settings with Mod Menu and Cloth Config.
+All three interfaces use the instance's `config/metalgldrv.properties`. Launcher
+environment variables and JVM overrides take priority. Custom library paths,
+capture options and other developer settings stay in the file.
 
-The display still refreshes at its normal rate. When several frames finish between
-refreshes, the driver presents the newest one available. Rendering extra frames can
-increase CPU and GPU load and power use. To restore the default, turn the option
-off or remove the property and restart.
+Hover over a control to see when it takes effect.
+
+| When | Settings |
+|---|---|
+| While playing | Presentation, presentation limit, MetalFX, color space, implicit patches, tessellation, log detail, unsupported calls, performance statistics and slow frame threshold |
+| On shader reload | Shader pack OS and deferred compilation |
+| On new textures or pipelines | Float texture compression and skipping unused fragment shaders |
+| After restarting Minecraft | Render resolution, driver and backend selection, accuracy, private APIs, compatibility and experimental features, log file and detailed profiling |
+
+### FIFO and Mailbox
+
+Go to **Video Settings → metalgldrv → Display → Presentation** in Sodium.
+Choose **Mailbox**, turn off Minecraft VSync and raise Minecraft's FPS limit to
+render ahead of the display. Apply the changes while playing. The equivalent
+file setting is `METALGLDRV_MAILBOX=1` without a `METALGLDRV_SWAP_INTERVAL`
+override. Edits made directly in the file take effect at launch.
+
+**FIFO** is the default. It presents frames in order. **Mailbox** presents the
+newest finished frame at each refresh. Extra frames can increase CPU and GPU
+load and power use. Neither mode changes the display refresh rate. **Immediate**
+disables display sync and can tear. **Force VSync** keeps synchronization on
+regardless of Minecraft's VSync setting.
 
 ### Minecraft 26.4+ graphics API: `prefer_opengl`
 
@@ -235,8 +255,13 @@ signed too. It also records the copy's SHA-256 and the versions in
 `metalgldrv-build.properties`. The driver's own version (`git describe` at configure
 time) is compiled into the dylib and reported at run time.
 
-Tests without Minecraft are in `tests/fabric-mod/run.sh`. It runs the entrypoint under
-a stand-in Fabric Loader in 17 scenarios: extraction and cache reuse, activation,
-`libname`, settings reaching the C environment, `enabled=false`, conflicts, `force`,
-`-agentpath`, a second copy, no Metal 4, LWJGL 2, and non-macOS. `--java` picks the
-JDK; an x86_64 JDK exercises the x86_64 slice under Rosetta.
+Run `tests/fabric-mod/run.sh --java "$JAVA_HOME"` to test startup, conflicts,
+configuration and live JNI changes against the packaged driver. An x86_64
+JDK exercises the x86_64 slice under Rosetta.
+
+For optional client integration tests, set `MGL_MINECRAFT_CP` to a colon-separated
+classpath containing the Minecraft 26.4.1 client, its libraries and LWJGL natives,
+Fabric Loader and Sodium 0.9.4. Use a JDK that can run that client. The script
+constructs vanilla options, saves and reloads Sodium bindings, then presents
+frames to a hidden SDL window while changing settings under Metal validation.
+These tests use a temporary config and do not start a game session.

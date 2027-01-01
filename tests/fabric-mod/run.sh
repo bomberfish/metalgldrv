@@ -313,6 +313,9 @@ HOME="$HOME_DIR" "$JDK/bin/java" -Duser.home="$HOME_DIR" -Dmetalgldrv.LAZY_COMPI
 # Optional real client integration. Keep the stand-in loader off this classpath.
 if [[ -n "${MGL_MINECRAFT_CP:-}" ]]; then
     mkdir -p "$WORK/client"
+    # The Minecraft logging configuration creates logs/latest.log in the working directory.
+    [[ "$JAR" = /* ]] || JAR="$PWD/$JAR"
+    cd "$WORK"
     CLIENT_CP="$WORK/client:$JAR:$MGL_MINECRAFT_CP"
     "$JDK/bin/javac" -proc:none -d "$WORK/client" -cp "$CLIENT_CP" "$HERE/VideoApiTest.java" "$HERE/LiveWindowTest.java"
     CLIENT_JAVA=("$JDK/bin/java" -Duser.home="$HOME_DIR" --enable-native-access=ALL-UNNAMED -cp "$CLIENT_CP")
