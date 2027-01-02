@@ -12,7 +12,23 @@ public class VideoSettingsTest {
         if (!ok) throw new AssertionError(detail);
     }
 
+    // Exercise the packaged handler without loading ZogBattle or starting a game.
+    private static void checkRelaunch(boolean active) throws Exception {
+        var handler = Class.forName("ca.bomberfish.metalgldrv.fabric.mixin.ZogRelaunchMixin")
+                .getDeclaredMethod("metalgldrv$restoreFirstThread", String[].class);
+        handler.setAccessible(true);
+        String javaPath = "/Java Home/bin/java", file = "@/game dir/launch.args";
+        String[] original = {javaPath, file};
+        String[] result = (String[])handler.invoke(null, (Object)original);
+        String[] expected = active ? new String[]{javaPath, "-XstartOnFirstThread", file} : original;
+        check(java.util.Arrays.equals(result, expected), "wrong macOS relaunch command");
+        check(handler.invoke(null, (Object)result) == result, "duplicate first-thread option");
+        String[] other = {javaPath, "-version"};
+        check(handler.invoke(null, (Object)other) == other, "unrelated Java command changed");
+    }
+
     public static void main(String[] args) throws Exception {
+        checkRelaunch(false);
         Path dir = Files.createDirectories(Path.of(args[0]));
         Path file = dir.resolve(Bootstrap.CONFIG_FILE);
         Files.writeString(file, "# keep this\nunknown=value\nmetalgldrv.mailbox=1\nMETALGLDRV_MAILBOX=1\n"
@@ -21,6 +37,7 @@ public class VideoSettingsTest {
         FakeLoader.install(new FakeLoader(dir, Set.of()));
         new MetalGLDrvPreLaunch().onPreLaunch();
         check("jni".equals(System.getProperty("metalgldrv.activation")), "driver unavailable");
+        checkRelaunch(true);
         check("0".equals(System.getProperty("metalgldrv.SWAP_INTERVAL")), "last alias did not win at startup");
         check(LiveSettings.update("TESS_FAST", -1) == 0, "native driver ignored off");
         check(LiveSettings.update("LAZY_COMPILE", -1) == 1, "launcher override lost");

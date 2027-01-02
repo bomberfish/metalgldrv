@@ -110,6 +110,16 @@ prefer_opengl=true  # 26.4+: try OpenGL (metalgldrv) before Vulkan for Default G
 * **`library=`** loads a local driver build, e.g. `build/libmetalgldrv.dylib`, which
   is handy while working on the driver.
 
+### ZogBattle updates on macOS
+
+ZogBattle starts a new Java process after an update. Its relaunch code copies JVM
+arguments from Java's management API, which omits the launcher option
+`-XstartOnFirstThread`. Without it, SDL can fail with “No available video device”.
+When metalgldrv is active, the Fabric mod restores the flag on ZogBattle's
+`java @argfile` command. Prism settings and the updater's argument file stay
+unchanged. If an older version crashed after updating, launch the instance
+again from Prism.
+
 ### Video settings
 
 Open **Options → Video Settings**. With Sodium's config API, select **metalgldrv**
